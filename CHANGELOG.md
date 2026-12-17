@@ -17,7 +17,7 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
-## v1.0.2 - unreleased
+## v1.0.2 - 2026-12-17
 
 Documentation and repository release, no change to the CUDA build or to model outputs.
 
