@@ -41,14 +41,16 @@ through OpenAI- and Anthropic-compatible APIs with a built-in monitoring dashboa
   computed in place by SIMD CPU kernels, and the least used are read from NVMe on demand.
 - **Exact routing.** Every token runs the experts the router selected. Options that change which experts run are
   opt-in.
-- **Two model families, one server.** DeepSeek V4.1 Flash and Qwen3.8-Flash-Next, detected from the model file.
+- **Three models, one server.** DeepSeek V4.1 Flash (the 1017 and 1214 releases), Qwen3.8-Flash-Next and
+  Qwen4-35B-A3B, detected from the model file.
 - **Long context.** Up to 1M tokens for DeepSeek V4.1 Flash, with attention caches kept in the model's own compact
   encodings.
 - **Many weight formats.** ggml IQ and K-quants, T16 trellis experts and EXL3 experts, mixed per expert and per
   projection, with decoders tested bit-exact against their reference implementations.
 - **Built for agents.** Prompt caching across turns, conversations parked in host memory (and optionally on disk)
   and resumed, tool calling, reasoning controls and image input.
-- **Speculative decoding.** Multi-token-prediction drafts with prompt lookup for Qwen3.8-Flash-Next, producing the
+- **Speculative decoding.** Multi-token-prediction drafts with prompt lookup for Qwen3.8-Flash-Next and
+  Qwen4-35B-A3B, or a DFlash2 block drafter for Qwen4-35B-A3B, producing the
   same output as plain decoding.
 - **Observability.** A live dashboard, a JSON metrics API and a chat playground, served by the engine itself.
 
@@ -56,8 +58,9 @@ through OpenAI- and Anthropic-compatible APIs with a built-in monitoring dashboa
 
 | Model | Weights | Context | Images | APIs |
 |---|---|---|:---:|---|
-| [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (1017) | GGUF export of the experts and dense layers; Engram tables from the official FP8 checkpoint | 1,048,576 | ✓ | Chat Completions, Responses, Messages |
-| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | GGUF (`qwen4exp` architecture) | 262,144 | ✓ | Chat Completions |
+| DeepSeek V4.1 Flash ([1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)) | GGUF export of the experts and dense layers; Engram tables from the official FP8 checkpoint | 1,048,576 | ✓ | Chat Completions, Responses, Messages |
+| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | GGUF (`qwen4exp` architecture) | 262,144 | ✓ | Chat Completions, Messages |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | GGUF (`qwen4exp` architecture) with a per-layer embedding table | 524,288 | ✓ | Chat Completions, Messages |
 
 <details>
 <summary>Weight formats</summary>
@@ -73,6 +76,13 @@ through OpenAI- and Anthropic-compatible APIs with a built-in monitoring dashboa
 **Qwen3.8-Flash-Next**
 
 - Unsloth's dynamic GGUF quantizations; development and testing use `UD-IQ3_XXS`.
+
+**Qwen4-35B-A3B**
+
+- Unsloth's GGUF quantizations, with the per-layer embedding table from Unsloth's `engram/` folder (`--ple`; the BF16
+  one is lossless); development and testing use `Q8_0`.
+- Drafts: the model's own MTP layer, part of Unsloth's GGUF (`--mtp embedded`), or RadixArk's
+  [DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`--dflash`).
 
 </details>
 
@@ -151,6 +161,14 @@ hf download unsloth/Qwen3.8-Flash-Next-GGUF --local-dir Qwen3.8-Flash-Next-GGUF 
   --include "UD-IQ3_XXS/*" mmproj-BF16.gguf
 ```
 
+**Qwen4-35B-A3B** loads Unsloth's GGUF and its per-layer embedding table:
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir Qwen4-35B-A3B-GGUF \
+  --include "Q8_0/*" engram/Qwen4-35B-A3B-engram-BF16.gguf_file mmproj-BF16.gguf
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir Qwen4-35B-A3B-Dflash2   # optional drafter
+```
+
 ## Quick start
 
 ### DeepSeek V4.1 Flash
@@ -184,6 +202,22 @@ hf download unsloth/Qwen3.8-Flash-Next-GGUF --local-dir Qwen3.8-Flash-Next-GGUF 
   [Strata](https://github.com/Niko1221/Strata)'s `strata-vision` encoder.
 - Speculative decoding: add `--mtp` and `--mtp-draft-vocab` with an MTP draft layer and draft vocabulary in Strata's
   format.
+
+### Qwen4-35B-A3B
+
+```bash
+./target/release/luma-server \
+  --model Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --ple Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-engram-BF16.gguf_file \
+  --ctx 262144 --kv-int8 --expert-gb 20 \
+  --mtp embedded \
+  --host 0.0.0.0 --port 8090
+```
+
+- `--ple` takes the per-layer embedding table; it is read into host memory.
+- Speculative decoding: `--mtp embedded` uses the model's own MTP layer; `--dflash Qwen4-35B-A3B-Dflash2` uses
+  the DFlash2 drafter instead (faster on code and math).
+- Image input works as for Qwen3.8-Flash-Next, with `Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf`.
 
 ### Send a request
 
@@ -346,8 +380,8 @@ Placement and kernel tuning variables are documented in the [engine reference](e
 ## Limitations
 
 - One model per server process, and one serving process per GPU.
-- Qwen3.8-Flash-Next serves one request at a time (`--slots` is DeepSeek V4.1 Flash's), without `logprobs`, prompt
-  progress or the conversation cache on disk.
+- The Qwen models serve one request at a time (`--slots` is DeepSeek V4.1 Flash's), without `logprobs` or prompt
+  progress.
 - An engine panic fails the request it happened in and ends the server process; restart it.
 - Linux on x86-64 with NVIDIA GPUs only.
 
@@ -377,10 +411,12 @@ Placement and kernel tuning variables are documented in the [engine reference](e
 
 Luma began as a fork of [dsx](https://github.com/lxe/dsx) by Aleksey Smolenchuk. It also builds on:
 
-- [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) by DeepSeek and
-  [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team.
+- [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) by DeepSeek,
+  [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and
+  [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by the Qwen team.
+- [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2): the DFlash2 drafter for Qwen4-35B-A3B.
 - [exllamav3](https://github.com/turboderp-org/exllamav3) by turboderp: the EXL3 format and quantized experts.
-- [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF): GGUF quantizations.
+- [Unsloth](https://huggingface.co/unsloth): GGUF quantizations.
 - [Strata](https://github.com/Niko1221/Strata): the Qwen3.8-Flash-Next reference engine, the MTP draft format and the
   vision encoder.
 - [Xolotl](https://github.com/Indras-Mirror/Xolotl): quantization tools and the DeepSeek V4.1 GGUF layout.
