@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/joaosump/luma/blob/main/docs/README.md
+    about: Model guides, settings, the API and the benchmarks.
+  - name: Report a security vulnerability
+    url: https://github.com/joaosump/luma/security/advisories/new
+    about: Report vulnerabilities privately, not as a public issue.

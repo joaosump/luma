@@ -1,0 +1,64 @@
+# Changelog
+
+Every release is published on [GitHub Releases](https://github.com/joaosump/luma/releases) with the notes below as
+its description, and tagged `vMAJOR.MINOR.PATCH` on `main`. Version numbers follow
+[semantic versioning](https://semver.org): a patch release fixes bugs or documentation, a minor release adds features
+or options without breaking existing ones, a major release may change or remove options, endpoints or file formats.
+
+To update a source checkout to the latest `main` and rebuild:
+
+```bash
+cd luma
+git pull
+cd engine
+cargo build --release --features cuda
+```
+
+To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
+prints the version and commit a binary was built from.
+
+## v1.0.2 - unreleased
+
+Documentation and repository release, no change to the CUDA build or to model outputs.
+
+- Documentation restructured: a short README, a [documentation index](docs/README.md), a guide per model with files,
+  download, run, memory, quality and speed sections, one [settings page](docs/settings.md) for every server option and
+  environment variable, reference pages split out of `engine/README.md` (architecture, weight formats, API,
+  development) and a [benchmarks page](docs/benchmarks.md).
+- README: a link to the author's EXL3 2.25 bpw quants of DeepSeek V4.1 Flash 1214 on
+  [Hugging Face](https://huggingface.co/joaosump).
+- `tools/check_docs.py`: every `LUMA_*` / `QW_*` variable the engine reads is documented in `docs/settings.md` and
+  every documented one is read, and every relative link and anchor in the Markdown files resolves.
+- Continuous integration on GitHub Actions: the build and library tests without CUDA, the documentation check, and a
+  compile-only build of the CUDA kernels for sm_86 and sm_120 (no GPU needed).
+- Builds without the `cuda` feature compile again (`cargo build` and `cargo test --lib` failed on a CUDA-only call in
+  `safetensors.rs`).
+- `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, issue templates for bugs and speed reports, and a pull request
+  template.
+- `luma-server --help` points to `docs/settings.md` and names Qwen4-35B-A3B; the Qwen4-35B-A3B chat template test
+  reads the template from `QWEN4_JINJA` instead of a fixed path.
+
+## v1.0.1 - 2026-12-17
+
+Documentation release, no engine change.
+
+- README: Qwen4-35B-A3B (Unsloth GGUF with its per-layer embedding table, the embedded MTP layer or RadixArk's DFlash2
+  drafter), download and quick start.
+- README: the DeepSeek V4.1 Flash 1214 release beside 1017; the Messages API for the Qwen models; the Qwen
+  conversation cache on disk is no longer listed as missing.
+
+## v1.0.0 - 2026-12-17
+
+First public release of Luma: an inference engine and OpenAI / Anthropic compatible server for large
+mixture-of-experts models on one or two consumer GPUs.
+
+- **Tiered expert offloading:** frequently routed experts in GPU memory, most of the rest in a pinned RAM arena run
+  by SIMD CPU kernels, the least used read from NVMe on demand; a second GPU can hold more experts.
+- **Exact routing** by default; options that change which experts run are opt-in.
+- **DeepSeek V4.1 Flash** (up to 1M tokens of context; EXL3, T16 and ggml expert formats mixed per expert) and
+  **Qwen3.8-Flash-Next** (multi-token-prediction drafts with prompt lookup), detected from the model file.
+- **Built for agents:** prompt caching across turns, conversations parked in host memory or on disk, tool calling,
+  reasoning controls and image input; a live dashboard, a JSON metrics API and a chat playground.
+
+Build from source with the CUDA Toolkit 13 and Rust; see the README. Development history before this release is not
+part of this repository.

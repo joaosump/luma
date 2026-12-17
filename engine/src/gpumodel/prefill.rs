@@ -2767,7 +2767,7 @@ impl GpuModel<'_> {
         let n = (mb << 20).div_euclid(slot).max(8);
         // LUMA_PREFILL_PIN_IO: by default O_DIRECT reads, which bypass the page cache: ~6.6 GB/s from the
         // NVMe against ~3.3 through it, and they leave the page cache to decode's own file-tier experts. In an agent
-        // session through the server (10 turns of ~750 new tokens and ~71 generated, homelab 2026-11-13-overnight)
+        // session through the server (10 turns of ~750 new tokens and ~71 generated)
         // turns 2-10 prefilled in 12.30 / 12.49 s against 13.71 / 13.81 s copying from the mapping, and decoded at
         // 34.29 / 33.35 against 32.91 tok/s. (A first prompt after load decodes slower after it, ~1K: 37.6 against 39.1
         // tok/s, because then the page cache is empty and nothing the prompt read lands in it.) `mapping`: the threads

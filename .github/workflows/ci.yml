@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # the CUDA Toolkit 13 minor release whose nvcc compiles the kernels (NVIDIA's apt packages are named cuda-nvcc-13-5)
+  CUDA_PKG: "13-5"
+  CUDA_DIR: /usr/local/cuda-13.5
+
+jobs:
+  cpu:
+    name: Build and test without CUDA, check docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # engine/.cargo/config.toml builds with -C target-cpu=native: key the cache on the runner's CPU features so an
+      # artifact built on one runner model never runs on another
+      - name: CPU features
+        id: cpu
+        run: echo "key=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          key: cpu-${{ steps.cpu.outputs.key }}
+      - name: Build
+        run: cargo build --locked
+      - name: Unit tests
+        run: cargo test --locked --lib
+      - name: Documentation check
+        working-directory: .
+        run: python3 tools/check_docs.py
+
+  kernels:
+    name: Compile CUDA kernels (sm_86, sm_120)
+    runs-on: ubuntu-24.04
+    # the kernels take about 40 CPU-minutes of nvcc for the two architectures
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nvcc from NVIDIA's CUDA apt repository
+        working-directory: .
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "cuda-nvcc-${CUDA_PKG}" "cuda-cudart-dev-${CUDA_PKG}"
+          "${CUDA_DIR}/bin/nvcc" --version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      # build.rs compiles src/kernels/luma.cu into one fatbin with its own nvcc flags, one -gencode per CUDA_ARCHS entry,
+      # and the build type-checks the CUDA-only Rust code; cudarc loads the driver at run time, so no GPU or driver is
+      # needed. Nothing is run.
+      - name: Build with the cuda feature
+        env:
+          NVCC: ${{ env.CUDA_DIR }}/bin/nvcc
+          CUDA_ARCHS: "86,120"
+        run: cargo build --locked --features cuda

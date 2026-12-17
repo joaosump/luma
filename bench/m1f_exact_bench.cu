@@ -1,5 +1,5 @@
 // Standalone EXL3 dense bit oracle and CUDA-event throughput probe for m1f_gemv_12 (t16.cuh); run on the measurement GPU
-// only, under the GPU lock. From this directory:
+// only, with nothing else running on it. From this directory:
 // /opt/cuda/bin/nvcc -std=c++17 -O3 --prec-div=true --prec-sqrt=true -lineinfo -arch=sm_86 \
 //   -Xptxas=-v m1f_exact_bench.cu -o <scratch>/m1f_exact_bench
 // <scratch>/m1f_exact_bench --bench --iters 100 --rounds 5

@@ -1,7 +1,8 @@
 // Bit oracle and CUDA-event timing for the router's top-k: LUMA_ROUTER_PAR's router_topk_par / router_publish_par
 // (luma.cu router_topk_block, one thread per expert) against router_topk / router_publish (router_topk_warp, one
 // warp). Both come from the engine's own luma.cu, included whole, so this checks the source the engine compiles.
-// Run on the measurement GPU only, under the GPU lock. From this directory (luma.cu is large: the build takes minutes):
+// Run on the measurement GPU only, with nothing else running on it. From this directory (luma.cu is large: the
+// build takes minutes):
 // /opt/cuda/bin/nvcc -std=c++17 -O3 --prec-div=true --prec-sqrt=true -lineinfo -arch=sm_86 \
 //   router_topk_exact.cu -o <scratch>/router_topk_exact
 // <scratch>/router_topk_exact [--rows N] [--seed S] [--iters 1000] [--reps 5]

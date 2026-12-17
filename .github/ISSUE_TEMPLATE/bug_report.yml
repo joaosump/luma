@@ -1,0 +1,71 @@
+name: Bug report
+description: Something does not work, crashes or gives wrong output.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [documentation](https://github.com/joaosump/luma/blob/main/docs/README.md) and existing issues first.
+        Security vulnerabilities go through private reporting instead, see
+        [SECURITY.md](https://github.com/joaosump/luma/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Luma version
+      description: The output of `luma-server --version` (version and commit), or the release you built.
+      placeholder: 1.0.1 (abc1234)
+    validations:
+      required: true
+  - type: input
+    id: gpus
+    attributes:
+      label: GPU(s)
+      description: Every GPU the server uses, with its memory.
+      placeholder: RTX 3090 24 GB + RTX 5090 32 GB
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: Driver and CUDA version
+      description: The driver version from `nvidia-smi` and the CUDA Toolkit used to build (`nvcc --version`).
+      placeholder: driver 590.xx, CUDA 13.x
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU and RAM
+      description: CPU model and system memory; expert offloading depends on both.
+      placeholder: 16-core desktop CPU, 128 GB DDR5
+  - type: input
+    id: model
+    attributes:
+      label: Model and quant
+      description: The model, its release and the quantization (file names or Hugging Face repositories).
+      placeholder: DeepSeek V4.1 Flash 1214, EXL3 2.25 bpw
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The full `luma-server` (or `luma`) command line, with the environment variables you set.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did (the request, if it is about one), what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The server log from startup to the problem. Remove anything private (paths, prompts) first.
+      render: text
+    validations:
+      required: true

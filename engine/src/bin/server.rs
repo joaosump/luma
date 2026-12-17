@@ -26,8 +26,9 @@ enum Family {
 #[command(
     name = "luma-server",
     version = luma::BUILD,
-    about = "Luma: an OpenAI and Anthropic compatible API server for DeepSeek V4.1 Flash and Qwen3.8-Flash-Next",
-    after_help = "Placement and tuning variables (LUMA_*, QW_*) are described in engine/README.md. The server's dashboard \
+    about = "Luma: an OpenAI and Anthropic compatible API server for DeepSeek V4.1 Flash, Qwen4-35B-A3B and \
+             Qwen3.8-Flash-Next",
+    after_help = "Placement and tuning variables (LUMA_*, QW_*) are described in docs/settings.md. The server's dashboard \
                   is at /, a chat playground at /playground."
 )]
 struct Cli {
@@ -446,8 +447,8 @@ static TERMINAL: std::sync::OnceLock<libc::c_int> = std::sync::OnceLock::new();
 /// The copier holds bytes it has read and not yet written.
 static COPYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The launcher runs a detached server on a pseudo-terminal whose other end its own process reads, and
-/// `llm stop`'s SIGTERM ends that process too. Every later write to stdout / stderr then failed (EIO), and tracing's
+/// A launcher may run a detached server on a pseudo-terminal whose other end its own process reads, and the
+/// stop command's SIGTERM ends that process too. Every later write to stdout / stderr then failed (EIO), and tracing's
 /// report of the failed write panicked inside the shutdown future: the server kept serving until SIGKILL, so the drain
 /// never parked or flushed the conversation cache. Terminal output now goes through a pipe whose copier thread drops
 /// it once the terminal fails. Only a terminal is replaced; files and pipes keep their direct writes.
@@ -541,8 +542,8 @@ extern "C" fn on_signal(_: libc::c_int) {
     }
 }
 
-/// SIGHUP: a drain like SIGTERM's, never the second signal that exits at once. Under the launcher the
-/// server runs on a pseudo-terminal below a shell: `llm stop` sends SIGTERM to the process group, the shell exits,
+/// SIGHUP: a drain like SIGTERM's, never the second signal that exits at once. Under such a launcher the
+/// server runs on a pseudo-terminal below a shell: its stop sends SIGTERM to the process group, the shell exits,
 /// and the terminal's hangup then sent SIGHUP, whose default action killed the server before its drain and flush.
 extern "C" fn on_hangup(_: libc::c_int) {
     let _ = SIGNALS.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);

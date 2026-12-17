@@ -189,8 +189,9 @@ mod tests {
         assert!(r_off.contains("Reasoning effort is set to off."));
         assert!(r_off.ends_with("<|im_start|>assistant\n<think></think>"));
 
-        // If the real Qwen4-35B-A3B.jinja is present in scratch, exercise all Jinja features (tools, tool_calls, tool results, images, efforts)
-        if let Ok(real) = std::fs::read_to_string("/var/tmp/qwen4-35b-20261204/Qwen4-35B-A3B.jinja") {
+        // With QWEN4_JINJA set to the real Qwen4-35B-A3B chat template, exercise all Jinja features (tools,
+        // tool_calls, tool results, images, efforts)
+        if let Some(real) = std::env::var("QWEN4_JINJA").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
             let qt = ChatTemplate::new(real).unwrap();
             assert!(qt.is_qwen4());
             let tools = vec![json!({"name": "get_weather", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}})];

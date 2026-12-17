@@ -1,0 +1,80 @@
+name: Speed report
+description: Decode and prefill speed on your machine, slower or faster than expected.
+title: "Speed: <model> on <GPUs>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reference numbers are in [docs/benchmarks.md](https://github.com/joaosump/luma/blob/main/docs/benchmarks.md).
+        Numbers from other machines help tune the defaults; a report of a slowdown between two releases is a bug
+        when it reproduces.
+  - type: textarea
+    id: machine
+    attributes:
+      label: Machine
+      description: GPU(s) with memory, driver and CUDA version, CPU model and core count, RAM size and type, the NVMe
+        drive the model is read from, and the PCIe link of each GPU if you know it.
+      placeholder: |
+        RTX 3090 24 GB + RTX 5090 32 GB, driver 590.xx, CUDA 13.x
+        16-core desktop CPU, 128 GB DDR5
+        PCIe 4.0 NVMe
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Luma release
+      description: The output of `luma-server --version`, or the release you built.
+      placeholder: 1.0.1 (abc1234)
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and quant
+      placeholder: Qwen3.8-Flash-Next, UD-IQ3_XXS
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The full `luma-server` command line, with the environment variables you set.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: context
+    attributes:
+      label: Context
+      description: The `--ctx` the server ran with, and the prompt length of the measured requests in tokens.
+      placeholder: --ctx 131072; prompts of 2K and 32K tokens
+    validations:
+      required: true
+  - type: input
+    id: decode
+    attributes:
+      label: Decode tok/s
+      placeholder: "42.1"
+    validations:
+      required: true
+  - type: input
+    id: prefill
+    attributes:
+      label: Prefill tok/s
+      description: New (uncached) prompt tokens per second, and at which prompt length.
+      placeholder: 850 at 32K
+  - type: textarea
+    id: method
+    attributes:
+      label: Method
+      description: How you measured (the dashboard, `/metrics`, `luma gen`, a client's timings), how many runs, whether
+        the prompt was cached, and with or without speculative decoding.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything else, such as the startup log's placement summary or numbers from another engine on the
+        same machine.

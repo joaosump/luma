@@ -190,9 +190,9 @@ impl QwenGpu<'_> {
         let n_attn = self.kblk_layers();
         let el = self.elastic.as_mut().unwrap();
         let mut n: usize = el.arrays.iter().map(|(r, _, _)| r.len() - r.mapped()).sum();
-        // [QW-S33] Dropping per-position `kraw` frees VRAM for all-resident models (qwen35b: +1.15 GiB at 524K).
-        // On hybrid models that still have CPU experts (qwenflash), keep the freed `kraw` granules in the reserve so
-        // low-context expert placement stays identical and full-context retains those extra GPU experts.
+        // [QW-S33] Dropping per-position `kraw` frees VRAM for all-resident models (Qwen4-35B-A3B: +1.15 GiB at
+        // 524K). On hybrid models that still have CPU experts (Qwen3.8-Flash-Next), keep the freed `kraw` granules in
+        // the reserve so low-context expert placement stays identical and full-context retains those extra GPU experts.
         if has_cpu {
             n += n_attn * ((el.cap - el.mapped) * self.c.idx_dim * 2 / el.gran);
         }

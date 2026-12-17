@@ -103,6 +103,7 @@ impl SafeTensors {
     }
 
     /// `experts::prefetch_file` (readahead on the cold-io helpers) of every shard opened, whole.
+    #[cfg(feature = "cuda")]
     pub fn prefetch(&self) {
         crate::experts::prefetch_file(self.maps.iter().flatten().map(|m| &m[..]));
     }
