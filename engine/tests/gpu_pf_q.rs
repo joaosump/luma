@@ -26,7 +26,7 @@ fn q_post_rope_bf16_matches_old_chain() {
     let mut seed = 0x1234_5678_9abc_def0u64;
     let (hd, rd) = (512usize, 64usize);
     let pos_vals = [0i32, 1, 7, 65536, 1_048_575];
-    for (rows, heads) in [(1usize, 4usize), (5, 4), (17, 4), (3, 64)] {
+    for (rows, heads) in [(1usize, 4usize), (5, 4), (17, 4), (3, 64), (512, 64)] {
         let cols = heads * hd;
         let n = rows * cols;
         let scratch_bits = rand_f16(&mut seed, n);
@@ -36,7 +36,7 @@ fn q_post_rope_bf16_matches_old_chain() {
         // rope theta 10000 / 160000 like the two tables; frequencies in [1e-5, 1]
         let theta = if heads % 8 == 0 { 160000.0f32 } else { 10000.0f32 };
         let freqs: Vec<f32> = (0..rd / 2).map(|i| theta.powf(-2.0 * i as f32 / rd as f32)).collect();
-        let pos: Vec<i32> = (0..rows).map(|r| pos_vals[r % pos_vals.len()]).collect();
+        let pos: Vec<i32> = (0..rows).map(|r| pos_vals[r % pos_vals.len()] + (r as i32 % 97)).collect();
 
         let scratch = g.alloc(n * 2).unwrap();
         let svh = g.alloc(cols * 2).unwrap();
@@ -70,8 +70,14 @@ fn q_post_rope_bf16_matches_old_chain() {
 
         let old: Vec<u16> = g.download(qbf_old.ptr, n).unwrap();
         let new: Vec<u16> = g.download(qbf_new.ptr, n).unwrap();
-        let bad = old.iter().zip(&new).filter(|(a, b)| a != b).count();
-        assert_eq!(bad, 0, "q_post_rope_bf16 {rows}x{cols}: {bad} of {n} bf16 outputs differ");
+        let bad: Vec<usize> = old.iter().zip(&new).enumerate().filter_map(|(i, (a, b))| (a != b).then_some(i)).collect();
+        if !bad.is_empty() {
+            let samples: Vec<String> = bad.iter().take(8).map(|&i| {
+                let (r, c) = (i / cols, i % cols);
+                format!("row {r} col {c} (dim {} head {} pos {}): old {:#06x} new {:#06x}", c % hd, c / hd, pos[r], old[i], new[i])
+            }).collect();
+            panic!("q_post_rope_bf16 {rows}x{cols}: {} of {n} bf16 outputs differ: {}", bad.len(), samples.join("; "));
+        }
     }
 }
 

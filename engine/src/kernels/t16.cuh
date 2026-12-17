@@ -2081,8 +2081,14 @@ extern "C" __global__ void q_post_rope_bf16(const __half *s, int lds, const __ha
       float sn, cs;
       sincosf(p * freqs[q0 + j], &sn, &cs);
       const float a = v[2 * j], b = v[2 * j + 1];
-      v[2 * j] = a * cs - b * sn;
-      v[2 * j + 1] = a * sn + b * cs;
+      // Explicit FMA grouping matches rope_pos's compiled code, which contracts a*s + b*c differently per architecture.
+      const float sb = __fmul_rn(sn, b);
+      v[2 * j] = __fmaf_rn(cs, a, -sb);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+      v[2 * j + 1] = __fmaf_rn(sn, a, __fmul_rn(cs, b));
+#else
+      v[2 * j + 1] = __fmaf_rn(cs, b, __fmul_rn(sn, a));
+#endif
     }
   }
   const __nv_bfloat162 p01 = __floats2bfloat162_rn(v[0], v[1]), p23 = __floats2bfloat162_rn(v[2], v[3]);
