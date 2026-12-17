@@ -1,6 +1,6 @@
 [package]
 name = "luma"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "MIT"
 description = "Frontier mixture-of-experts models on one GPU: tiered expert offloading and an OpenAI / Anthropic compatible server"
