@@ -2049,6 +2049,46 @@ extern "C" __global__ void t16_post_ld_v4(float *y, int ldy, const __half *svh, 
       __fmul_rn(v[3], __half2float(__high2half(h23))));
 }
 
+// [LUMA_PF_Q_BF16] Fused q_b epilogue: f16 GEMM output -> f32 (qwp_f16_f32), t16_post_ld_v4 (had128 * svh,
+// __fmul_rn), forward RoPE on the last rd dims of each head (rope_pos, same arithmetic), then the bf16 rounding
+// sparse_attn_tc_fast applies to q (pack_bf16: __floats2bfloat162_rn). q is [rows][ldq] bf16 (cols = heads * hd).
+// Bit-exact to qwp_f16_f32 + t16_post_ld_v4 + rope_pos + sparse_attn_tc_fast's q pack. grid ceil(rows * cols/128/4), block 128.
+extern "C" __global__ void q_post_rope_bf16(const __half *s, int lds, const __half *svh, const float *freqs,
+                                            const int *pos, __nv_bfloat16 *q, int rows, int cols, int ldq, int hd, int rd) {
+  pdl_entry();
+  const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = cols >> 7, lane = threadIdx.x & 31;
+  if (group >= rows * groups) return;
+  const int r = group / groups, c = (group % groups) * 128 + 4 * lane;
+  const uint2 rs = *(const uint2 *)(s + (size_t)r * lds + c);
+  const __half2 s01 = *reinterpret_cast<const __half2 *>(&rs.x);
+  const __half2 s23 = *reinterpret_cast<const __half2 *>(&rs.y);
+  float v[4] = {__half2float(__low2half(s01)), __half2float(__high2half(s01)),
+                __half2float(__low2half(s23)), __half2float(__high2half(s23))};
+  t16_had128_warp(v, lane);
+  const uint2 sv = *(const uint2 *)(svh + c);
+  const __half2 h01 = *reinterpret_cast<const __half2 *>(&sv.x);
+  const __half2 h23 = *reinterpret_cast<const __half2 *>(&sv.y);
+  v[0] = __fmul_rn(v[0], __half2float(__low2half(h01)));
+  v[1] = __fmul_rn(v[1], __half2float(__high2half(h01)));
+  v[2] = __fmul_rn(v[2], __half2float(__low2half(h23)));
+  v[3] = __fmul_rn(v[3], __half2float(__high2half(h23)));
+  const int dim = c % hd;
+  if (dim >= hd - rd) {
+    const float p = (float)pos[r];
+    const int q0 = (dim - (hd - rd)) >> 1;
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      float sn, cs;
+      sincosf(p * freqs[q0 + j], &sn, &cs);
+      const float a = v[2 * j], b = v[2 * j + 1];
+      v[2 * j] = a * cs - b * sn;
+      v[2 * j + 1] = a * sn + b * cs;
+    }
+  }
+  const __nv_bfloat162 p01 = __floats2bfloat162_rn(v[0], v[1]), p23 = __floats2bfloat162_rn(v[2], v[3]);
+  *(uint2 *)(q + (size_t)r * ldq + c) = make_uint2(*(const uint32_t *)&p01, *(const uint32_t *)&p23);
+}
+
 // [DS-P34] LUMA_PF_T16_FUSE: fused pack_f16 (strided f32 -> f16) + t16_pre (* suh, had128, -> f16) in one launch.
 // Bit-exact to pack_f16 + t16_pre (explicit __float2half rounding + __fmul_rn). grid ceil(rows * cols / 128 / 4), block 128.
 extern "C" __global__ void pack_t16_pre(const float *x, int ldx, __half *dst, const __half *suh, int cols, int rows) {

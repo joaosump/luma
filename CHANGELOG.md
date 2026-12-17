@@ -17,6 +17,12 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## Unreleased
+
+- DeepSeek prefill: fuse the `q_b` GEMM epilogue (f16 to f32, T16 post-transform, forward RoPE and bf16 packing) into one
+  kernel writing bf16 `q`, read directly by the fast tensor-core attention kernel (`LUMA_PF_Q_BF16`, on; `0` restores
+  the separate f32 passes). Bit-identical outputs.
+
 ## v1.0.2 - 2026-12-17
 
 Documentation and repository release, no change to the CUDA build or to model outputs.

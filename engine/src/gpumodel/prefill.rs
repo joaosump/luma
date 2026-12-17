@@ -364,6 +364,12 @@ fn pf_t16_fuse() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_T16_FUSE").is_ok_and(|v| v == "0"));
     *ON
 }
+/// LUMA_PF_Q_BF16 (read once; default on, 0 off): q_b's GEMM epilogue (f16 -> f32, t16 post, forward RoPE, bf16)
+/// in one kernel into a bf16 q buffer that `sparse_attn_tc_fast_qbf16` reads directly, bit-exact.
+fn pf_q_bf16() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_Q_BF16").is_ok_and(|v| v == "0"));
+    *ON
+}
 /// [DS-P35] LUMA_PF_ENGRAM_SMT (read once; default on, 0 off): pin `engram_pool` to SMT siblings (`engram_cpus`, 16..31)
 /// instead of `all_cpus` (0..31) so background engram gather does not preempt `CpuMoe` on P-cores 0..13, bit-exact.
 fn pf_engram_smt() -> bool {
@@ -1663,6 +1669,50 @@ impl GpuModel<'_> {
         self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, w16, y, n, w.cols, w.rows, ldy)
     }
 
+    /// LUMA_PF_Q_BF16: q_b's GEMM from a pre-dequantized f16 weight (`w16`) with the fused q epilogue (f16 output ->
+    /// t16 post -> forward RoPE -> bf16 q). Same pack_t16_pre and GEMM as `gemm_w16`, same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_w16_q_bf16(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, w16: u64, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, pos: u64, compressed: bool) -> Result<()> {
+        let g = &self.g;
+        let (k, nn) = (m1.k, m1.n);
+        let base = w.buf.ptr;
+        let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
+        let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
+        g.launch(self.k["pack_t16_pre"], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
+        g.gemm_f16h_c16(pb.act16.ptr, w16, pb.tmp.ptr, n, k, nn, nn)?;
+        self.q_post_rope_bf16(w, m1, pb.tmp.ptr, y, ldy, n, pos, compressed)
+    }
+
+    /// LUMA_PF_Q_BF16: q_b's GEMM without `LUMA_PF_ONCE_DQ` (dequantizes the layer's matrix into pb.w16 first), with
+    /// the same fused q epilogue. Same sequence as `gemm_m1_pack`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_m1_q_bf16(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, pos: u64, compressed: bool) -> Result<()> {
+        let g = &self.g;
+        let (k, nn) = (m1.k, m1.n);
+        let base = w.buf.ptr;
+        let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
+        let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
+        g.launch(self.k["pack_t16_pre"], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
+        let kn = if pf_once_dq() && m1.k2 == 12 { "dequant_m1x_f16_opt" } else { "dequant_m1x_f16" };
+        g.launch(self.k[kn], ((k as u32).div_ceil(512), (nn / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(pb.w16.ptr), Arg::I(nn as i32), Arg::I(k as i32)])?;
+        g.gemm_f16h_c16(pb.act16.ptr, pb.w16.ptr, pb.tmp.ptr, n, k, nn, nn)?;
+        self.q_post_rope_bf16(w, m1, pb.tmp.ptr, y, ldy, n, pos, compressed)
+    }
+
+    /// LUMA_PF_Q_BF16: `qwp_f16_f32` + `t16_post_ld_v4` + forward `rope_pos` + bf16 pack in one kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn q_post_rope_bf16(&self, w: &DMat, m1: &M1Dense, scratch: u64, y: u64, ldy: usize, n: usize, pos: u64, compressed: bool) -> Result<()> {
+        let (k, nn) = (m1.k, m1.n);
+        let svh = w.buf.ptr + crate::t16::trellis_bytes(m1.k2, k, nn) as u64 + 2 * k as u64;
+        let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
+        let c = &self.m.cfg;
+        let grid = ((n * (nn >> 7)) as u32).div_ceil(4);
+        self.g.launch(self.k["q_post_rope_bf16"], (grid, 1, 1), 128, 0, &[
+            Arg::P(scratch), Arg::I(nn as i32), Arg::P(svh), Arg::P(f.ptr), Arg::P(pos),
+            Arg::P(y), Arg::I(n as i32), Arg::I(nn as i32), Arg::I(ldy as i32), Arg::I(c.head_dim as i32), Arg::I(c.rope_dim as i32),
+        ])
+    }
+
     /// Pre-dequantize all dense matrices needed for layer `li`'s attention passes into pb.w16 (returns None if
     /// disabled, single-pass, i8-prefill active on non-EXL3 q_b/o_b, or total exceeds pb.w16).
     fn build_attn_w16(&self, pb: &PrefillBufs, li: usize, kv_end: usize, tn: usize) -> Result<Option<AttnW16>> {
@@ -2411,6 +2461,26 @@ impl GpuModel<'_> {
         let x = rowp(pb.x.ptr, d, 4);
         let posr = rowp(pb.pos.ptr, 1, 4);
         let l = &self.layers[li];
+        // LUMA_PF_Q_BF16: q_b output stays bf16 when the fast attention kernel (single bf16 q) will read it.
+        let q_bf16 = !kv_only
+            && pf_q_bf16()
+            && pf_t16_fuse()
+            && pb.attn_tc.fast
+            && n > 8
+            && ds_pf_fp16_acc() >= 2
+            && l.q_b.m1.as_ref().is_some_and(|m1| {
+                m1.batch == 1
+                    && m1.k == l.q_b.cols
+                    && m1.k % 128 == 0
+                    && m1.n == l.q_b.rows
+                    && m1.n == nh * hd
+                    && m1.n % 128 == 0
+                    && hd % 4 == 0
+                    && c.rope_dim % 4 == 0
+                    && c.rope_dim <= hd
+                    && (hd - c.rope_dim) % 4 == 0
+                    && n * m1.n * 2 <= pb.tmp.bytes
+            });
         if !kv_only {
             if let Some(wc) = aw {
                 self.gemm_w16(pb, &l.q_a, 0, wc.q_a, x, l.q_a.cols, pb.qr.ptr, l.q_a.rows, n)?;
@@ -2418,12 +2488,21 @@ impl GpuModel<'_> {
                 self.gemm(pb, &l.q_a, x, pb.qr.ptr, n)?;
             }
             self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
-            if let Some(wc) = aw {
-                self.gemm_w16(pb, &l.q_b, 0, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n)?;
+            if q_bf16 {
+                let m1 = l.q_b.m1.as_ref().unwrap();
+                if let Some(wc) = aw {
+                    self.gemm_w16_q_bf16(pb, &l.q_b, m1, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n, posr, compressed)?;
+                } else {
+                    self.gemm_m1_q_bf16(pb, &l.q_b, m1, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n, posr, compressed)?;
+                }
             } else {
-                self.gemm8(pb, I8_QB, &l.q_b, 0, l.q_b.rows, l.q_b.cols, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n)?;
+                if let Some(wc) = aw {
+                    self.gemm_w16(pb, &l.q_b, 0, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n)?;
+                } else {
+                    self.gemm8(pb, I8_QB, &l.q_b, 0, l.q_b.rows, l.q_b.cols, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n)?;
+                }
+                self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
             }
-            self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
         }
         let l = &self.layers[li];
         if let Some(wc) = aw {
@@ -2528,7 +2607,11 @@ impl GpuModel<'_> {
         let tq = std::time::Instant::now();
         if n > 8 {
             // many queries: tensor-core kernel (5x the CUDA-core one at 4K tokens, same results to a bf16 step)
-            pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, n, nh, hd)?;
+            if q_bf16 {
+                pb.attn_tc.launch_bf16q(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, n, nh, hd)?;
+            } else {
+                pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, n, nh, hd)?;
+            }
         } else {
             self.sparse_attn_small(n, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr)?;
         }

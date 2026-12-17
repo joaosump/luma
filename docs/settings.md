@@ -347,6 +347,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_MOE_SCHED` | on | Fused three-matrix EXL3 dequantization, allocation-free counting sort, and the CPU share started before GPU1's work is enqueued |
 | `LUMA_PF_ATTN_FUSE` | on | Fused norm, ablation and packing kernels around attention |
 | `LUMA_PF_ATTN_FAST` | off | *Experimental.* `1`: the tensor-core attention rounds q and p to one bf16 instead of two (about 1.6x faster attention kernel). Changes outputs |
+| `LUMA_PF_Q_BF16` | on | Fuse q_b's prefill epilogue (f16 output, t16 post, forward RoPE, bf16 packing) into bf16 q for the fast tensor-core attention kernel; `0` restores the separate f32 passes |
 | `LUMA_PF_T16_FUSE` | on | Fused packing and pre-Hadamard, vectorized post-processing on EXL3 dense prefill GEMMs |
 | `LUMA_PF_TAIL_DMA` | on | GPU1 and CPU partial sums copied into GPU memory by the copy engine and added in one fused tail kernel, instead of zero-copy adds over PCIe |
 | `LUMA_PF_IDX_CLEAN` | on | GPU-filled indexer positions, fused candidate block-max and masked decoder scoring |

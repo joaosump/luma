@@ -795,7 +795,7 @@ pub const KERNELS: &[&str] = &[
     "gather_t16_pre2", "t16_post_gu_pre", "t16_post_scatter_add",
     // EXL3 mul1 dense matrices (LUMA_DENSE_EXL3, t16.cuh)
     "m1f_gemv_10", "m1f_gemv_10_ef", "m1f_gemv_12", "m1f_gemv_12_ef", "m1f_gemv_12_old", "dequant_m1x_f16", "dequant_m1x_f16_opt", "t16_post_ld",
-    "t16_post_ld_v4", "pack_t16_pre", "pack_t16_pre_fp8", "pack_t16_pre_bf16",
+    "t16_post_ld_v4", "pack_t16_pre", "pack_t16_pre_fp8", "pack_t16_pre_bf16", "q_post_rope_bf16",
     // [DS-P33 / DS-P37 / DS-P39 / DS-P43] LUMA_PF_TAIL_DMA + LUMA_PF_ATTN_FUSE + LUMA_G1_OUT_BF16 + LUMA_PF_ENGRAM_BF16
     "moe_tail_fused", "moe_tail_fused_bf16", "hc_pre_rms_rows", "attn_tail_fused", "qwp_bf16_f32",
     "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias",

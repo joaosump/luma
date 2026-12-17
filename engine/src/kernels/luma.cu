@@ -590,7 +590,7 @@ __device__ __forceinline__ uint32_t pack_bf16(float a, float b) {
   return *(uint32_t *)&v;
 }
 
-template <bool SPLIT>
+template <bool SPLIT, bool QBF16>
 __device__ __forceinline__ void sparse_attn_tc_body(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
                                                     const uint8_t *comp, const int *comp_idx, int K, const float *sinks,
                                                     float *o, int H, float scale) {
@@ -618,7 +618,18 @@ __device__ __forceinline__ void sparse_attn_tc_body(const float *q, const __nv_b
   // Q fragments for this warp's S-phase slice: heads hb + mt*16 + {g, g+8}, dims ks*128 + kk*16 + {2c, 2c+8}
   int mt = w & 1, ks = w >> 1;
   uint32_t qa[NQ][8][4];  // SPLIT: q = hi + lo, both bf16
-  {
+  if constexpr (QBF16) {
+    // q is already bf16 [T][H][512]: the packed pair `pack_bf16(x.x, x.y)` of the f32 path is stored directly
+    const __nv_bfloat16 *qb = reinterpret_cast<const __nv_bfloat16 *>(q);
+    const __nv_bfloat16 *q0 = qb + ((size_t)t * H + hb + mt * 16 + g) * 512 + ks * 128 + 2 * c, *q1 = q0 + 8 * 512;
+#pragma unroll
+    for (int kk = 0; kk < 8; kk++) {
+      qa[0][kk][0] = *(const uint32_t *)(q0 + kk * 16);
+      qa[0][kk][1] = *(const uint32_t *)(q1 + kk * 16);
+      qa[0][kk][2] = *(const uint32_t *)(q0 + kk * 16 + 8);
+      qa[0][kk][3] = *(const uint32_t *)(q1 + kk * 16 + 8);
+    }
+  } else {
     const float *q0 = q + ((size_t)t * H + hb + mt * 16 + g) * 512 + ks * 128 + 2 * c, *q1 = q0 + 8 * 512;
 #pragma unroll
     for (int kk = 0; kk < 8; kk++) {
@@ -627,7 +638,7 @@ __device__ __forceinline__ void sparse_attn_tc_body(const float *q, const __nv_b
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         qa[0][kk][j] = pack_bf16(x[j].x, x[j].y);
-        if (SPLIT) {
+        if constexpr (SPLIT) {
           float hx = __bfloat162float(__float2bfloat16(x[j].x)), hy = __bfloat162float(__float2bfloat16(x[j].y));
           qa[NQ - 1][kk][j] = pack_bf16(x[j].x - hx, x[j].y - hy);
         }
@@ -812,13 +823,20 @@ extern "C" __global__ void __launch_bounds__(256) sparse_attn_tc(const float *q,
                                                                   const uint8_t *comp, const int *comp_idx, int K,
                                                                   const float *sinks, float *o, int H, int hd, float scale) {
   pdl_entry();
-  sparse_attn_tc_body<true>(q, win, win_idx, W, comp, comp_idx, K, sinks, o, H, scale);
+  sparse_attn_tc_body<true, false>(q, win, win_idx, W, comp, comp_idx, K, sinks, o, H, scale);
 }
 extern "C" __global__ void __launch_bounds__(256) sparse_attn_tc_fast(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
                                                                        const uint8_t *comp, const int *comp_idx, int K,
                                                                        const float *sinks, float *o, int H, int hd, float scale) {
   pdl_entry();
-  sparse_attn_tc_body<false>(q, win, win_idx, W, comp, comp_idx, K, sinks, o, H, scale);
+  sparse_attn_tc_body<false, false>(q, win, win_idx, W, comp, comp_idx, K, sinks, o, H, scale);
+}
+// [LUMA_PF_Q_BF16] the fast kernel reading a bf16 q buffer from `q_post_rope_bf16` (same arithmetic as packing f32 q)
+extern "C" __global__ void __launch_bounds__(256) sparse_attn_tc_fast_qbf16(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+                                                                           const uint8_t *comp, const int *comp_idx, int K,
+                                                                           const float *sinks, float *o, int H, int hd, float scale) {
+  pdl_entry();
+  sparse_attn_tc_body<false, true>(q, win, win_idx, W, comp, comp_idx, K, sinks, o, H, scale);
 }
 
 // store a [hd] f32 vector into a bf16 cache row
