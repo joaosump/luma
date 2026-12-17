@@ -1,0 +1,57 @@
+[package]
+name = "luma"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Frontier mixture-of-experts models on one GPU: tiered expert offloading and an OpenAI / Anthropic compatible server"
+repository = "https://github.com/joaosump/luma"
+publish = false
+
+[dependencies]
+memmap2 = "0.9"
+half = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+serde_json = "1"
+# optional arena-content exactness diagnostic, never on the inference hot path
+sha2 = "0.11"
+deepseek-recipe = "0.1"
+deepseek-recipe-core = "0.1"
+deepseek-recipe-encoding = "0.1"
+tokenizers = "0.23"
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["time"] }
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64 = "0.22"
+# the Qwen3.8 family (server/qwen): its Jinja chat template, Python's string methods in it, the output parser's
+# regexes, the prompt tokenizer's literal matcher, Python's float repr
+minijinja = { version = "3", features = ["preserve_order", "serde"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
+regex = "1"
+aho-corasick = "1"
+ryu = "1"
+# decode's Engram row reads (gpumodel/engram_io.rs)
+io-uring = { version = "0.7", optional = true }
+libc = "0.2"
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "cublas", "cuda-13000", "dynamic-loading"] }
+
+[dev-dependencies]
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+
+[[bin]]
+name = "luma-server"
+path = "src/bin/server.rs"
+
+[profile.release]
+debug = 1
+codegen-units = 4
+
+[features]
+default = []
+cuda = ["dep:cudarc", "dep:io-uring"]

@@ -1,0 +1,285 @@
+<!doctype html>
+<!-- Luma playground (GET /playground; LUMA_PLAYGROUND=0 turns it off): a chat over the server's own
+     /v1/chat/completions stream. Shares the dashboard's Darkmatter design system (/assets/theme.css, blocks.css,
+     fonts, icons and top bar); powered by /assets/playground.js and /assets/markdown.js. Sampling settings are sent
+     only when set here (empty fields keep the server's defaults from /props). Model and user text are built with
+     DOM createElement + textContent only (zero raw HTML parsing). Conversations stay in localStorage; the server keeps no text. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Luma playground</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/assets/luma-mark-64.png" type="image/png" sizes="64x64">
+<link rel="apple-touch-icon" href="/assets/luma-mark-180.png">
+<link rel="preload" href="/assets/GeistMono-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/theme.css">
+<link rel="stylesheet" href="/assets/blocks.css">
+<style>
+main.pg{max-width:1640px;margin:0 auto;padding:24px 28px 24px;display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:24px;align-items:start}
+@media (max-width:1100px){main.pg{grid-template-columns:1fr}}
+@media (max-width:820px){main.pg{padding:16px}}
+.conv{display:grid;gap:14px;min-width:0;min-height:calc(100vh - 60px - 48px);grid-template-rows:auto 1fr auto}
+.log{display:grid;gap:18px;align-content:start;min-width:0}
+
+/* server lifecycle banner (loading / draining / failed / offline) */
+.life-banner{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:var(--radius-lg);border:1px solid oklch(0.84 0.16 86 / 0.4);background:var(--warn-bg);font-size:13px;color:var(--foreground)}
+.life-banner[data-level=crit]{border-color:oklch(0.6368 0.2078 25.3313 / 0.45);background:var(--crit-bg)}
+.life-banner .msg{flex:1;min-width:0}
+
+/* turns: a gutter with who speaks, the turn beside it */
+.turn{display:grid;grid-template-columns:44px minmax(0,1fr);gap:12px;align-items:start}
+.gut{padding-top:4px;display:flex;justify-content:center}
+.gut img{width:24px;height:24px;border-radius:6px;display:block}
+.gut .you{font-size:12px;color:var(--muted-foreground);padding-top:2px}
+.turn.user .turn-body{padding:2px 0 0;display:grid;gap:8px;min-width:0}
+.turn.user .user-head{display:flex;align-items:center;gap:6px;min-height:26px}
+.turn.user .user-head time{color:var(--muted-foreground);font-size:12px}
+.turn.reply .card{display:grid;gap:12px;padding:14px 20px 16px}
+.turn-head{display:flex;align-items:center;gap:8px;min-height:30px;flex-wrap:wrap}
+.turn-head b{font-weight:600}
+.turn-head time{color:var(--muted-foreground);font-size:12px}
+.turn-acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto;opacity:.75;transition:opacity .15s ease-out}
+.turn:hover .turn-acts,.turn:focus-within .turn-acts{opacity:1}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.turn .chips:empty{display:none}
+
+/* inline user turn editor */
+.edit-box{display:grid;gap:8px}
+.edit-box textarea{width:100%;min-height:84px;max-height:40vh;padding:10px 12px;border:1px solid var(--ring);border-radius:var(--radius-md);background:var(--card);color:var(--foreground);font:400 14px/1.55 var(--font-sans);resize:vertical}
+.edit-bar{display:flex;align-items:center;gap:8px}
+
+/* live prefill progress inside streaming card */
+.pf-box{display:grid;gap:6px;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface-2);font-size:12.5px}
+.pf-row{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--muted-foreground);flex-wrap:wrap}
+.pf-row b{color:var(--foreground);font-weight:500}
+
+/* safe DOM-built markdown */
+.md{display:grid;gap:10px;min-width:0;max-width:96ch;line-height:1.6}
+.md p{white-space:pre-wrap;overflow-wrap:anywhere}
+.md h1{font-size:19px;margin-top:4px;border-bottom:1px solid var(--border);padding-bottom:4px}
+.md h2{font-size:16.5px;margin-top:4px}
+.md h3{font-size:15px;margin-top:2px}
+.md h4{font-size:14px;color:var(--muted-foreground)}
+.md ul,.md ol{margin:0;padding-left:22px;display:grid;gap:4px}
+.md li{white-space:pre-wrap;overflow-wrap:anywhere}
+.md li > ul,.md li > ol{margin-top:4px}
+.md blockquote{margin:0;padding:6px 12px;border-left:3px solid var(--accent);background:var(--surface-2);border-radius:0 var(--radius-sm) var(--radius-sm) 0;color:var(--muted-foreground);display:grid;gap:6px}
+.md hr{border:0;border-top:1px solid var(--border);margin:4px 0}
+.md a{color:var(--decode-ink);text-decoration:underline;text-decoration-color:oklch(0.74 0.06 196 / 0.5);overflow-wrap:anywhere}
+.md a:hover{text-decoration-color:var(--decode-ink)}
+.md del{color:var(--muted-foreground)}
+.md :not(pre) > code{background:var(--muted);border-radius:4px;padding:1px 5px;font-size:.9em}
+.md .md-table-wrap{max-width:100%}
+.md .md-table th,.md .md-table td{white-space:normal;overflow-wrap:anywhere}
+figure.code{margin:0;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--background);overflow:hidden;min-width:0}
+.code-head{display:flex;align-items:center;gap:8px;height:34px;padding:0 6px 0 12px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted-foreground)}
+.code-head .code-lang{color:var(--foreground);font-weight:500}
+.code-head .code-meta{font-size:11.5px;color:var(--muted-foreground)}
+figure.code pre{margin:0;padding:12px 14px;overflow:auto;font:400 13px/1.55 var(--font-mono);tab-size:4;color:var(--foreground)}
+figure.code[data-open] .code-head::after{content:"streaming";margin-left:auto;margin-right:6px;font-size:11.5px;color:var(--prefill)}
+figure.code[data-open] .code-head .btn{display:none}
+.code-head .btn{margin-left:auto}
+
+/* reasoning, tool calls, errors */
+details.think{border:1px solid var(--border);border-radius:var(--radius-md);padding:6px 10px;background:var(--surface-2)}
+details.think summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:6px;color:var(--muted-foreground);font-size:12.5px}
+details.think summary::-webkit-details-marker{display:none}
+details.think summary:hover{color:var(--foreground)}
+details.think summary svg.chev{transition:transform .15s ease-out}
+details.think[open] summary svg.chev{transform:rotate(90deg)}
+details.think summary .think-label{flex:1;min-width:0}
+details.think .body{margin-top:8px;padding:10px 12px;border-radius:var(--radius-sm);background:var(--background);color:var(--muted-foreground);font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto}
+.tools-list{display:grid;gap:8px}
+.tools-list:empty{display:none}
+.tool{border:1px solid oklch(0.5940 0.0443 196.0233 / 0.4);border-radius:var(--radius-md);overflow:hidden}
+.tool .code-head{color:var(--decode-ink);border-bottom-color:oklch(0.5940 0.0443 196.0233 / 0.25)}
+.tool .code-head b{color:var(--foreground);font-weight:600;font-family:var(--font-mono)}
+.tool pre{margin:0;padding:10px 14px;font:400 12.5px/1.55 var(--font-mono);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.prob .lim{white-space:pre-wrap;overflow-wrap:anywhere}
+.err-actions{grid-column:2 / -1;margin-top:6px;display:flex;gap:8px}
+
+/* images: in a user turn, and staged in the composer */
+.imgs{display:flex;gap:8px;flex-wrap:wrap}
+.imgs img{max-width:240px;max-height:180px;border-radius:var(--radius-md);border:1px solid var(--border);display:block}
+.staged{display:flex;gap:8px;flex-wrap:wrap;padding:12px 14px 0}
+.staged .thumb{position:relative;display:inline-flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface-2);overflow:hidden}
+.staged .thumb button{position:absolute;top:4px;right:4px;width:20px;height:20px;padding:0;border:0;border-radius:999px;background:var(--background);color:var(--foreground);cursor:pointer;display:grid;place-items:center;opacity:.9}
+.staged .thumb button:hover{background:var(--crit);color:#fff}
+.staged .thumb img{display:block;height:68px;max-width:130px;object-fit:cover}
+.staged .thumb span{font-size:10.5px;color:var(--muted-foreground);padding:2px 6px;white-space:nowrap}
+
+/* composer & context bar */
+.composer-wrap{position:sticky;bottom:16px;z-index:5;display:grid;gap:6px}
+.ctx-mini{display:flex;align-items:center;gap:10px;padding:0 6px;font-size:11.5px;color:var(--muted-foreground)}
+.ctx-mini .progress{flex:1;height:4px}
+.composer{display:grid;box-shadow:0 8px 24px -8px oklch(0 0 0 / 0.6);transition:border-color .15s ease-out,background-color .15s ease-out}
+.composer:focus-within{border-color:color-mix(in oklch,var(--primary) 55%,var(--border))}
+.composer.drag-over{border-color:var(--decode-ink);background:color-mix(in oklch,var(--decode) 10%,var(--card))}
+.composer textarea{display:block;width:100%;border:0;background:transparent;color:var(--foreground);font:400 14px/1.55 var(--font-sans);padding:14px 16px 6px;resize:none;min-height:68px;max-height:45vh;outline:none;overflow-y:auto}
+.composer textarea::placeholder{color:var(--muted-foreground);opacity:1}
+.cbar{display:flex;align-items:center;gap:8px;padding:8px 10px 10px 12px;flex-wrap:wrap}
+.cbar .status{flex:1;min-width:140px;font-size:12.5px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cbar .status[data-level=warn]{color:var(--warn)}
+.cbar .status[data-level=crit]{color:oklch(0.74 0.15 25)}
+kbd{border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:11.5px;color:var(--foreground)}
+
+/* first screen of an empty conversation */
+.start{display:grid;gap:10px;padding:8px 0 0 56px;max-width:84ch}
+.start h1{font-size:20px;letter-spacing:-0.02em}
+.start p{color:var(--muted-foreground);font-size:13.5px;line-height:1.6}
+
+/* sidebar: conversations, context meter, request settings, last reply */
+.side{position:sticky;top:76px;display:grid;gap:16px;max-height:calc(100vh - 96px);overflow-y:auto;padding-right:2px}
+@media (max-width:1100px){.side{position:static;max-height:none;overflow:visible}}
+.fields{display:grid;gap:12px}
+.field{display:grid;gap:5px;font-size:13px}
+.field small{color:var(--muted-foreground);font-size:11.5px}
+.field input,.field textarea{height:32px;border:1px solid var(--input);border-radius:var(--radius-md);background:oklch(0.2520 0 0 / 0.3);color:var(--foreground);
+  font:400 12.5px/1.4 var(--font-sans);padding:0 10px;transition:border-color .15s ease-out;width:100%}
+.field textarea{height:auto;min-height:76px;padding:8px 10px;resize:vertical}
+.field input::placeholder,.field textarea::placeholder{color:var(--muted-foreground);opacity:1}
+.field input:hover,.field textarea:hover{background-color:var(--muted)}
+.field input:focus-visible,.field textarea:focus-visible{outline:none;border-color:var(--ring)}
+.field select.select{width:100%}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+details.adv{border-top:1px solid var(--border);padding-top:10px}
+details.adv summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted-foreground);user-select:none}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary:hover{color:var(--foreground)}
+details.adv summary svg{transition:transform .15s ease-out}
+details.adv[open] summary svg{transform:rotate(90deg)}
+details.adv .adv-body{margin-top:10px;display:grid;gap:10px}
+
+/* saved conversations list */
+.chat-tools{display:flex;gap:6px;flex-wrap:wrap}
+.chat-search{height:30px;width:100%;border:1px solid var(--input);border-radius:var(--radius-md);background:oklch(0.2520 0 0 / 0.3);color:var(--foreground);font:400 12.5px/1 var(--font-sans);padding:0 9px}
+.chat-search::placeholder{color:var(--muted-foreground);opacity:1}
+.chat-list{display:grid;gap:4px;max-height:220px;overflow-y:auto}
+.chat-item{display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid transparent;border-radius:var(--radius-md);cursor:pointer;min-width:0;transition:background-color .12s ease-out,border-color .12s ease-out}
+.chat-item:hover{background:var(--muted)}
+.chat-item.active{background:oklch(0.5940 0.0443 196.0233 / 0.14);border-color:oklch(0.5940 0.0443 196.0233 / 0.4)}
+.chat-item .ci-main{flex:1;min-width:0;display:grid;gap:1px}
+.chat-item .ci-title{font-size:12.5px;color:var(--foreground);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-item .ci-meta{font-size:11px;color:var(--muted-foreground);white-space:nowrap}
+.chat-item .ci-acts{display:inline-flex;gap:2px;flex:none}
+.ctx-card{display:grid;gap:6px}
+.ctx-card .ctx-head{display:flex;justify-content:space-between;font-size:12.5px;gap:8px}
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" id="brand" href="/" aria-label="Luma dashboard" title="Luma"><img class="mark" src="/assets/luma-mark-64.png" width="30" height="30" alt=""><b>Luma</b></a>
+  <span class="slash" aria-hidden="true">/</span>
+  <span class="model" id="model">–</span>
+  <span class="badge solid ctx" id="ctx" hidden></span>
+  <nav class="pills" aria-label="Pages"><a href="/">Dashboard</a><a href="/playground" aria-current="page">Playground</a></nav>
+  <span class="grow"></span>
+  <span class="conn" id="endpoint">/v1/chat/completions, streamed</span>
+  <span class="badge" id="pill" data-state="idle"><span class="dot"></span><span id="pill-t">Ready</span></span>
+  <button type="button" class="btn outline sm" id="toggle-chats" aria-expanded="true" data-tip="Show or hide saved chats"><svg class="i sm" aria-hidden="true"><use href="/assets/icons.svg#panel-left"></use></svg>Chats</button>
+  <button type="button" class="btn outline sm" id="clear"><svg class="i sm" aria-hidden="true"><use href="/assets/icons.svg#plus"></use></svg>New chat</button>
+</header>
+<div class="sr-only" aria-live="polite" id="announce"></div>
+<main class="pg">
+  <section class="conv" aria-label="Conversation">
+    <div class="life-banner" id="life-banner" hidden>
+      <span class="msg" id="life-msg"></span>
+      <button type="button" class="btn outline xs" id="life-retry">Check now</button>
+      <button type="button" class="btn ghost xs icon-btn" id="life-dismiss" aria-label="Dismiss notice"><svg class="i xs" aria-hidden="true"><use href="/assets/icons.svg#x"></use></svg></button>
+    </div>
+    <div class="log" id="log"></div>
+    <div class="composer-wrap">
+      <div class="ctx-mini" id="ctx-mini" hidden>
+        <span id="ctx-mini-label">Context</span>
+        <div class="progress" id="ctx-mini-bar"><i></i></div>
+        <span id="ctx-mini-val"></span>
+      </div>
+      <form class="card composer" id="form">
+        <div class="staged" id="pending" hidden></div>
+        <textarea id="input" rows="3" aria-label="Message" placeholder="Message the model"></textarea>
+        <div class="cbar">
+          <input type="file" id="file-input" accept="image/*" multiple hidden>
+          <button type="button" class="btn outline sm" id="attach-btn" hidden data-tip="Attach image (or drag &amp; drop / paste)"><svg class="i sm" aria-hidden="true"><use href="/assets/icons.svg#image"></use></svg>Image</button>
+          <span class="status" id="status" role="status"><kbd>Enter</kbd> sends · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>Esc</kbd> stops</span>
+          <button type="button" class="btn outline sm" id="stop" disabled><svg class="i sm" aria-hidden="true"><use href="/assets/icons.svg#square"></use></svg>Stop</button>
+          <button type="submit" class="btn primary sm" id="send"><svg class="i sm" aria-hidden="true"><use href="/assets/icons.svg#arrow-up"></use></svg>Send</button>
+        </div>
+      </form>
+    </div>
+  </section>
+  <aside class="side">
+    <section class="card block" id="chats-card">
+      <header class="card-head">
+        <div class="titles"><h2 class="card-title">Conversations</h2><p class="card-desc" id="chats-desc">Saved in this browser</p></div>
+        <div class="actions">
+          <button type="button" class="btn outline xs" id="export-json" data-tip="Export active chat as JSON">JSON</button>
+          <button type="button" class="btn outline xs" id="export-md" data-tip="Export active chat as Markdown">MD</button>
+          <button type="button" class="btn outline xs" id="import-btn" data-tip="Import a JSON chat">Import</button>
+          <input type="file" id="import-input" accept="application/json,.json" hidden>
+        </div>
+      </header>
+      <div class="card-body">
+        <input type="search" class="chat-search" id="chat-search" placeholder="Search conversations…" aria-label="Search conversations">
+        <div class="chat-list" id="chat-list"></div>
+      </div>
+    </section>
+
+    <section class="card block">
+      <header class="card-head">
+        <div class="titles"><h2 class="card-title">Request</h2><p class="card-desc">Sent only when set; empty keeps server default.</p></div>
+        <div class="actions"><button type="button" class="btn ghost xs" id="reset-settings" data-tip="Reset all sampling fields to server defaults">Reset</button></div>
+      </header>
+      <div class="card-body fields">
+        <label class="field">System prompt<textarea id="system" rows="3" placeholder="none"></textarea></label>
+        <div class="pair">
+          <label class="field">Temperature<input id="temperature" type="number" min="0" max="2" step="0.05" placeholder="default"></label>
+          <label class="field">top_p<input id="top_p" type="number" min="0" max="1" step="0.01" placeholder="default"></label>
+        </div>
+        <label class="field">max_tokens <small>1 or more; empty: server default</small><input id="max_tokens" type="number" min="1" step="1" placeholder="default"></label>
+        <div class="pair">
+          <label class="field">Thinking<select class="select" id="thinking">
+            <option value="">default</option>
+            <option value="high">high</option>
+            <option value="medium">medium</option>
+            <option value="low">low</option>
+            <option value="none">none (off)</option>
+          </select></label>
+          <label class="field" id="ablate-wrap" hidden>ablate<select class="select" id="ablate">
+            <option value="">default</option>
+            <option value="true">on</option>
+            <option value="false">off</option>
+          </select></label>
+        </div>
+        <details class="adv" id="adv-sampling">
+          <summary><svg class="i sm" aria-hidden="true"><use href="/assets/icons.svg#chevron-right"></use></svg>Advanced sampling</summary>
+          <div class="adv-body">
+            <div class="pair">
+              <label class="field">top_k<input id="top_k" type="number" min="0" step="1" placeholder="default"></label>
+              <label class="field">presence_penalty<input id="presence_penalty" type="number" min="-2" max="2" step="0.1" placeholder="default"></label>
+            </div>
+            <div class="pair">
+              <label class="field">seed<input id="seed" type="number" step="1" placeholder="random"></label>
+              <label class="field" id="reasoning-budget-wrap" hidden>reasoning_budget<input id="reasoning_budget_tokens" type="number" min="0" step="64" placeholder="default"></label>
+            </div>
+          </div>
+        </details>
+        <p class="hint" id="defaults-hint">Sampling fields left empty use the server's defaults.</p>
+      </div>
+    </section>
+
+    <section class="card block">
+      <header class="card-head"><div class="titles"><h2 class="card-title">Last reply</h2><p class="card-desc" id="last-desc">No reply yet.</p></div></header>
+      <div class="card-body">
+        <div class="ctx-card" id="ctx-side" hidden>
+          <div class="ctx-head"><span class="muted">Context window</span><span id="ctx-side-val"></span></div>
+          <div class="progress" id="ctx-side-bar"><i></i></div>
+        </div>
+        <dl class="facts" id="last"></dl>
+      </div>
+    </section>
+  </aside>
+</main>
+<script type="module" src="/assets/playground.js"></script>
+</body>
+</html>

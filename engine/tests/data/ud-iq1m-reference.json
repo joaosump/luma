@@ -1,0 +1,29 @@
+{
+ "ud-q6k": {
+  "tensor": "blk.0.attn_q_b.weight (UD-IQ1_M shard 2)",
+  "byte_offset_in_tensor": 0,
+  "blocks": 64,
+  "type": "Q6_K",
+  "blocks_sha256": "5f1c146a51f11a03562bdc5bbb41fb059f883212b5b45f44008c91e2f859a78b",
+  "f32_sha256": "dc4cf68671a01fdfbd281a3325b23908ad8844ba8ea056afb7f5dab42f0b223c",
+  "expected": "gguf-py gguf.quants.dequantize (llama.cpp 7ab4ee7ba)"
+ },
+ "ud-q5k": {
+  "tensor": "blk.27.ffn_gate_shexp.weight (UD-IQ1_M)",
+  "byte_offset_in_tensor": 0,
+  "blocks": 40,
+  "type": "Q5_K",
+  "blocks_sha256": "264395fc69fae0bd6e43abb0ec8634d1cae8eb05bcbe67bb6c2dec05d4934120",
+  "f32_sha256": "63d2127bd6e8c5cb75171844e11fa2243bdd97b20ad6877cfa804d6e0d837c7f",
+  "expected": "gguf-py gguf.quants.dequantize (llama.cpp 7ab4ee7ba)"
+ },
+ "ud-iq4nl": {
+  "tensor": "per_layer_token_embd.weight (engram IQ4_NL)",
+  "byte_offset_in_tensor": 55298665872,
+  "blocks": 128,
+  "type": "IQ4_NL",
+  "blocks_sha256": "97816631e39fe3f54cee996f56009b3deaace619abe85b14d8947b66b1826e90",
+  "f32_sha256": "b99165311a09ef630093cbc8b9cc5a0a95d3fe5ce5d0a20552969b7e22ffd38f",
+  "expected": "gguf-py gguf.quants.dequantize (llama.cpp 7ab4ee7ba)"
+ }
+}
