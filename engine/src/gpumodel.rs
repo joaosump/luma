@@ -781,8 +781,11 @@ pub const KERNELS: &[&str] = &[
     "mxfp4_codes_f32", "indexer_score_i8", "publish_pred", "dequant_f16_x8", "hc_dots_t", "hc_dots_t12m12", "dequant_q2_0_x8", "dequant_ptq1_0_x8",
     "dequant_i8_iq_rows", "hc_bcast", "hc_post_pre_mb", "kv_finish", "rope_fp8", "l2_prefetch", "l2_prefetch_ld", "gemv_q6p1", "gemv_q6p_sk1", "gemv_f16_1",
     "gemv_f16_sk1", "gemv_bf16_sk1", "router_publish", "combine_defer", "gemv_fp8b32_o", "gemv_fp8b32_o1", "ablate_rows",
+    "gemv_bf16_pair",
     // LUMA_ROUTER_PAR (luma.cu router_topk_block)
     "router_topk_par", "router_publish_par",
+    // decode hc mixes + lookahead top-k/publish fusions
+    "hc_reduce_finish", "lookahead_pub",
     // LUMA_LANE (t16.cuh, luma.cu)
     "lane_wait", "lane_plan_gpu", "lane_prep", "lane_gemv", "lane_gemv_opt", "lane_prep_span2", "lane_gemv_span2", "lane_publish",
     // one-token decode kernels ported from lxe/dsx
@@ -793,6 +796,8 @@ pub const KERNELS: &[&str] = &[
     // T16 / EXL3 mul1 experts in prefill (t16.cuh)
     "dequant_t16_f16", "dequant_m1_f16", "dequant_m1_f16_3", "t16_pre", "t16_post", "t16_post_gu",
     "gather_t16_pre2", "t16_post_gu_pre", "t16_post_scatter_add",
+    // dual-K second run accumulates into out in t16d_post_down_p_*_add
+    "t16d_post_down_p_add", "t16d_post_down_p_pf_add",
     // EXL3 mul1 dense matrices (LUMA_DENSE_EXL3, t16.cuh)
     "m1f_gemv_10", "m1f_gemv_10_ef", "m1f_gemv_12", "m1f_gemv_12_ef", "m1f_gemv_12_old", "dequant_m1x_f16", "dequant_m1x_f16_opt", "t16_post_ld",
     "t16_post_ld_v4", "pack_t16_pre", "pack_t16_pre_fp8", "pack_t16_pre_bf16", "q_post_rope_bf16",
@@ -2042,16 +2047,38 @@ impl<'m> GpuModel<'m> {
             let k = crate::handoff::lookahead_k();
             let ln = &self.layers[li + 1];
             let (logits, pidx) = (self.tmp.ptr, self.tmp2.ptr + 2048);
-            self.gemv_t(&ln.gate_w, x, logits, 1)?;
             // [pred] LUMA_LOOKAHEAD_P: logits += U (V x), layer li's correction of layer li + 1's router on this input
-            if let Some(lp) = self.la_pred.as_ref() {
+            let corr = if let Some(lp) = self.la_pred.as_ref() {
                 let (t1, t2) = (lp.scratch.ptr, lp.scratch.ptr + (4 * lp.r) as u64);
-                self.gemv_t(&lp.v[li], x, t1, 1)?;
+                self.g.launch(
+                    self.k["gemv_bf16_pair"],
+                    ((c.n_experts + lp.r) as u32, 1, 1),
+                    128,
+                    0,
+                    &[Arg::P(ln.gate_w.buf.ptr), Arg::P(lp.v[li].buf.ptr), Arg::P(x), Arg::P(logits), Arg::P(t1), Arg::I(c.n_experts as i32), Arg::I(lp.r as i32), Arg::I(c.dim as i32)],
+                )?;
                 self.gemv_t(&lp.u[li], t1, t2, 1)?;
-                self.g.launch(self.k["add_inplace"], ((c.n_experts as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(logits), Arg::P(t2), Arg::I(c.n_experts as i32)])?;
+                t2
+            } else {
+                self.gemv_t(&ln.gate_w, x, logits, 1)?;
+                0
+            };
+            if self.router_par {
+                let nthr = ((c.n_experts as u32) + 31) & !31;
+                self.g.launch(
+                    self.k["lookahead_pub"],
+                    (1, 1, 1),
+                    nthr,
+                    0,
+                    &[Arg::P(logits), Arg::P(corr), Arg::P(ln.gate_bias.ptr), Arg::I(c.n_experts as i32), Arg::I(k as i32), Arg::P(self.bonus_ptr(li + 1)), Arg::P(d0), Arg::I(seq as i32)],
+                )?;
+            } else {
+                if corr != 0 {
+                    self.g.launch(self.k["add_inplace"], ((c.n_experts as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(logits), Arg::P(corr), Arg::I(c.n_experts as i32)])?;
+                }
+                self.route_topk(1, logits, ln.gate_bias.ptr, pidx, pidx + 256, k, self.bonus_ptr(li + 1))?;
+                self.g.launch(self.k["publish_pred"], (1, 1, 1), 32, 0, &[Arg::P(pidx), Arg::I(k as i32), Arg::P(d0), Arg::I(seq as i32)])?;
             }
-            self.route_topk(1, logits, ln.gate_bias.ptr, pidx, pidx + 256, k, self.bonus_ptr(li + 1))?;
-            self.g.launch(self.k["publish_pred"], (1, 1, 1), 32, 0, &[Arg::P(pidx), Arg::I(k as i32), Arg::P(d0), Arg::I(seq as i32)])?;
         }
         match self.exp0.as_ref() {
             Some(s0) if t == 1 => s0.run_device(&self.g, li, idx_buf, idx_buf + 256, c.top_k, x, self.out0.ptr)?,
@@ -2556,8 +2583,7 @@ impl<'m> GpuModel<'m> {
             // dots split 8 ways for more blocks, then the per-token reduction
             let part = s.tmp2.ptr + HC_PART_OFF;
             s.g.launch(s.k["hc_part"], (25, 1, 8), 256, 0, &[Arg::P(fnw.0.buf.ptr), Arg::P(s.h.ptr), Arg::P(part), Arg::I((c.hc * c.dim) as i32), Arg::I(8)])?;
-            s.g.launch(s.k["hc_reduce"], (1, 1, 1), 32, 0, &[Arg::P(part), Arg::P(out.ptr), Arg::I((c.hc * c.dim) as i32), Arg::I(8), Arg::F(c.eps)])?;
-            s.g.launch(s.k["hc_finish_w"], (1, 1, 1), 32, 0, &[Arg::P(out.ptr), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(1)])
+            s.g.launch(s.k["hc_reduce_finish"], (1, 1, 1), 32, 0, &[Arg::P(part), Arg::P(out.ptr), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::I((c.hc * c.dim) as i32), Arg::I(8), Arg::F(c.eps), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32)])
         })?;
         self.g.record_aux(self.ev_mix)
     }

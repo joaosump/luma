@@ -578,7 +578,7 @@ extern "C" __global__ void t16d_post_down(const float *__restrict__ pd, int S, c
 // a token's K picks one after another in one warp (16 warps a token at n = 2048). grid T n / 128, block 32 max(K, 4).
 // PF (t16d_post_down_p_pf, QW_PF_L2): the picks' residency and svh values are read before the kernel's own PDL wait
 // (sel / tab: written by qw_route, three launches back); only the partial sums are the previous kernel's.
-template <bool PF>
+template <bool PF, bool ADD>
 __device__ __forceinline__ void t16d_post_down_p_body(const float *__restrict__ pd, int S, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
                                                       const unsigned char *__restrict__ base, int layer, int E, int K, int T, int k, int n, int k2,
                                                       float *__restrict__ out) {
@@ -620,18 +620,32 @@ __device__ __forceinline__ void t16d_post_down_p_body(const float *__restrict__ 
     if (kk >= K) break;
     if (rmask >> kk & 1u) o += vs[kk][threadIdx.x] * svk[kk];
   }
-  out[(size_t)t * n + 128 * b + threadIdx.x] = o;
+  const size_t oi = (size_t)t * n + 128 * b + threadIdx.x;
+  if constexpr (ADD) out[oi] += o;
+  else out[oi] = o;
 }
 extern "C" __global__ void t16d_post_down_p(const float *__restrict__ pd, int S, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
                                             const unsigned char *__restrict__ base, int layer, int E, int K, int T, int k, int n, int k2,
                                             float *__restrict__ out) {
   pdl_entry();
-  t16d_post_down_p_body<false>(pd, S, sel, tab, base, layer, E, K, T, k, n, k2, out);
+  t16d_post_down_p_body<false, false>(pd, S, sel, tab, base, layer, E, K, T, k, n, k2, out);
 }
 extern "C" __global__ void t16d_post_down_p_pf(const float *__restrict__ pd, int S, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
                                                const unsigned char *__restrict__ base, int layer, int E, int K, int T, int k, int n, int k2,
                                                float *__restrict__ out) {
-  t16d_post_down_p_body<true>(pd, S, sel, tab, base, layer, E, K, T, k, n, k2, out);
+  t16d_post_down_p_body<true, false>(pd, S, sel, tab, base, layer, E, K, T, k, n, k2, out);
+}
+// Dual-K layers: the second run's post_down adds into the first run's out (the separate add_inplace, same FADD).
+extern "C" __global__ void t16d_post_down_p_add(const float *__restrict__ pd, int S, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
+                                                const unsigned char *__restrict__ base, int layer, int E, int K, int T, int k, int n, int k2,
+                                                float *__restrict__ out) {
+  pdl_entry();
+  t16d_post_down_p_body<false, true>(pd, S, sel, tab, base, layer, E, K, T, k, n, k2, out);
+}
+extern "C" __global__ void t16d_post_down_p_pf_add(const float *__restrict__ pd, int S, const int *__restrict__ sel, const ExpSlot *__restrict__ tab,
+                                                   const unsigned char *__restrict__ base, int layer, int E, int K, int T, int k, int n, int k2,
+                                                   float *__restrict__ out) {
+  t16d_post_down_p_body<true, true>(pd, S, sel, tab, base, layer, E, K, T, k, n, k2, out);
 }
 
 // [qwen4-35b] t16d_post_gu and the down's t16d_prep in one launch (QW_T16_PAR): warp (pick j, 128-block b of h) makes

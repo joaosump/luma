@@ -382,7 +382,7 @@ fn slot_kinds(c: &ExpCfg, maps: &[&HashMap<(usize, usize), Slot>]) -> Result<(Ve
 }
 
 /// the T16-family kernels the stores load: T16's (t16d_gemv_*) and EXL3 mul1's (m1d_gemv_*) decode
-const T16_KERNELS: [&str; 63] = [
+const T16_KERNELS: [&str; 65] = [
     "t16d_prep", "t16d_prep_gu",
     "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5",
     "m1d_gemv_3", "m1d_gemv_4", "m1d_gemv_5", "m1d_gemv_6", "m1d_gemv_8", "m1d_gemv_10", "m1d_gemv_12",
@@ -398,6 +398,7 @@ const T16_KERNELS: [&str; 63] = [
     "m1d_gemv_gu_8_ef_opt", "m1d_gemv_gu_10_ef_opt", "m1d_gemv_gu_12_ef_opt",
     "m1d_gemv_gu_8_ef_pf_opt", "m1d_gemv_gu_10_ef_pf_opt", "m1d_gemv_gu_12_ef_pf_opt",
     "t16d_post_gu_prep_pf", "t16d_post_down_p_pf",
+    "t16d_post_down_p_add", "t16d_post_down_p_pf_add",
 ];
 
 fn gemv_name(t: GType) -> Result<&'static str> {
@@ -1238,22 +1239,21 @@ impl GpuExperts {
         match (t16[l], t16_b[l]) {
             // [DS-D104] Dual-K pure T16 / EXL3 layer: primary pair in tab16 -> out, secondary pair in tab0 -> o2, out += o2
             (Some((kg, kd)), Some((kg2, kd2))) => {
-                self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd, tab16, f)?;
+                self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd, tab16, f, 0)?;
                 let o2 = f.t16.as_ref().unwrap().ptr + T16Ptrs::bytes(MAXT * MAXK, self.dim, self.inter) as u64;
-                self.run_t16(g, l, sel, wts, k, t, x, o2, kg2, kd2, tab0, f)?;
-                let n = t * self.dim;
-                g.launch(self.k["add_inplace"], ((n as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(out), Arg::P(o2), Arg::I(n as i32)])
+                self.run_t16(g, l, sel, wts, k, t, x, o2, kg2, kd2, tab0, f, out)?;
+                Ok(())
             }
             // a layer of T16 and codebook experts: the codebook kernels into out, t16.cuh into the T16
             // scratch's tail (both write every token's row), then out += that
             (Some((kg, kd)), None) if mixed[l] => {
                 self.run_iq(g, l, sel, wts, k, t, x, out, f)?;
                 let o2 = f.t16.as_ref().unwrap().ptr + T16Ptrs::bytes(MAXT * MAXK, self.dim, self.inter) as u64;
-                self.run_t16(g, l, sel, wts, k, t, x, o2, kg, kd, tab16, f)?;
+                self.run_t16(g, l, sel, wts, k, t, x, o2, kg, kd, tab16, f, 0)?;
                 let n = t * self.dim;
                 g.launch(self.k["add_inplace"], ((n as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(out), Arg::P(o2), Arg::I(n as i32)])
             }
-            (Some((kg, kd)), None) => self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd, tab16, f),
+            (Some((kg, kd)), None) => self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd, tab16, f, 0),
             (None, _) => self.run_iq(g, l, sel, wts, k, t, x, out, f),
         }
     }
@@ -1328,7 +1328,7 @@ impl GpuExperts {
     /// several launches (the IQ path reads them once). EXL3 mul1 types (tg / td) take the m1d_gemv_*
     /// GEMVs, the rest is layout-only and shared.
     #[allow(clippy::too_many_arguments)]
-    fn run_t16(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, tg: GType, td: GType, tab_ptr: u64, f: &Fast) -> Result<()> {
+    fn run_t16(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, tg: GType, td: GType, tab_ptr: u64, f: &Fast, add: u64) -> Result<()> {
         let Some(sb) = f.t16.as_ref() else { bail!("T16 layer {l} without T16 scratch") };
         let (dim, inter, picks) = (self.dim, self.inter, t * k);
         let b = T16Ptrs::carve(sb.ptr, picks, dim, inter);
@@ -1454,10 +1454,22 @@ impl GpuExperts {
         }
         g.launch(gemv(td, kd), blocks(picks * dim / 32 * sd), 128, 0, &[Arg::P(b.xpd), Arg::P(b.xdd), Arg::P(b.xsd), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(2), Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(sd as i32), Arg::P(b.pd)])?;
         if par {
-            g.launch(self.k[if pf { "t16d_post_down_p_pf" } else { "t16d_post_down_p" }], ((t * dim / 128) as u32, 1, 1), 32 * k.max(4) as u32, 0, &[Arg::P(b.pd), Arg::I(sd as i32), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(kd as i32), Arg::P(out)])
+            let kn = match (pf, add != 0) {
+                (true, true) => "t16d_post_down_p_pf_add",
+                (false, true) => "t16d_post_down_p_add",
+                (true, false) => "t16d_post_down_p_pf",
+                (false, false) => "t16d_post_down_p",
+            };
+            let dst = if add != 0 { add } else { out };
+            g.launch(self.k[kn], ((t * dim / 128) as u32, 1, 1), 32 * k.max(4) as u32, 0, &[Arg::P(b.pd), Arg::I(sd as i32), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(kd as i32), Arg::P(dst)])?;
         } else {
-            g.launch(self.k["t16d_post_down"], blocks(t * dim / 128), 128, 0, &[Arg::P(b.pd), Arg::I(sd as i32), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(kd as i32), Arg::P(out)])
+            g.launch(self.k["t16d_post_down"], blocks(t * dim / 128), 128, 0, &[Arg::P(b.pd), Arg::I(sd as i32), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(kd as i32), Arg::P(out)])?;
+            if add != 0 {
+                let n = t * dim;
+                g.launch(self.k["add_inplace"], ((n as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(add), Arg::P(out), Arg::I(n as i32)])?;
+            }
         }
+        Ok(())
     }
 }
 

@@ -1822,6 +1822,52 @@ extern "C" __global__ void router_publish_par(const float *logits, const float *
   }
 }
 
+// Lookahead router with optional low-rank correction, top-k and PRED publication in one launch. Grid 1, block E
+// rounded up to 32 (E <= 512, k <= 32): router_topk_block's keys and picks, `logits += corr` when corr is non-null.
+extern "C" __global__ void lookahead_pub(const float *__restrict__ logits, const float *__restrict__ corr,
+                                         const float *__restrict__ bias, int E, int k, const float *__restrict__ sel_bonus,
+                                         uint8_t *xch, uint32_t seq) {
+  pdl_entry();
+  __shared__ uint32_t wk[2][16];
+  __shared__ int wi[2][16];
+  const int e = threadIdx.x, lane = e & 31, wid = e >> 5, nw = (E + 31) >> 5;
+  uint32_t key = 0u;
+  if (e < E) {
+    float x = corr ? logits[e] + corr[e] : logits[e];
+    float bv = bias[e];
+    float sv = sel_bonus ? sel_bonus[e] : 0.f;
+    float sp = x > 20.f ? x : log1pf(expf(x));
+    float s = sqrtf(sp);
+    float kk = s + bv + sv;
+    if (isnan(kk)) kk = -INFINITY;
+    key = tk_key(kk);
+  }
+  int mine = 0;
+  for (int r = 0; r < k; r++) {
+    const int b = r & 1;
+    const uint32_t m = __reduce_max_sync(0xffffffffu, key);
+    const unsigned bal = __ballot_sync(0xffffffffu, key == m);
+    if (lane == 0) {
+      wk[b][wid] = m;
+      wi[b][wid] = (wid << 5) + __ffs(bal) - 1;
+    }
+    asm volatile("bar.sync 1, %0;" ::"r"(nw << 5) : "memory");
+    const uint32_t ck = lane < nw ? wk[b][lane] : 0u;
+    const uint32_t cm = __reduce_max_sync(0xffffffffu, ck);
+    const unsigned cb = __ballot_sync(0xffffffffu, lane < nw && ck == cm);
+    int bi = wi[b][__ffs(cb) - 1];
+    if (bi >= E) bi = r;
+    if (e == bi) key = TK_KEY_NEGINF;
+    if (wid == 0 && lane == r) mine = bi;
+  }
+  if (wid == 0 && lane < k) ((int *)(xch + 768 + 64))[lane] = mine;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    *(volatile uint32_t *)(xch + 768) = seq;
+  }
+}
+
 // lookahead: the next layer's predicted picks (k ids) into the exchange at XCH_PRED + 64, then the
 // PRED flag (XCH_PRED) = seq: the CPU worker prefetches those experts while the GPU runs the next attention.
 extern "C" __global__ void publish_pred(const int *ids, int k, uint8_t *xch, uint32_t seq) {
@@ -3162,6 +3208,47 @@ extern "C" __global__ void hc_finish_w(float *mixes, const float *scale, const f
   __syncwarp();
   if (lane < 16) o[8 + lane] = c;
 }
+// Decode hc mixes (T = 1): hc_reduce + hc_finish_w in one warp, the same sums and Sinkhorn order.
+extern "C" __global__ void hc_reduce_finish(const float *__restrict__ part, float *__restrict__ mixes,
+                                            const float *__restrict__ scale, const float *__restrict__ base,
+                                            int hcd, int S, float eps, float hc_eps, int iters) {
+  pdl_entry();
+  const int lane = threadIdx.x & 31;
+  float ss = 0.f;
+  for (int s = 0; s < S; s++) ss += part[((size_t)24) * S + s];
+  float r = rsqrtf(ss / hcd + eps);
+  if (lane < 24) {
+    float acc = 0.f;
+    for (int s = 0; s < S; s++) acc += part[(size_t)lane * S + s];
+    mixes[lane] = acc * r;
+  }
+  __syncwarp();
+  float m = lane < 24 ? mixes[lane] : 0.f;
+  __syncwarp();
+  if (lane < 4) mixes[lane] = 1.f / (1.f + expf(-(m * scale[0] + base[lane]))) + hc_eps;
+  else if (lane < 8) mixes[lane] = 2.f / (1.f + expf(-(m * scale[1] + base[lane])));
+  float c = __shfl_sync(0xffffffffu, m, (lane & 15) + 8) * scale[2] + base[(lane & 15) + 8];
+  float mx = c;
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+  c = expf(c - mx);
+  float s = c + __shfl_xor_sync(0xffffffffu, c, 1);
+  s += __shfl_xor_sync(0xffffffffu, s, 2);
+  c = c / s + hc_eps;
+  s = c + __shfl_xor_sync(0xffffffffu, c, 4);
+  s += __shfl_xor_sync(0xffffffffu, s, 8);
+  c = c / (s + hc_eps);
+  for (int it = 0; it < iters - 1; it++) {
+    s = c + __shfl_xor_sync(0xffffffffu, c, 1);
+    s += __shfl_xor_sync(0xffffffffu, s, 2);
+    c = c / (s + hc_eps);
+    s = c + __shfl_xor_sync(0xffffffffu, c, 4);
+    s += __shfl_xor_sync(0xffffffffu, s, 8);
+    c = c / (s + hc_eps);
+  }
+  __syncwarp();
+  if (lane < 16) mixes[8 + lane] = c;
+}
 
 // Q8_0 repacked, one row per warp, 4 independent 16-byte loads in flight per lane (latency hiding).
 extern "C" __global__ void __launch_bounds__(128) gemv_q8u(const int8_t *__restrict__ qs, const float *__restrict__ x,
@@ -3323,6 +3410,32 @@ extern "C" __global__ void gemv_f16_sk1(const void *w, const float *x, float *y,
   pdl_entry(); gemv_sk_plain<1>(w, x, y, rows, k, 1, k, rows); }
 extern "C" __global__ void gemv_bf16_sk1(const void *w, const float *x, float *y, int rows, int k) {
   pdl_entry(); gemv_sk_plain<30>(w, x, y, rows, k, 1, k, rows); }
+// Lookahead: gate_w x and the low-rank V x in one launch (both BF16 matrices over the same x). Grid rows0 + rows1,
+// block 128, the same per-row reduction as gemv_bf16_sk1; the predictions only choose CPU prefetches.
+extern "C" __global__ void gemv_bf16_pair(const void *w0, const void *w1, const float *__restrict__ x, float *__restrict__ y0,
+                                          float *__restrict__ y1, int rows0, int rows1, int k) {
+  pdl_entry();
+  __shared__ float red[4];
+  const int r = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const bool second = r >= rows0;
+  const void *w = second ? w1 : w0;
+  const int rr = second ? r - rows0 : r;
+  float *y = second ? y1 : y0;
+  float acc = 0.f;
+  const size_t base = (size_t)rr * k;
+  for (int i = threadIdx.x * 4; i < k; i += blockDim.x * 4) {
+    float w0v = __bfloat162float(((const __nv_bfloat16 *)w)[base + i]);
+    float w1v = __bfloat162float(((const __nv_bfloat16 *)w)[base + i + 1]);
+    float w2v = __bfloat162float(((const __nv_bfloat16 *)w)[base + i + 2]);
+    float w3v = __bfloat162float(((const __nv_bfloat16 *)w)[base + i + 3]);
+    float4 a = *(const float4 *)(x + i);
+    acc += w0v * a.x + w1v * a.y + w2v * a.z + w3v * a.w;
+  }
+  float s = warp_sum(acc);
+  if (lane == 0) red[wid] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) y[rr] = red[0] + red[1] + red[2] + red[3];
+}
 extern "C" __global__ void gemv_f32_sk(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) {
   pdl_entry(); gemv_sk_plain<0>(w, x, y, rows, k, T, ldx, ldy); }
 
