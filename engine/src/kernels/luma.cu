@@ -4438,6 +4438,81 @@ extern "C" __global__ void combine_post_pre_mb(const float *__restrict__ a, cons
   if (collapse) y[i] = bf16r(m[0] * n[0] + m[1] * n[1] + m[2] * n[2] + m[3] * n[3]);
 }
 
+// LUMA_G1_SPLIT: combine_post_pre_mb with GPU1's sum in two rows (a dual-K layer's two type pairs, computed on GPU1's
+// two streams), added here in the order t16d_post_down_p_add adds them (first + second), then into v as before.
+// The same bits.
+extern "C" __global__ void combine_post_pre_mb_s(const float *__restrict__ a, const float *__restrict__ out0,
+                                                 const uint8_t *__restrict__ xch, int dim, int use_cpu, int use_gpu1,
+                                                 float *__restrict__ h, const float *__restrict__ mixes,
+                                                 float *__restrict__ y, int collapse) {
+  pdl_entry();
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= dim) return;
+  const volatile float *yc = (const volatile float *)(xch + XCH_X + 32 * dim);
+  const volatile float *y1 = (const volatile float *)(xch + XCH_X + 64 * dim);
+  float v = a[i] + out0[i];
+  if (use_cpu) v += yc[i];
+  if (use_gpu1) {
+    const float g = y1[i] + y1[dim + i];
+    v += g;
+  }
+  float xv = bf16r(v);
+  const float *m = mixes;
+  float r0 = h[i], r1 = h[dim + i], r2 = h[2 * dim + i], r3 = h[3 * dim + i], n[4];
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    n[k] = bf16r(m[4 + k] * xv + m[8 + k] * r0 + m[12 + k] * r1 + m[16 + k] * r2 + m[20 + k] * r3);
+    h[k * dim + i] = n[k];
+  }
+  if (collapse) y[i] = bf16r(m[0] * n[0] + m[1] * n[1] + m[2] * n[2] + m[3] * n[3]);
+}
+
+// LUMA_G1_SPLIT: combine_post_pre_norm with GPU1's sum in two rows (see combine_post_pre_mb_s). The same bits.
+extern "C" __global__ __launch_bounds__(1024, 1) void combine_post_pre_norm_s(
+    const float *__restrict__ a, const float *__restrict__ out0, const uint8_t *__restrict__ xch,
+    int dim, int use_cpu, int use_gpu1, float *__restrict__ h, const float *__restrict__ mixes,
+    const float *__restrict__ w, float *__restrict__ y, float eps, int round) {
+  pdl_entry();
+  __shared__ float sh[32];
+  int tid = threadIdx.x;
+  const volatile float *yc = (const volatile float *)(xch + XCH_X + 32 * dim);
+  const volatile float *y1 = (const volatile float *)(xch + XCH_X + 64 * dim);
+  float xp[8];
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    int i = tid + j * 1024;
+    if (i < dim) {
+      float v = a[i] + out0[i];
+      if (use_cpu) v += yc[i];
+      if (use_gpu1) {
+        const float g = y1[i] + y1[dim + i];
+        v += g;
+      }
+      float xv = bf16r(v);
+      float r0 = h[i], r1 = h[dim + i], r2 = h[2 * dim + i], r3 = h[3 * dim + i], n[4];
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        n[k] = bf16r(mixes[4 + k] * xv + mixes[8 + k] * r0 + mixes[12 + k] * r1 + mixes[16 + k] * r2 + mixes[20 + k] * r3);
+        h[k * dim + i] = n[k];
+      }
+      float xval = bf16r(mixes[0] * n[0] + mixes[1] * n[1] + mixes[2] * n[2] + mixes[3] * n[3]);
+      xp[j] = xval;
+      ss += xval * xval;
+    }
+  }
+  ss = block_sum(ss, sh);
+  float r = rsqrtf(ss / dim + eps);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    int i = tid + j * 1024;
+    if (i < dim) {
+      float o = w[i] * (xp[j] * r);
+      y[i] = round ? bf16r(o) : o;
+    }
+  }
+}
+
 // [DS-D99] LUMA_COMBINE_NORM (default on; 0 off): fused combine_post_pre_mb (collapse = 1) + next layer's rmsnorm
 // (attn_norm or out_norm). Grid (1, 1, 1), block 1024. Bit-exact to combine_post_pre_mb + rmsnorm (dim <= 8192).
 extern "C" __global__ __launch_bounds__(1024, 1) void combine_post_pre_norm(

@@ -839,6 +839,21 @@ impl Gpu {
         unsafe { check(cu::cuStreamWriteValue32_v2(self.stream, addr, value, 0), "cuStreamWriteValue32") }
     }
 
+    /// `wait_value` on the stream `launch` goes to (the aux stream between `set_aux(true)` and `set_aux(false)`)
+    pub fn wait_value_cur(&self, addr: u64, value: u32) -> Result<()> {
+        unsafe {
+            check(
+                cu::cuStreamWaitValue32_v2(self.cur.get(), addr, value, cu::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32),
+                "cuStreamWaitValue32",
+            )
+        }
+    }
+
+    /// `write_value` on the stream `launch` goes to
+    pub fn write_value_cur(&self, addr: u64, value: u32) -> Result<()> {
+        unsafe { check(cu::cuStreamWriteValue32_v2(self.cur.get(), addr, value, 0), "cuStreamWriteValue32") }
+    }
+
     /// on the main stream, or on the aux stream while `set_aux(true)` holds
     pub fn launch(&self, k: Kernel, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         self.launch_on(self.cur.get(), k, grid, block, smem, args, 1)

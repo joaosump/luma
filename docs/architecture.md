@@ -211,6 +211,11 @@ VRAM. It changes the model's routing (logged at load); off by default.
 - **Indexer.** Decode's index layers score only the candidate blocks' keys (`LUMA_IDX_CAND`), `LUMA_IDX_QP` query
   pairs per scoring block, with the query chain on the main stream right after qr (`LUMA_IDX_QFIRST`); dedicated
   single-token scoring and fused indexer / compressor kernels (`LUMA_IDX_OPT`, `LUMA_IDX_FUSE`) are bit-exact.
+- **GPU1's experts.** GPU1 waits for each layer's route in a one-thread kernel spinning on the handoff flag
+  (`LUMA_G1_SPIN`) rather than a stream wait. When GPU1 holds experts of both quantization types of a dual-K layer, the
+  two type pairs run on GPU1's two streams at once, each summed into its own row of the exchange slot and raising its
+  own flag; GPU0's combine adds the two rows in the order the one-stream path adds them (`LUMA_G1_SPLIT`). GPU0 queues
+  its waits for the hyper-connection mixes and GPU1 ahead of the CPU's (`LUMA_WAIT_EARLY`). All three are bit-exact.
 - **L2 prefetch.** While GPU0 waits for the CPU, the next layer's attention weights are pulled into L2 with real loads
   on a low-priority stream of their own (`LUMA_L2PF_LD`, on GPUs with at least 64 MB of L2; `=0` uses `cp.async.bulk`
   prefetch hints); bit-exact.

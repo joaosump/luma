@@ -17,6 +17,13 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.1.2 - 2026-12-18
+
+- DeepSeek decode: on the second GPU, a dual-K layer's two quantization-type pairs run on two streams at once
+  (`LUMA_G1_SPLIT`) and each layer's route is awaited by a spinning kernel instead of a stream wait
+  (`LUMA_G1_SPIN`); GPU0 queues its waits for the hyper-connection mixes and the second GPU ahead of the CPU's
+  (`LUMA_WAIT_EARLY`). About 2% faster decode with two GPUs. Bit-identical outputs.
+
 ## v1.1.1 - 2026-12-17
 
 - Decode: fuse the hyper-connection reduce/finish pair, the lookahead routing GEMVs, its top-k/prediction publication

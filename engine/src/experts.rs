@@ -1143,6 +1143,29 @@ impl GpuExperts {
         }
     }
 
+    /// [DS-D104] whether layer `l` is a dual-K layer on the fast path (two T16 / EXL3 type pairs run one after the other,
+    /// the second's down adding into the first's output)
+    pub fn is_dual(&self, l: usize) -> bool {
+        let (.., t16, t16_b, _) = self.cur();
+        self.fast.is_some() && t16[l].is_some() && t16_b[l].is_some()
+    }
+
+    /// LUMA_G1_SPLIT: one of a dual-K layer's two type pairs for one token (`second`: tab0's pair, else tab16's) on the
+    /// GPU's current stream, its sum written (not added) to `out`, on its own half of the T16 scratch, so the two pairs
+    /// can run on two streams at once; the caller adds the two sums in the second pair's order (first + second).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_pair(&self, g: &Gpu, l: usize, second: bool, sel: u64, wts: u64, k: usize, x: u64, out: u64) -> Result<()> {
+        let Some(f) = self.fast.as_ref() else { bail!("run_pair: expert store is not repacked") };
+        let (tab0, tab16, _, t16, t16_b, _) = self.cur();
+        let (Some((kg, kd)), Some((kg2, kd2))) = (t16[l], t16_b[l]) else { bail!("run_pair: layer {l} is not dual-K") };
+        anyhow::ensure!(2 * T16Ptrs::bytes(k, self.dim, self.inter) <= T16Ptrs::bytes(MAXT * MAXK, self.dim, self.inter), "run_pair: {k} picks");
+        if second {
+            self.run_t16_at(g, l, sel, wts, k, 1, x, out, kg2, kd2, tab0, f, 0, T16Ptrs::bytes(k, self.dim, self.inter) as u64)
+        } else {
+            self.run_t16_at(g, l, sel, wts, k, 1, x, out, kg, kd, tab16, f, 0, 0)
+        }
+    }
+
     /// Device pointers to the active residency tables `(tab, tab16)` (includes active lent tail / swaps).
     pub fn cur_tabs(&self) -> (u64, u64) {
         let (t0, t1, ..) = self.cur();
@@ -1329,9 +1352,15 @@ impl GpuExperts {
     /// GEMVs, the rest is layout-only and shared.
     #[allow(clippy::too_many_arguments)]
     fn run_t16(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, tg: GType, td: GType, tab_ptr: u64, f: &Fast, add: u64) -> Result<()> {
+        self.run_t16_at(g, l, sel, wts, k, t, x, out, tg, td, tab_ptr, f, add, 0)
+    }
+
+    /// run_t16 on the T16 scratch from byte `soff` on
+    #[allow(clippy::too_many_arguments)]
+    fn run_t16_at(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, tg: GType, td: GType, tab_ptr: u64, f: &Fast, add: u64, soff: u64) -> Result<()> {
         let Some(sb) = f.t16.as_ref() else { bail!("T16 layer {l} without T16 scratch") };
         let (dim, inter, picks) = (self.dim, self.inter, t * k);
-        let b = T16Ptrs::carve(sb.ptr, picks, dim, inter);
+        let b = T16Ptrs::carve(sb.ptr + soff, picks, dim, inter);
         let (tab, base, e) = (Arg::P(tab_ptr), Arg::P(self.buf.ptr), Arg::I(self.n_experts as i32));
         let (li, ki, ti) = (Arg::I(l as i32), Arg::I(k as i32), Arg::I(t as i32));
         let blocks = |warps: usize| ((warps as u32).div_ceil(4), 1, 1);

@@ -2,8 +2,10 @@
 //!
 //! GPU0 publishes each layer's picks and expert input (`publish_route`) and raises `route`. The CPU worker thread
 //! (spinning on core 16) computes the RAM-resident experts and raises `cpu`. GPU1's stream waits on `route`
-//! (cuStreamWaitValue32), runs its resident experts and raises `gpu1`. GPU0 waits on both and adds everything
-//! (`combine_experts`). Flags are sequence numbers: token k, layer l -> k * n_layers + l + 1.
+//! (a spinning kernel in one-token decode, else cuStreamWaitValue32), runs its resident experts and raises `gpu1`
+//! (with `LUMA_G1_SPLIT`, a dual-K layer's second type pair runs on GPU1's aux stream and raises `GPU1B`). GPU0 waits
+//! on all of them and adds everything (`combine_experts`). Flags are sequence numbers: token k, layer l ->
+//! k * n_layers + l + 1.
 
 use crate::cpu::moe::{CpuMoe, ExpertW};
 use crate::cpu::pool::{Pool, p_cores, pin_to};
@@ -128,6 +130,8 @@ pub fn lane_check() -> bool {
     *C
 }
 pub const LANE: usize = DIAG - 256;
+/// LUMA_G1_SPLIT: GPU1's flag for the second type pair of a dual-K layer (its sum in row 1 of GPU1's slot)
+pub const GPU1B: usize = DIAG - 192;
 pub fn lane_out_off(dim: usize) -> usize {
     X + 5 * MAXT * 4 * dim
 }

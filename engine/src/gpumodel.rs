@@ -273,6 +273,11 @@ pub struct GpuModel<'m> {
     exp0: Option<crate::experts::GpuExperts>,
     g1: Option<Gpu>,
     exp1: Option<crate::experts::GpuExperts>,
+    /// LUMA_G1_SPLIT (one-token decode): this layer's two GPU1 type pairs run on GPU1's two streams, each sum in its own
+    /// row of GPU1's slot (set by step_layer for the layer it enqueues)
+    g1_split_layer: bool,
+    /// LUMA_G1_SPIN: GPU1's spin_wait kernel (None: cuStreamWaitValue32)
+    g1_spin: Option<crate::gpu::Kernel>,
     out0: Buf,
     /// per-token constants (window slots, visible compressed rows per ratio), uploaded once per token
     tokp: Buf,
@@ -808,6 +813,8 @@ pub const KERNELS: &[&str] = &[
     "add_rows", "gather_rows",
     // LUMA_FUSE_TAIL (T1 + D-ABL): fused decode tail kernels
     "combine_post_pre_mb", "combine_post_pre_norm", "combine_defer_post_pre_mb", "ablate_post_pre_norm", "router_publish_par_nox",
+    // LUMA_G1_SPLIT: the fused combines with GPU1's sum in two rows
+    "combine_post_pre_mb_s", "combine_post_pre_norm_s",
     // LUMA_ROUTER_FUSE (R2): vectorized BF16 router GEMV fused with router_publish_par_nox
     "gemv_bf16_router_pub",
     // LUMA_IDX_OPT (IDX-1) + LUMA_IDX_FUSE (B1-waits micro-fusions)
@@ -1177,6 +1184,8 @@ impl<'m> GpuModel<'m> {
             exp0: None,
             g1: None,
             exp1: None,
+            g1_split_layer: false,
+            g1_spin: None,
             n_routed: [0; 3],
             ev0: vec![],
             ev1: vec![],
@@ -1362,6 +1371,12 @@ impl<'m> GpuModel<'m> {
                 gm.exp1 = Some(crate::experts::GpuExperts::new(&g1, m, &b)?);
                 if pl.prefill_chunk > 0 {
                     gm.g1p = Some(prefill::Gpu1Prefill::new(&gm.g, &g1, m, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub)?);
+                }
+                // LUMA_G1_SPIN (default on; 0 off): in one-token decode GPU1's streams wait for the route in a one-thread
+                // kernel spinning on it (spin_wait) instead of cuStreamWaitValue32, whose polling of host memory starts
+                // GPU1's experts a few us later
+                if !std::env::var("LUMA_G1_SPIN").is_ok_and(|v| v == "0") {
+                    gm.g1_spin = Some(g1.kernel("spin_wait")?);
                 }
                 gm.g1 = Some(g1);
             }
@@ -1884,13 +1899,37 @@ impl<'m> GpuModel<'m> {
         let c = &self.m.cfg;
         let d1 = self.xch_dev.1;
         let seq = self.seq_base + li as u32 + 1;
-        g1.wait_value(d1 + crate::handoff::ROUTE as u64, seq)?;
+        // LUMA_G1_SPIN: one-token decode only
+        let spin = self.g1_spin.filter(|_| t == 1);
+        let route = d1 + crate::handoff::ROUTE as u64;
+        let wait_route = |g1: &Gpu| -> Result<()> {
+            match spin {
+                Some(k) => g1.launch(k, (1, 1, 1), 1, 0, &[Arg::P(route), Arg::I(seq as i32), Arg::P(0)]),
+                None => g1.wait_value_cur(route, seq),
+            }
+        };
+        wait_route(g1)?;
         let ev = |k: usize| if self.ev1.is_empty() { Ok(()) } else { g1.record(self.ev1[li * 2 + k], false) };
         ev(0)?;
         // picks, weights and x read where GPU0 published them and the sum written where GPU0 reads it
         // (mapped host memory): no copies around the experts (an htod + dtoh cost ~16 us per layer)
         use crate::handoff::{SEL, WTS, X};
         let (sel, wts, xin, out) = (d1 + SEL as u64, d1 + WTS as u64, d1 + X as u64, d1 + xch.y_gpu1_off() as u64);
+        if t == 1 && self.g1_split_layer {
+            // LUMA_G1_SPLIT: the first type pair here into row 0, the second on GPU1's aux stream (its own route wait
+            // and flag) into row 1; GPU0 waits for both flags and adds the rows (combine_*_s)
+            s1.run_pair(g1, li, false, sel, wts, c.top_k, xin, out)?;
+            ev(1)?;
+            g1.write_value(d1 + crate::handoff::GPU1 as u64, seq)?;
+            g1.set_aux(true);
+            let r = (|| {
+                wait_route(g1)?;
+                s1.run_pair(g1, li, true, sel, wts, c.top_k, xin, out + (4 * c.dim) as u64)?;
+                g1.write_value_cur(d1 + crate::handoff::GPU1B as u64, seq)
+            })();
+            g1.set_aux(false);
+            return r;
+        }
         if t == 1 {
             s1.run_device(g1, li, sel, wts, c.top_k, xin, out)?;
         } else {
@@ -2105,15 +2144,37 @@ impl<'m> GpuModel<'m> {
             self.l2_prefetch_attn(li + 1)?;
         }
         self.ev(li, 4)?;
+        let use1 = self.exp1.is_some();
+        let join_mix = t == 1 && self.verify_t == 0;
+        let split1 = use1 && t == 1 && self.g1_split_layer;
+        // LUMA_WAIT_EARLY (default on; 0 off): the waits the CPU's flag nearly always follows go first (each stream
+        // wait costs the front end a few us even when satisfied): the decode FFN half's hc mixes (aux stream), then
+        // GPU1's flags, the CPU's last. Stream order only: the same bits.
+        static WAIT_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_WAIT_EARLY").is_ok_and(|v| v == "0"));
+        if *WAIT_EARLY {
+            if join_mix {
+                self.hc_join()?;
+            }
+            if use1 {
+                self.flag_wait(d0 + crate::handoff::GPU1 as u64, seq)?;
+            }
+            if split1 {
+                self.flag_wait(d0 + crate::handoff::GPU1B as u64, seq)?;
+            }
+        }
         self.flag_wait(d0 + crate::handoff::CPU as u64, seq)?;
         self.ev(li, 5)?;
-        let use1 = self.exp1.is_some();
-        if use1 {
-            self.flag_wait(d0 + crate::handoff::GPU1 as u64, seq)?;
-        }
-        if t == 1 && self.verify_t == 0 {
-            // the decode FFN half's hc mixes (aux stream), joined where the stream waits anyway
-            self.hc_join()?;
+        if !*WAIT_EARLY {
+            if use1 {
+                self.flag_wait(d0 + crate::handoff::GPU1 as u64, seq)?;
+            }
+            if split1 {
+                self.flag_wait(d0 + crate::handoff::GPU1B as u64, seq)?;
+            }
+            if join_mix {
+                // the decode FFN half's hc mixes (aux stream), joined where the stream waits anyway
+                self.hc_join()?;
+            }
         }
         self.ev(li, 6)?;
         if deferred {
@@ -2135,9 +2196,11 @@ impl<'m> GpuModel<'m> {
             }
         } else if let Some(collapse) = fuse_hc {
             if let (true, Some((nw, round))) = (collapse, combine_norm) {
-                self.g.launch(self.k["combine_post_pre_norm"], (1, 1, 1), 1024, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::P(self.h.ptr), Arg::P(self.mix_f.ptr), Arg::P(nw), Arg::P(self.x.ptr), Arg::F(c.eps), Arg::I(round as i32)])?;
+                let kn = if split1 { "combine_post_pre_norm_s" } else { "combine_post_pre_norm" };
+                self.g.launch(self.k[kn], (1, 1, 1), 1024, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::P(self.h.ptr), Arg::P(self.mix_f.ptr), Arg::P(nw), Arg::P(self.x.ptr), Arg::F(c.eps), Arg::I(round as i32)])?;
             } else {
-                self.g.launch(self.k["combine_post_pre_mb"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::P(self.h.ptr), Arg::P(self.mix_f.ptr), Arg::P(self.x.ptr), Arg::I(collapse as i32)])?;
+                let kn = if split1 { "combine_post_pre_mb_s" } else { "combine_post_pre_mb" };
+                self.g.launch(self.k[kn], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::P(self.h.ptr), Arg::P(self.mix_f.ptr), Arg::P(self.x.ptr), Arg::I(collapse as i32)])?;
             }
         } else {
             self.g.launch(self.k["combine_experts"], (((t * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::I(t as i32)])?;
@@ -3652,22 +3715,28 @@ impl<'m> GpuModel<'m> {
             self.rmsnorm(self.x.ptr, &self.layers[li].ffn_norm, self.x.ptr, d, true)?;
         }
         self.mark(tm, "hc+norm")?;
+        let collapsed = li + 1 == c.n_layers || !c.engram_layers.contains(&(li + 1));
+        let has_ffn_abl = self.ablate_on && self.ablate.get(li).and_then(|s| s[ABL_FFN].as_ref()).is_some();
+        let fuse_hc = self.fuse_tail && c.hc == 4 && self.worker.is_some() && !self.skip_experts && self.verify_t == 0 && !has_ffn_abl;
+        // LUMA_G1_SPLIT (default on; 0 off): with the fused combines, a dual-K GPU1 layer's two type pairs run on GPU1's
+        // two streams at once instead of one after the other
+        static G1_SPLIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_G1_SPLIT").is_ok_and(|v| v == "0"));
+        self.g1_split_layer = *G1_SPLIT && fuse_hc && !self.defer && self.exp1.as_ref().is_some_and(|s| s.is_dual(li));
         // GPU1's layer enqueued here, not all 40 before layer 0's first launch (that cost GPU0 ~0.4 ms
         // per token of idle start); the host stays far ahead of both GPUs
         if self.worker.is_some() && !self.skip_experts {
             self.enqueue_gpu1_layer(li, 1)?;
             self.g.bind();
         }
-        let collapsed = li + 1 == c.n_layers || !c.engram_layers.contains(&(li + 1));
-        let has_ffn_abl = self.ablate_on && self.ablate.get(li).and_then(|s| s[ABL_FFN].as_ref()).is_some();
-        let fuse_hc = self.fuse_tail && c.hc == 4 && self.worker.is_some() && !self.skip_experts && self.verify_t == 0 && !has_ffn_abl;
         static COMBINE_NORM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_COMBINE_NORM").is_ok_and(|v| v == "0"));
         let do_combine_norm = *COMBINE_NORM && fuse_hc && collapsed && d <= 8192 && !self.defer && self.la2.is_none();
         let norm_arg = do_combine_norm.then(|| {
             if li + 1 < c.n_layers { (self.layers[li + 1].attn_norm.ptr, true) } else { (self.out_norm.ptr, false) }
         });
         let th = std::time::Instant::now();
-        if self.worker.is_some() { self.moe_fast(li, x_published, fuse_hc.then_some(collapsed), norm_arg)?; } else { self.moe(li)?; }
+        let r = if self.worker.is_some() { self.moe_fast(li, x_published, fuse_hc.then_some(collapsed), norm_arg) } else { self.moe(li) };
+        self.g1_split_layer = false;
+        r?;
         if self.worker.is_none() || self.skip_experts {
             // (else moe_fast_t joined the FFN half's hc mixes behind its expert waits)
             self.hc_join()?;
