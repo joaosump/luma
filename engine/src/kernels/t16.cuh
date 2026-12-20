@@ -1334,14 +1334,15 @@ extern "C" __global__ void lane_wait(const uint8_t *plan, uint32_t seq, uint32_t
 // Slot 0 at dplan[0..16] covers the last CPU expert (up to nb blocks); Slot 1 at dplan[16..32] covers the second-to-last
 // CPU expert when blocks > nb and Slot 0 took all nb blocks. Produces the exact same plan as handoff.rs with zero PCIe RTT.
 extern "C" __global__ void lane_plan_gpu(const int *sel, const ExpSlot *tab, const ExpSlot *tab16,
-                                         const unsigned long long *atab, const uint32_t *blocks_tab, int layer, int E,
-                                         int K, int nb, uint32_t *dplan) {
+                                         const unsigned long long *atab, const uint32_t *blocks_tab,
+                                         const uint32_t *g1_mask, int layer, int E, int K, int nb, uint32_t *dplan) {
   pdl_entry();
   int n_cpu = 0, prev_e = -1, last_e = -1;
   for (int j = 0; j < K; j++) {
     const int e = sel[j];
     const size_t idx = (size_t)layer * E + e;
-    const bool on_gpu = (tab && tab[idx].gate != ~0ull) || (tab16 && tab16[idx].gate != ~0ull) || (atab[idx * 3 + 2] == 1ull);
+    const bool on_g1_tail = g1_mask && ((g1_mask[idx >> 5] >> (idx & 31)) & 1u);
+    const bool on_gpu = (tab && tab[idx].gate != ~0ull) || (tab16 && tab16[idx].gate != ~0ull) || (atab[idx * 3 + 2] == 1ull) || on_g1_tail;
     if (!on_gpu) {
       n_cpu++;
       prev_e = last_e;

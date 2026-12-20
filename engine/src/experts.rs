@@ -854,19 +854,33 @@ impl GpuExperts {
     /// LUMA_LEND: enqueue on `s` the upload of `items` (raw GGUF bytes in page-locked memory: the arena's)
     /// into a new device buffer, repacked as this store's (fast) are, after uploading the residency tables of this store
     /// plus them; they take part from `tail_poll` / `tail_wait` on (`tail_end` drops them). Nothing here waits for the
-    /// upload: decode goes on beside it.
-    pub fn tail_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, items: &[((usize, usize), RawExpert)]) -> Result<()> {
+    /// upload: decode goes on beside it. `cap` (0 = tight sum of `items`) sets the tail buffer's byte span for
+    /// `LUMA_LEND_DEFRAG=1` and allocates `stage`/`tab`/`tab16` first so the top of the buffer can shrink cleanly.
+    pub fn tail_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, items: &[((usize, usize), RawExpert)], cap: usize, defrag: bool) -> Result<()> {
         anyhow::ensure!(self.fast.is_some() && self.tail.is_none(), "tail_begin: needs the repacked store and no tail");
         let c = self.cfg;
         let al = |n: usize| n.next_multiple_of(256);
         let total: usize = items.iter().map(|(_, x)| al(x.gate.len()) + al(x.up.len()) + al(x.down.len())).sum();
-        let buf = g.alloc(total.max(1))?;
+        let span = if defrag { cap.max(total).max(1) } else { total.max(1) };
+        // allocate stage and tables before buf so with `with_carve` (and elastic KV) they sit at the permanent low end of the slab
         let stage = g.alloc(items.iter().map(|(_, x)| x.gate.len().max(x.down.len())).max().unwrap_or(1))?;
+        let tab_len = c.n_layers * c.n_experts * 32;
+        let (tab, tab16) = (g.alloc(tab_len)?, g.alloc(tab_len)?);
+        let buf = g.alloc(span)?;
         // the layout first: the tables go up before the experts (a copy from pageable memory waits for the stream)
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        if defrag {
+            order.sort_by(|&a, &b| {
+                let sa = al(items[a].1.gate.len()) + al(items[a].1.up.len()) + al(items[a].1.down.len());
+                let sb = al(items[b].1.gate.len()) + al(items[b].1.up.len()) + al(items[b].1.down.len());
+                sb.cmp(&sa).then(a.cmp(&b))
+            });
+        }
         let mut slots = HashMap::new();
         let mut regions = HashMap::new();
         let mut off = buf.ptr;
-        for ((l, e), x) in items {
+        for &idx in &order {
+            let ((l, e), x) = &items[idx];
             anyhow::ensure!(!self.slots.contains_key(&(*l, *e)), "tail_begin: layer {l} expert {e} is in the store already");
             for t in [x.gu, x.dn] {
                 repacked_id(t)?;
@@ -883,7 +897,6 @@ impl GpuExperts {
         }
         let (t16, t16_b, mixed, iq_kinds) = slot_kinds(&c, &[&self.slots, &slots])?;
         let [a, b] = slot_tables(&c, &[&self.slots, &slots], self.buf.ptr, true, &t16, &t16_b);
-        let (tab, tab16) = (g.alloc(a.len())?, g.alloc(b.len())?);
         g.htod_bg(s, tab.ptr, &a)?;
         g.htod_bg(s, tab16.ptr, &b)?;
         // T16 layers the store did not have: their kernels and scratch
@@ -899,7 +912,8 @@ impl GpuExperts {
         // `tail_feed` (a few hundred per decode step, while the step runs) or all at once by `tail_wait`
         let kr = (self.k["repack_t16"], self.k["repack_expert"], self.k["repack_bytes"]);
         let mut work = Vec::with_capacity(3 * items.len());
-        for ((l, e), x) in items {
+        for &idx in &order {
+            let ((l, e), x) = &items[idx];
             let sl = &slots[&(*l, *e)];
             for (b, t, p, rows, k) in [(x.gate, x.gu, sl.gate, c.inter, c.dim), (x.up, x.gu, sl.up, c.inter, c.dim), (x.down, x.dn, sl.down, c.dim, c.inter)] {
                 // the arena outlives every tail (it is the process' pinned host memory)
@@ -908,7 +922,7 @@ impl GpuExperts {
         }
         let ready = g.event()?;
         let stage_ptr = stage.ptr;
-        self.tail = Some(Tail { _buf: buf, _stage: stage, tab, tab16, mixed, t16, t16_b, iq_kinds, ready, work, fed: 0, stage: stage_ptr, kr, active: false, n: items.len(), bytes: total, slots, regions, swap: None });
+        self.tail = Some(Tail { _buf: buf, _stage: stage, tab, tab16, mixed, t16, t16_b, iq_kinds, ready, work, fed: 0, stage: stage_ptr, kr, active: false, n: items.len(), bytes: span, slots, regions, swap: None });
         Ok(())
     }
 
@@ -949,48 +963,174 @@ impl GpuExperts {
     /// with them once the upload is done. Returns the entering experts placed. Between steps only, with no upload pending.
     /// `extra`: free regions of the tail's buffer besides the leaving ones (LUMA_LEND_KEEP: where a short
     /// prompt's prefill buffers were), each split among as many entering experts as it holds.
-    pub fn tail_swap_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, leaving: &[(usize, usize)], entering: &[((usize, usize), RawExpert)], extra: &[(u64, usize)]) -> Result<Vec<(usize, usize)>> {
+    #[allow(clippy::type_complexity)]
+    pub fn tail_swap_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, leaving: &[(usize, usize)], entering: &[((usize, usize), RawExpert)], extra: &[(u64, usize)], defrag: bool, scores: Option<&HashMap<(usize, usize), f64>>) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
         let c = self.cfg;
         let al = |n: usize| n.next_multiple_of(256);
         let base = &self.slots;
         let Some(t) = self.tail.as_mut() else { bail!("tail_swap_begin: no tail") };
         anyhow::ensure!(t.active && t.fed == t.work.len() && t.swap.is_none(), "tail_swap_begin: the tail must be on and idle");
         let (mut slots_a, mut regions) = (t.slots.clone(), t.regions.clone());
-        // (start, bytes, split): a leaving expert's region goes whole to one entering expert, as it always has
-        let mut free: Vec<(u64, usize, bool)> = vec![];
-        for k in leaving {
-            if let (Some(_), Some(r)) = (slots_a.remove(k), regions.remove(k)) {
-                free.push((r.0, r.1, false));
-            }
-        }
-        free.extend(extra.iter().map(|&(p, n)| (p, n, true)));
-        free.sort_by_key(|r| r.1);
         let mut slots_b = slots_a.clone();
-        let (mut placed, mut work, mut bytes) = (vec![], vec![], 0usize);
-        for ((l, e), x) in entering {
-            let k = (*l, *e);
-            if base.contains_key(&k) || slots_b.contains_key(&k) {
-                continue;
+        let (mut placed, mut extra_leaving, mut work, mut bytes) = (vec![], vec![], vec![], 0usize);
+        if defrag {
+            for k in leaving {
+                slots_a.remove(k);
+                slots_b.remove(k);
+                regions.remove(k);
             }
-            let need = al(x.gate.len()) + al(x.up.len()) + al(x.down.len());
-            let Some(i) = free.iter().position(|r| r.1 >= need) else { continue };
-            let (start, mut len, split) = free.remove(i);
-            if split {
-                if len - need >= 256 {
-                    let rest = (start + need as u64, len - need, true);
-                    let at = free.partition_point(|r| r.1 < rest.1);
-                    free.insert(at, rest);
+            let buf_lo = t._buf.ptr;
+            let buf_hi = buf_lo + t.bytes as u64;
+            let mut occ: Vec<(u64, usize)> = regions.values().copied().collect();
+            occ.sort_unstable_by_key(|r| r.0);
+            let mut free: Vec<(u64, usize)> = vec![];
+            let mut cur_p = buf_lo;
+            for (st, ln) in occ {
+                if st > cur_p {
+                    free.push((cur_p, (st - cur_p) as usize));
                 }
-                len = need;
+                cur_p = cur_p.max(st + ln as u64);
             }
-            let sl = Slot { gate: start, up: start + al(x.gate.len()) as u64, down: start + (al(x.gate.len()) + al(x.up.len())) as u64, gu: x.gu, dn: x.dn };
-            for (b, ty, p, rows, kk) in [(x.gate, x.gu, sl.gate, c.inter, c.dim), (x.up, x.gu, sl.up, c.inter, c.dim), (x.down, x.dn, sl.down, c.dim, c.inter)] {
-                work.push((unsafe { std::mem::transmute::<&[u8], &'static [u8]>(b) }, ty, p, rows, kk));
+            if cur_p < buf_hi {
+                free.push((cur_p, (buf_hi - cur_p) as usize));
             }
-            slots_b.insert(k, sl);
-            regions.insert(k, (start, len));
-            placed.push(k);
-            bytes += need;
+            // descending size, then priority (First/Best-Fit Decreasing prevents small experts from splitting 13 MB holes)
+            let mut ord: Vec<(usize, usize)> = entering
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| !base.contains_key(k) && !slots_b.contains_key(k))
+                .map(|(i, (_, x))| (i, al(x.gate.len()) + al(x.up.len()) + al(x.down.len())))
+                .collect();
+            ord.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let mut placed_set = std::collections::HashSet::new();
+            let mut unplaced: Vec<(usize, usize)> = vec![];
+            for (idx, need) in ord {
+                let (k, x) = &entering[idx];
+                let best = free.iter().enumerate().filter(|(_, r)| r.1 >= need).min_by_key(|(_, r)| r.1).map(|(i, _)| i);
+                if let Some(i) = best {
+                    let (start, len) = free.remove(i);
+                    if len - need >= 256 {
+                        free.push((start + need as u64, len - need));
+                    }
+                    let sl = Slot { gate: start, up: start + al(x.gate.len()) as u64, down: start + (al(x.gate.len()) + al(x.up.len())) as u64, gu: x.gu, dn: x.dn };
+                    for (b, ty, p, rows, kk) in [(x.gate, x.gu, sl.gate, c.inter, c.dim), (x.up, x.gu, sl.up, c.inter, c.dim), (x.down, x.dn, sl.down, c.dim, c.inter)] {
+                        work.push((unsafe { std::mem::transmute::<&[u8], &'static [u8]>(b) }, ty, p, rows, kk));
+                    }
+                    slots_b.insert(*k, sl);
+                    regions.insert(*k, (start, need));
+                    placed.push(*k);
+                    placed_set.insert(*k);
+                    bytes += need;
+                } else {
+                    unplaced.push((idx, need));
+                }
+            }
+            // Adjacent-cold-evict: if a hot entering expert could not fit due to external fragmentation, displace at most
+            // 2 colder surviving neighbors (total score < entering score) to create a contiguous span >= need.
+            if let Some(sc) = scores && !unplaced.is_empty() {
+                unplaced.sort_by_key(|&(idx, _)| idx); // hottest first
+                for (idx, need) in unplaced {
+                    let (k, x) = &entering[idx];
+                    let k_sc = sc.get(k).copied().unwrap_or(0.0);
+                    let mut items_s: Vec<((usize, usize), (u64, usize))> = regions.iter().map(|(&ek, &r)| (ek, r)).collect();
+                    items_s.sort_unstable_by_key(|&(_, r)| r.0);
+                    let mut runs: Vec<(u64, usize, Option<(usize, usize)>)> = Vec::with_capacity(items_s.len() * 2 + 1);
+                    let mut pos = buf_lo;
+                    for (ek, (est, eln)) in items_s {
+                        if est > pos {
+                            runs.push((pos, (est - pos) as usize, None));
+                        }
+                        runs.push((est, eln, Some(ek)));
+                        pos = pos.max(est + eln as u64);
+                    }
+                    if pos < buf_hi {
+                        runs.push((pos, (buf_hi - pos) as usize, None));
+                    }
+                    let mut best: Option<(f64, usize, Vec<(usize, usize)>, u64)> = None;
+                    for i in 0..runs.len() {
+                        let st = runs[i].0;
+                        let mut acc = 0usize;
+                        let mut victims: Vec<(usize, usize)> = vec![];
+                        let mut vscore = 0.0f64;
+                        for &( _, rln, rek) in &runs[i..] {
+                            if let Some(ek) = rek {
+                                if placed_set.contains(&ek) {
+                                    break;
+                                }
+                                victims.push(ek);
+                                vscore += sc.get(&ek).copied().unwrap_or(0.0);
+                                if victims.len() > 2 || vscore >= k_sc {
+                                    break;
+                                }
+                            }
+                            acc += rln;
+                            if acc >= need {
+                                let better = match &best {
+                                    None => true,
+                                    Some((bs, bn, _, _)) => vscore < *bs || (vscore == *bs && victims.len() < *bn),
+                                };
+                                if better {
+                                    best = Some((vscore, victims.len(), victims, st));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((_, _, victims, start)) = best {
+                        for vk in victims {
+                            slots_a.remove(&vk);
+                            slots_b.remove(&vk);
+                            regions.remove(&vk);
+                            extra_leaving.push(vk);
+                        }
+                        let sl = Slot { gate: start, up: start + al(x.gate.len()) as u64, down: start + (al(x.gate.len()) + al(x.up.len())) as u64, gu: x.gu, dn: x.dn };
+                        for (b, ty, p, rows, kk) in [(x.gate, x.gu, sl.gate, c.inter, c.dim), (x.up, x.gu, sl.up, c.inter, c.dim), (x.down, x.dn, sl.down, c.dim, c.inter)] {
+                            work.push((unsafe { std::mem::transmute::<&[u8], &'static [u8]>(b) }, ty, p, rows, kk));
+                        }
+                        slots_b.insert(*k, sl);
+                        regions.insert(*k, (start, need));
+                        placed.push(*k);
+                        placed_set.insert(*k);
+                        bytes += need;
+                    }
+                }
+            }
+        } else {
+            // (start, bytes, split): a leaving expert's region goes whole to one entering expert, as it always has
+            let mut free: Vec<(u64, usize, bool)> = vec![];
+            for k in leaving {
+                if let (Some(_), Some(r)) = (slots_a.remove(k), regions.remove(k)) {
+                    slots_b.remove(k);
+                    free.push((r.0, r.1, false));
+                }
+            }
+            free.extend(extra.iter().map(|&(p, n)| (p, n, true)));
+            free.sort_by_key(|r| r.1);
+            for ((l, e), x) in entering {
+                let k = (*l, *e);
+                if base.contains_key(&k) || slots_b.contains_key(&k) {
+                    continue;
+                }
+                let need = al(x.gate.len()) + al(x.up.len()) + al(x.down.len());
+                let Some(i) = free.iter().position(|r| r.1 >= need) else { continue };
+                let (start, mut len, split) = free.remove(i);
+                if split {
+                    if len - need >= 256 {
+                        let rest = (start + need as u64, len - need, true);
+                        let at = free.partition_point(|r| r.1 < rest.1);
+                        free.insert(at, rest);
+                    }
+                    len = need;
+                }
+                let sl = Slot { gate: start, up: start + al(x.gate.len()) as u64, down: start + (al(x.gate.len()) + al(x.up.len())) as u64, gu: x.gu, dn: x.dn };
+                for (b, ty, p, rows, kk) in [(x.gate, x.gu, sl.gate, c.inter, c.dim), (x.up, x.gu, sl.up, c.inter, c.dim), (x.down, x.dn, sl.down, c.dim, c.inter)] {
+                    work.push((unsafe { std::mem::transmute::<&[u8], &'static [u8]>(b) }, ty, p, rows, kk));
+                }
+                slots_b.insert(k, sl);
+                regions.insert(k, (start, len));
+                placed.push(k);
+                bytes += need;
+            }
         }
         // the stage must hold the largest entering matrix (the first tail may have had only smaller ones)
         let need_stage = work.iter().map(|w| w.0.len()).max().unwrap_or(0);
@@ -1028,7 +1168,7 @@ impl GpuExperts {
         t.n = slots_a.len();
         t.slots = slots_a;
         t.swap = Some(Swap { tab: tabb, tab16: tabb16, mixed: mixb, t16: t16b, t16_b: t16b_b, iq_kinds: iqb, slots: slots_b, regions, entering: placed.clone(), work, fed: 0, ready, bytes });
-        Ok(placed)
+        Ok((placed, extra_leaving))
     }
 
     /// [wild] Switch to the re-picked tail's tables if its upload is done: the entering experts (the CPU worker's mask
@@ -1068,6 +1208,13 @@ impl GpuExperts {
     /// LUMA_LEND_KEEP: the tail's expert buffer (start, bytes)
     pub fn tail_span(&self) -> Option<(u64, usize)> {
         self.tail.as_ref().map(|t| (t._buf.ptr, t.bytes))
+    }
+
+    /// LUMA_KV_ELASTIC: update the usable byte span of the tail's buffer after granules are unmapped/mapped at the top
+    pub fn tail_set_span(&mut self, bytes: usize) {
+        if let Some(t) = self.tail.as_mut() {
+            t.bytes = bytes;
+        }
     }
 
     /// LUMA_LEND_KEEP: take the active tail's experts with a byte in [lo, hi) out of the tables in use (the

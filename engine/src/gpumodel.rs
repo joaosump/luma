@@ -333,6 +333,10 @@ pub struct GpuModel<'m> {
     pb_slab: Option<Buf>,
     /// LUMA_LEND's state (None: off)
     lend: Option<Lend>,
+    /// LUMA_KV_ELASTIC=1: VmRange-backed KV caches + prefill slab sharing physical granules (dropped after views)
+    elastic_kv: Option<ElasticKv>,
+    /// LUMA_G1_LEND: GPU1's idle prefill buffer slab lent to GPU1 experts between prompts
+    g1_lend: Option<G1Lend>,
     /// > 0 while a verify pass runs: prefill's experts go through the decode handoff
     verify_t: usize,
     /// image spans of the current prompt: (first position, span rows [len][dim] f32)
@@ -487,6 +491,136 @@ struct Lend {
     /// decode steps since an incremental re-pick began (after a short prompt, or LUMA_LEND_SWAP's RESELECT): switched in
     /// at LUMA_LEND_ON's step, as the whole tail is after a long prompt
     post: Option<usize>,
+    /// LUMA_LEND_DEFRAG=1: coalesced best-fit decreasing allocator with adjacent-cold eviction on swap
+    defrag: bool,
+    /// LUMA_LEND_FIRST=N: initial reselect interval after a cold prompt (doubles toward `reselect` after each swap)
+    first_reselect: usize,
+    /// active reselect interval for the current generation
+    cur_reselect: usize,
+    /// LUMA_LEND_HYST=X: score multiplier for experts already resident in the tail (reduces churn)
+    hyst: f64,
+    /// LUMA_LEND_SWAP_ON=N: switch incremental swap in at step N (0 = use `on_after`)
+    swap_on: usize,
+}
+
+struct KvVmBuf {
+    ratio: usize,
+    row_bytes: usize,
+    vm: crate::gpu::VmRange,
+    mapped: usize,
+}
+
+/// LUMA_KV_ELASTIC=1: slot-0 compressed KV and indexer key buffers (`comp_cache`, `idx_codes`) backed by reserved
+/// `VmRange`s whose unused physical granules are mapped onto the top of `pb_slab` (also a `VmRange`), lending ~1.05 GB
+/// of unused 1M KV capacity to the expert tail at short/medium contexts while preserving full `max_ctx`.
+struct ElasticKv {
+    gran: usize,
+    pb_base_grans: usize,
+    pb_vm: crate::gpu::VmRange,
+    kv: Vec<KvVmBuf>,
+    next_grow_pos: usize,
+    margin: usize,
+}
+
+/// LUMA_G1_LEND: GPU1's idle prefill buffers (~870 MB) carved from `slab` and lent to GPU1 experts between prompts.
+struct G1Lend {
+    slab: Buf,
+    parked: Option<prefill::Gpu1Prefill>,
+    bg: crate::gpu::BgStream,
+    cands: Vec<((usize, usize), usize)>,
+    cap: usize,
+    adapt: bool,
+    defrag: bool,
+    hyst: f64,
+    /// GPU0 device bitmask (`(n_layers * n_experts).div_ceil(32)` u32s) read by `lane_plan_gpu` when `mask_active`
+    g0_mask_buf: Buf,
+    g0_mask_host: Vec<u32>,
+    mask_active: bool,
+    on_after: usize,
+    swap_on: usize,
+    steps: usize,
+    post: Option<usize>,
+}
+
+impl G1Lend {
+    fn sync_mask(&mut self, g0: &Gpu, ne: usize, items: &[(usize, usize)], flag: &crate::handoff::Lent) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        for row in &flag.mask1 {
+            for v in row {
+                v.store(false, Relaxed);
+            }
+        }
+        self.g0_mask_host.fill(0);
+        for &(l, e) in items {
+            flag.mask1[l][e].store(true, Relaxed);
+            let idx = l * ne + e;
+            self.g0_mask_host[idx >> 5] |= 1u32 << (idx & 31);
+        }
+        g0.htod_sync(self.g0_mask_buf.ptr, &self.g0_mask_host)
+    }
+
+    fn patch_mask(&mut self, g0: &Gpu, ne: usize, set: &[(usize, usize)], clear: &[(usize, usize)], flag: &crate::handoff::Lent) -> Result<()> {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let was_on = flag.on1.load(Relaxed);
+        flag.on1.store(false, SeqCst);
+        for &(l, e) in clear {
+            flag.mask1[l][e].store(false, Relaxed);
+            let idx = l * ne + e;
+            self.g0_mask_host[idx >> 5] &= !(1u32 << (idx & 31));
+        }
+        for &(l, e) in set {
+            flag.mask1[l][e].store(true, Relaxed);
+            let idx = l * ne + e;
+            self.g0_mask_host[idx >> 5] |= 1u32 << (idx & 31);
+        }
+        g0.htod_sync(self.g0_mask_buf.ptr, &self.g0_mask_host)?;
+        if was_on {
+            flag.on1.store(true, SeqCst);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn choose(&self, n_layers: usize, n_experts: usize, recent: &[std::sync::atomic::AtomicU32], cur: Option<&std::collections::HashSet<(usize, usize)>>, exclude: &std::collections::HashSet<(usize, usize)>) -> (Vec<(usize, usize)>, std::collections::HashMap<(usize, usize), f64>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.adapt || recent.is_empty() {
+            let (mut items, mut used) = (vec![], 0usize);
+            for &(k, sz) in &self.cands {
+                if !exclude.contains(&k) && used + sz <= self.cap {
+                    items.push(k);
+                    used += sz;
+                }
+            }
+            return (items, std::collections::HashMap::new());
+        }
+        let tot: Vec<f64> = (0..n_layers).map(|l| (0..n_experts).map(|e| recent[l * n_experts + e].load(Relaxed) as f64).sum()).collect();
+        let hyst = self.hyst;
+        let score = |l: usize, e: usize| {
+            let base = if tot[l] > 0.0 { recent[l * n_experts + e].load(Relaxed) as f64 / tot[l] } else { 0.0 };
+            if hyst > 1.0 && cur.is_some_and(|c| c.contains(&(l, e))) {
+                base * hyst
+            } else {
+                base
+            }
+        };
+        let mut scores = std::collections::HashMap::new();
+        let mut c: Vec<(usize, ((usize, usize), usize))> = self.cands.iter().cloned().enumerate().collect();
+        for &(_, ((l, e), _)) in &c {
+            let sc = score(l, e);
+            if sc > 0.0 {
+                scores.insert((l, e), sc);
+            }
+        }
+        c.sort_by(|a, b| score(b.1 .0 .0, b.1 .0 .1).total_cmp(&score(a.1 .0 .0, a.1 .0 .1)).then(a.0.cmp(&b.0)));
+        let (mut items, mut used) = (vec![], 0usize);
+        for (_, (k, sz)) in c {
+            if !exclude.contains(&k) && used + sz <= self.cap {
+                items.push(k);
+                used += sz;
+            }
+        }
+        (items, scores)
+    }
 }
 
 impl Lend {
@@ -494,9 +628,9 @@ impl Lend {
     /// (decode picks and, unless LUMA_LEND_PREFILL=0, prefill tokens since the last pick, halved at every pick), ties
     /// and the rest in placement order, as many as fit the budget; without counts (or adapt off) the static tail. Clears
     /// and sets `mask`; the tail must be off.
-    fn pick(&mut self, n_layers: usize, n_experts: usize) -> Vec<(usize, usize)> {
+    fn pick(&mut self, n_layers: usize, n_experts: usize, decay: bool) -> Vec<(usize, usize)> {
         use std::sync::atomic::Ordering::Relaxed;
-        let items = self.choose(n_layers, n_experts);
+        let (items, _) = self.choose_inner(n_layers, n_experts, None, None, decay);
         for row in &self.flag.mask {
             for v in row {
                 v.store(false, Relaxed);
@@ -508,28 +642,54 @@ impl Lend {
         items
     }
 
-    /// [wild] the next tail in priority order (`pick` without the mask)
-    fn choose(&mut self, n_layers: usize, n_experts: usize) -> Vec<(usize, usize)> {
+    fn decay_recent(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for v in self.flag.recent.iter() {
+            v.store(v.load(Relaxed) / 2, Relaxed);
+        }
+    }
+
+    /// [wild] the next tail in priority order (`pick` without the mask), plus pre-decay scores per expert
+    #[allow(clippy::type_complexity)]
+    fn choose_inner(&mut self, n_layers: usize, n_experts: usize, cur: Option<&std::collections::HashSet<(usize, usize)>>, exclude: Option<&std::collections::HashSet<(usize, usize)>>, decay: bool) -> (Vec<(usize, usize)>, std::collections::HashMap<(usize, usize), f64>) {
         use std::sync::atomic::Ordering::Relaxed;
         let r = &self.flag.recent;
         if r.is_empty() {
-            self.items.clone()
+            (self.items.clone(), std::collections::HashMap::new())
         } else {
             let tot: Vec<f64> = (0..n_layers).map(|l| (0..n_experts).map(|e| r[l * n_experts + e].load(Relaxed) as f64).sum()).collect();
-            let share = |l: usize, e: usize| if tot[l] > 0.0 { r[l * n_experts + e].load(Relaxed) as f64 / tot[l] } else { 0.0 };
+            let hyst = self.hyst;
+            let score = |l: usize, e: usize| {
+                let base = if tot[l] > 0.0 { r[l * n_experts + e].load(Relaxed) as f64 / tot[l] } else { 0.0 };
+                if hyst > 1.0 && cur.is_some_and(|c| c.contains(&(l, e))) {
+                    base * hyst
+                } else {
+                    base
+                }
+            };
+            let mut scores = std::collections::HashMap::new();
             let mut c: Vec<(usize, ((usize, usize), usize))> = self.cands.iter().cloned().enumerate().collect();
-            c.sort_by(|a, b| share(b.1 .0 .0, b.1 .0 .1).total_cmp(&share(a.1 .0 .0, a.1 .0 .1)).then(a.0.cmp(&b.0)));
+            for &(_, ((l, e), _)) in &c {
+                let sc = score(l, e);
+                if sc > 0.0 {
+                    scores.insert((l, e), sc);
+                }
+            }
+            c.sort_by(|a, b| score(b.1 .0 .0, b.1 .0 .1).total_cmp(&score(a.1 .0 .0, a.1 .0 .1)).then(a.0.cmp(&b.0)));
             let (mut items, mut used) = (vec![], 0usize);
             for (_, (k, sz)) in c {
+                if exclude.is_some_and(|ex| ex.contains(&k)) {
+                    continue;
+                }
                 if used + sz <= self.cap {
                     items.push(k);
                     used += sz;
                 }
             }
-            for v in r.iter() {
-                v.store(v.load(Relaxed) / 2, Relaxed);
+            if decay {
+                self.decay_recent();
             }
-            items
+            (items, scores)
         }
     }
 }
@@ -538,12 +698,13 @@ impl Lend {
 /// prompt, with `extra` free regions): the next tail chosen, the experts leaving it the CPU's from the next step, the
 /// entering ones placed into the regions that frees and uploaded beside decode (`lend_poll` switches them in at
 /// LUMA_LEND_ON's step). Returns (leaving, entering placed, entering wanted).
-fn swap_repick(ld: &mut Lend, e0: &mut crate::experts::GpuExperts, g: &Gpu, m: &Model, a: &crate::experts::Arena, extra: &[(u64, usize)]) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>, usize)> {
+#[allow(clippy::too_many_arguments)]
+fn swap_repick(ld: &mut Lend, e0: &mut crate::experts::GpuExperts, g: &Gpu, m: &Model, a: &crate::experts::Arena, extra: &[(u64, usize)], exclude: Option<&std::collections::HashSet<(usize, usize)>>, decay: bool) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>, usize)> {
     let (nl, ne) = (m.cfg.n_layers, m.cfg.n_experts);
-    let want = ld.choose(nl, ne);
     let cur: std::collections::HashSet<(usize, usize)> = e0.tail_items().into_iter().collect();
+    let (want, scores) = ld.choose_inner(nl, ne, Some(&cur), exclude, decay);
     let wset: std::collections::HashSet<(usize, usize)> = want.iter().copied().collect();
-    let leaving: Vec<(usize, usize)> = cur.iter().filter(|k| !wset.contains(k)).copied().collect();
+    let mut leaving: Vec<(usize, usize)> = cur.iter().filter(|k| !wset.contains(k)).copied().collect();
     let entering: Vec<((usize, usize), crate::experts::RawExpert)> = want
         .iter()
         .filter(|k| !cur.contains(k))
@@ -553,7 +714,8 @@ fn swap_repick(ld: &mut Lend, e0: &mut crate::experts::GpuExperts, g: &Gpu, m: &
             ((l, e), crate::experts::RawExpert { gate, up, down, gu: x.gate.ty, dn: x.down.ty })
         })
         .collect();
-    let placed = e0.tail_swap_begin(g, &ld.bg, &leaving, &entering, extra)?;
+    let (placed, extra_leaving) = e0.tail_swap_begin(g, &ld.bg, &leaving, &entering, extra, ld.defrag, if ld.defrag { Some(&scores) } else { None })?;
+    leaving.extend(extra_leaving);
     ld.flag.on.store(false, std::sync::atomic::Ordering::SeqCst);
     for &(l, e) in &leaving {
         ld.flag.mask[l][e].store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1017,6 +1179,12 @@ impl<'m> GpuModel<'m> {
             Ok(DMat { buf: g.upload(&h)?, scale: None, ty: GType::BF16, rows, cols: v.len() / rows, act_fp8: false, q8r: false, q6: None, m1: None })
         };
         let f16mat = f32mat; // hc fn matrices: kept f32 (exact for both F16 GGUF and F32 checkpoint values)
+        let elastic_kv_on = std::env::var("LUMA_KV_ELASTIC").is_ok_and(|v| v == "1")
+            && pl.slots <= 1
+            && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0")
+            && std::env::var("LUMA_LEND_SLAB").map_or(true, |v| v != "0");
+        let elastic_gran = if elastic_kv_on { g.vm_granule()? } else { 0 };
+        let mut elastic_kv_vms: Vec<KvVmBuf> = vec![];
         let mut layers = vec![];
         for l in &m.layers {
             layers.push(DLayer {
@@ -1050,12 +1218,46 @@ impl<'m> GpuModel<'m> {
                 engram_qk: upv(&l.engram_qk)?,
                 // slot 0's caches (`Caches` builds the other slots' with the same helpers)
                 window: Caches::window(&g, m)?,
-                comp_cache: Caches::comp_cache(&g, m, l, max_ctx)?,
-                idx_codes: Caches::idx_codes(&g, m, l, max_ctx)?,
+                comp_cache: if elastic_kv_on && c.kv_sources.contains(&l.id) {
+                    let ratio = l.ratio.max(1);
+                    let row_bytes = comp_row_bytes(c.head_dim);
+                    let bytes = max_ctx / ratio * row_bytes;
+                    let vm = g.vm_reserve(bytes)?;
+                    let view = Buf::view(vm.ptr, bytes);
+                    elastic_kv_vms.push(KvVmBuf { ratio, row_bytes, vm, mapped: 0 });
+                    Some(view)
+                } else {
+                    Caches::comp_cache(&g, m, l, max_ctx)?
+                },
+                idx_codes: if elastic_kv_on && c.kv_sources.contains(&l.id) {
+                    let ratio = l.ratio.max(1);
+                    let rows = max_ctx / ratio;
+                    let b0 = rows * c.idx_dim;
+                    let b1 = rows * c.idx_dim / 32 * 4;
+                    let vm0 = g.vm_reserve(b0)?;
+                    let vm1 = g.vm_reserve(b1)?;
+                    let v0 = Buf::view(vm0.ptr, b0);
+                    let v1 = Buf::view(vm1.ptr, b1);
+                    elastic_kv_vms.push(KvVmBuf { ratio, row_bytes: c.idx_dim, vm: vm0, mapped: 0 });
+                    elastic_kv_vms.push(KvVmBuf { ratio, row_bytes: c.idx_dim / 32 * 4, vm: vm1, mapped: 0 });
+                    Some((v0, v1))
+                } else {
+                    Caches::idx_codes(&g, m, l, max_ctx)?
+                },
                 comp_state: Caches::comp_state(&g, m, l)?,
                 n_comp: 0,
                 n_idx: 0,
             });
+        }
+        // LUMA_KV_ELASTIC: reserve all physical KV granules upfront so VRAM accounting and full max_ctx headroom are invariant
+        let mut elastic_kv_pool: Vec<crate::gpu::VmGranule> = vec![];
+        if elastic_kv_on {
+            let need: usize = elastic_kv_vms.iter().map(|b| b.vm.len()).sum();
+            elastic_kv_pool.reserve(need);
+            for _ in 0..need {
+                let Some(gr) = g.vm_create(elastic_gran)? else { bail!("elastic kv: out of VRAM reserving {need} KV granules") };
+                elastic_kv_pool.push(gr);
+            }
         }
         if vlog.on {
             let dm = |d: &DMat| d.regions().map(|r| r.1).sum::<usize>();
@@ -1210,6 +1412,8 @@ impl<'m> GpuModel<'m> {
             placement_fnv: 0,
             ptimes: Default::default(),
             lend: None,
+            elastic_kv: None,
+            g1_lend: None,
             pb_slab: None,
         };
         let mut gm = gm;
@@ -1230,9 +1434,30 @@ impl<'m> GpuModel<'m> {
         if std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && std::env::var("LUMA_LEND_SLAB").map_or(true, |v| v != "0") {
             gm.pb = None;
             let extra = std::env::var("LUMA_LEND_EXTRA_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 20;
-            let slab = gm.g.alloc(pb_vram + extra)?;
-            gm.pb = Some(gm.g.with_carve(slab.ptr, slab.bytes, || PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx))?);
-            gm.pb_slab = Some(slab);
+            if elastic_kv_on {
+                let gran = elastic_gran;
+                let pb_base_bytes = (pb_vram + extra).next_multiple_of(gran);
+                let pb_base_grans = pb_base_bytes / gran;
+                let total_kv_grans = elastic_kv_pool.len();
+                let mut pb_vm = gm.g.vm_reserve((pb_base_grans + total_kv_grans) * gran)?;
+                for i in 0..pb_base_grans {
+                    let Some(gr) = gm.g.vm_create(gran)? else { bail!("elastic kv: out of VRAM creating prefill slab granule {i}/{pb_base_grans}") };
+                    pb_vm.map(i, gr)?;
+                }
+                for (i, gr) in elastic_kv_pool.into_iter().enumerate() {
+                    pb_vm.map(pb_base_grans + i, gr)?;
+                }
+                let slab_bytes = pb_vm.mapped() * gran;
+                gm.pb = Some(gm.g.with_carve(pb_vm.ptr, pb_base_bytes, || PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx))?);
+                gm.pb_slab = Some(Buf::view(pb_vm.ptr, slab_bytes));
+                let margin = std::env::var("LUMA_LEND_MARGIN_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20;
+                eprintln!("elastic kv: {} KV granules ({:.2} GB) lent to prefill slab (total {:.2} GB)", total_kv_grans, (total_kv_grans * gran) as f64 / 1e9, slab_bytes as f64 / 1e9);
+                gm.elastic_kv = Some(ElasticKv { gran, pb_base_grans, pb_vm, kv: elastic_kv_vms, next_grow_pos: 0, margin });
+            } else {
+                let slab = gm.g.alloc(pb_vram + extra)?;
+                gm.pb = Some(gm.g.with_carve(slab.ptr, slab.bytes, || PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx))?);
+                gm.pb_slab = Some(slab);
+            }
         }
         // LUMA_LOOKAHEAD2's scratch: x [dim] f32, logits [n_experts] f32, picks (router_topk: ids, then weights
         // at + 256)
@@ -1342,6 +1567,8 @@ impl<'m> GpuModel<'m> {
             }
         };
         let mut dropped = false;
+        let mut g1_slab_init: Option<Buf> = None;
+        let g1_lend_mode = std::env::var("LUMA_G1_LEND").ok().filter(|v| !v.is_empty() && v != "0");
         if gpu0_bytes > 0 || gpu1_bytes > 0 {
             let (mut a, b) = crate::experts::place(m, rank.as_deref(), gpu0_bytes, gpu1_bytes);
             // LUMA_GPU0_EXPERTS=N: at most the first N placed GPU0 experts (A/B runs at a fixed placement)
@@ -1370,7 +1597,17 @@ impl<'m> GpuModel<'m> {
                 };
                 gm.exp1 = Some(crate::experts::GpuExperts::new(&g1, m, &b)?);
                 if pl.prefill_chunk > 0 {
-                    gm.g1p = Some(prefill::Gpu1Prefill::new(&gm.g, &g1, m, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub)?);
+                    let g1_free_pre = g1.mem_info()?.0;
+                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub)?;
+                    let g1p_vram = g1_free_pre.saturating_sub(g1.mem_info()?.0);
+                    if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 && g1p_vram > (64 << 20) {
+                        drop(g1p);
+                        let slab = g1.alloc(g1p_vram)?;
+                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub))?);
+                        g1_slab_init = Some(slab);
+                    } else {
+                        gm.g1p = Some(g1p);
+                    }
                 }
                 // LUMA_G1_SPIN (default on; 0 off): in one-token decode GPU1's streams wait for the route in a one-thread
                 // kernel spinning on it (spin_wait) instead of cuStreamWaitValue32, whose polling of host memory starts
@@ -1564,14 +1801,68 @@ impl<'m> GpuModel<'m> {
                 eprintln!("lend: {} more GPU0 experts ({:.2} GB) in the prefill buffers' {:.2} GB between prompts", items.len(), used as f64 / 1e9, pb_vram as f64 / 1e9);
                 let adapt = std::env::var("LUMA_LEND_ADAPT").is_ok_and(|v| !v.is_empty() && v != "0");
                 let recent = if adapt { (0..c.n_layers * c.n_experts).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() } else { vec![] };
-                let flag = std::sync::Arc::new(crate::handoff::Lent { on: std::sync::atomic::AtomicBool::new(false), mask, recent });
+                let mask1: Vec<Vec<std::sync::atomic::AtomicBool>> = (0..c.n_layers).map(|_| (0..c.n_experts).map(|_| std::sync::atomic::AtomicBool::new(false)).collect()).collect();
+                let flag = std::sync::Arc::new(crate::handoff::Lent { on: std::sync::atomic::AtomicBool::new(false), mask, on1: std::sync::atomic::AtomicBool::new(false), mask1, recent });
                 lent = Some(flag.clone());
                 let on_after = std::env::var("LUMA_LEND_ON").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
                 let feed = std::env::var("LUMA_LEND_FEED").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
                 let reselect = std::env::var("LUMA_LEND_RESELECT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let swap = std::env::var("LUMA_LEND_SWAP").is_ok_and(|v| v == "1");
                 let keep_max = std::env::var("LUMA_LEND_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(pl.prefill_chunk);
-                gm.lend = Some(Lend { items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None });
+                let defrag = std::env::var("LUMA_LEND_DEFRAG").is_ok_and(|v| v == "1");
+                let first_reselect = std::env::var("LUMA_LEND_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+                let cur_reselect = if first_reselect > 0 && reselect > 0 { first_reselect.min(reselect) } else { reselect };
+                let hyst = std::env::var("LUMA_LEND_HYST").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
+                let swap_on = std::env::var("LUMA_LEND_SWAP_ON").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+                if let (Some(g1_slab), Some(g1), Some(e1)) = (g1_slab_init.take(), gm.g1.as_ref(), gm.exp1.as_ref()) {
+                    if e1.is_fast() {
+                        let g1_cap = g1_slab.bytes.saturating_sub(32 << 20);
+                        let mut g1_k: Vec<Vec<(crate::gguf::GType, crate::gguf::GType)>> = vec![vec![]; c.n_layers];
+                        let mut g1_iq: Vec<bool> = vec![false; c.n_layers];
+                        for l in 0..c.n_layers {
+                            for e in (0..c.n_experts).filter(|&e| e1.has(l, e)) {
+                                match k2(l, e) {
+                                    (Some(ga), Some(gb)) => if !g1_k[l].contains(&(ga, gb)) { g1_k[l].push((ga, gb)); },
+                                    (None, None) => g1_iq[l] = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let g0_init: std::collections::HashSet<(usize, usize)> = items.iter().copied().collect();
+                        let order1: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
+                        let (mut items1, mut cands1, mut u1) = (vec![], vec![], 0usize);
+                        for (l, e) in order1 {
+                            let Some(s) = a.get(l, e).filter(|_| on_cpu[l][e]) else { continue };
+                            let max_k = if dual_k && !g1_iq[l] { 2 } else { 1 };
+                            let ok = match k2(l, e) {
+                                (Some(ga), Some(gb)) => g1_k[l].contains(&(ga, gb)) || g1_k[l].len() < max_k,
+                                (None, None) => g1_k[l].len() <= 1,
+                                _ => false,
+                            };
+                            if ok {
+                                match k2(l, e) {
+                                    (Some(ga), Some(gb)) => if !g1_k[l].contains(&(ga, gb)) { g1_k[l].push((ga, gb)); },
+                                    (None, None) => g1_iq[l] = true,
+                                    _ => {}
+                                }
+                                let sz: usize = s.iter().map(|b| al(b.len())).sum();
+                                cands1.push(((l, e), sz));
+                                if !g0_init.contains(&(l, e)) && u1 + sz <= g1_cap {
+                                    items1.push((l, e));
+                                    u1 += sz;
+                                }
+                            }
+                        }
+                        let nwords = (c.n_layers * c.n_experts).div_ceil(32);
+                        let g0_mask_buf = gm.g.alloc_zeroed(nwords * 4)?;
+                        let g1_bg = g1.bg_stream()?;
+                        gm.g.bind();
+                        let g1_adapt = adapt && g1_lend_mode.as_deref() != Some("static");
+                        eprintln!("g1 lend: {} more GPU1 experts ({:.2} GB, {}) in GPU1 prefill buffers' {:.2} GB", items1.len(), u1 as f64 / 1e9, if g1_adapt { "adaptive" } else { "static" }, g1_slab.bytes as f64 / 1e9);
+                        gm.g1_lend = Some(G1Lend { slab: g1_slab, parked: None, bg: g1_bg, cands: cands1, cap: g1_cap, adapt: g1_adapt, defrag, hyst, g0_mask_buf, g0_mask_host: vec![0u32; nwords], mask_active: false, on_after, swap_on, steps: 0, post: None });
+                    }
+                }
+                gm.lend = Some(Lend { items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
             }
             gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xchs.clone(), on_cpu, lent, c.top_k, arena, fcache));
             let d0 = xch.buf.dev_ptr(&gm.g)?;
@@ -1662,9 +1953,42 @@ impl<'m> GpuModel<'m> {
         self.lend.as_ref().map(|l| l.flag.recent.as_slice())
     }
 
+    /// LUMA_G1_LEND: drop GPU1's lent tail and restore `g1p` before a prefill pass.
+    fn g1_unpark(&mut self) -> Result<()> {
+        let (Some(g1l), Some(g1), Some(e1)) = (self.g1_lend.as_mut(), self.g1.as_ref(), self.exp1.as_mut()) else { return Ok(()) };
+        if self.g1p.is_some() {
+            return Ok(());
+        }
+        g1.sync_all()?;
+        if let Some(ld) = self.lend.as_ref() {
+            ld.flag.on1.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        g1l.mask_active = false;
+        g1l.post = None;
+        e1.tail_end(g1, &g1l.bg)?;
+        self.g1p = g1l.parked.take();
+        self.g.bind();
+        Ok(())
+    }
+
+    /// Enqueue the next batch of background lent-tail uploads on GPU0 (and GPU1 under LUMA_G1_LEND) while a step runs.
+    fn lend_feed(&mut self) -> Result<()> {
+        let Some(ld) = self.lend.as_ref() else { return Ok(()) };
+        let feed = ld.feed;
+        if let Some(e0) = self.exp0.as_mut() {
+            e0.tail_feed(&self.g, &ld.bg, feed)?;
+        }
+        if let (Some(g1l), Some(g1), Some(e1)) = (self.g1_lend.as_ref(), self.g1.as_ref(), self.exp1.as_mut()) {
+            e1.tail_feed(g1, &g1l.bg, feed)?;
+            self.g.bind();
+        }
+        Ok(())
+    }
+
     /// The prefill buffers for a prompt; callers put them back in `pb` when it is done. Under LUMA_LEND
     /// the expert tail is switched off and dropped first and the buffers allocated again in its VRAM (between steps).
     pub fn take_pb(&mut self) -> Result<PrefillBufs> {
+        self.g1_unpark()?;
         // LUMA_LEND_KEEP: a short prompt's buffers still here (no decode step since): dropped, the full set
         // goes where the tail is
         if let Some(ld) = self.lend.as_mut().filter(|l| l.kept.is_some()) {
@@ -1685,6 +2009,9 @@ impl<'m> GpuModel<'m> {
         self.exp0.as_mut().expect("GPU0 store").tail_end(&self.g, &ld.bg)?;
         // a re-pick still waiting for its switch-in step goes with the tail
         ld.post = None;
+        if ld.first_reselect > 0 && ld.reselect > 0 {
+            ld.cur_reselect = ld.first_reselect.min(ld.reselect);
+        }
         let pb = match ld.parked.take() {
             Some(pb) => pb,
             None => PrefillBufs::new(&self.g, self.m, ld.tmax, self.max_ctx, self.max_ctx)?,
@@ -1703,7 +2030,178 @@ impl<'m> GpuModel<'m> {
     /// prompt) `take_pb`: the whole tail is dropped, and uploaded again (5.3 GB, ~0.55 s of DMA from the DRAM the CPU
     /// experts read) beside the turn's first LUMA_LEND_ON (16) decode steps. A prompt of at most `pb.tmax` rows runs as
     /// one chunk and one pass either way.
+    /// LUMA_KV_ELASTIC: ensure all compressed KV and indexer buffers have physical granules mapped through `need_pos`.
+    /// When growth is needed, evicts top lent-tail experts cleanly, unmaps top granules from `pb_vm`, maps them into
+    /// the KV `VmRange`s, and zero-initializes them. Fast path (no growth) is a single integer comparison.
+    pub(crate) fn ensure_kv(&mut self, need_pos: usize) -> Result<()> {
+        if need_pos == 0 {
+            return Ok(());
+        }
+        let Some(ek) = self.elastic_kv.as_ref() else { return Ok(()) };
+        if need_pos < ek.next_grow_pos {
+            return Ok(());
+        }
+        let gran = ek.gran;
+        let need_g: Vec<usize> = ek
+            .kv
+            .iter()
+            .map(|b| {
+                let max_rows = b.vm.bytes / b.row_bytes;
+                let rows = (need_pos / b.ratio + 1).min(max_rows);
+                (rows * b.row_bytes).div_ceil(gran).min(b.vm.len())
+            })
+            .collect();
+        let delta: usize = ek.kv.iter().zip(&need_g).map(|(b, &ng)| ng.saturating_sub(b.mapped)).sum();
+        if delta > 0 {
+            let cur_pb_grans = ek.pb_vm.mapped();
+            anyhow::ensure!(cur_pb_grans >= ek.pb_base_grans + delta, "elastic kv: granule deficit ({cur_pb_grans} < {} + {delta})", ek.pb_base_grans);
+            let new_pb_grans = cur_pb_grans - delta;
+            let new_pb_bytes = new_pb_grans * gran;
+            let cut_addr = ek.pb_vm.ptr + new_pb_bytes as u64;
+            let margin = ek.margin;
+            let pb_ptr = ek.pb_vm.ptr;
+            // Evict any lent tail experts overlapping [cut_addr, old_hi)
+            if let (Some(ld), Some(e0)) = (self.lend.as_mut(), self.exp0.as_mut()) {
+                if e0.tail_info().is_some_and(|i| !i.2) {
+                    e0.tail_wait(&self.g, &ld.bg)?;
+                    ld.flag.on.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if e0.tail_swapping() {
+                    e0.tail_feed(&self.g, &ld.bg, usize::MAX)?;
+                    self.g.sync_bg(&ld.bg)?;
+                    if let Some((entering, _)) = e0.tail_swap_poll(&self.g)? {
+                        ld.flag.on.store(false, std::sync::atomic::Ordering::SeqCst);
+                        for &(l, e) in &entering {
+                            ld.flag.mask[l][e].store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        ld.flag.on.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    ld.post = None;
+                }
+                if let Some((start, span)) = e0.tail_span() {
+                    let hi = start + span as u64;
+                    if hi > cut_addr {
+                        self.g.sync_all()?;
+                        if cut_addr <= start {
+                            ld.flag.on.store(false, std::sync::atomic::Ordering::SeqCst);
+                            e0.tail_end(&self.g, &ld.bg)?;
+                            self.pb = ld.parked.take();
+                        } else {
+                            let (gone, _) = e0.tail_evict(&self.g, &ld.bg, cut_addr, hi)?;
+                            ld.flag.on.store(false, std::sync::atomic::Ordering::SeqCst);
+                            for &(l, e) in &gone {
+                                ld.flag.mask[l][e].store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            ld.flag.on.store(true, std::sync::atomic::Ordering::SeqCst);
+                            e0.tail_set_span((cut_addr - start) as usize);
+                        }
+                    }
+                }
+                ld.cap = new_pb_bytes.saturating_sub(margin);
+            }
+            self.pb_slab = Some(Buf::view(pb_ptr, new_pb_bytes));
+            self.g.sync_all()?;
+            let ek = self.elastic_kv.as_mut().unwrap();
+            let mut top = cur_pb_grans;
+            for (b, &ng) in ek.kv.iter_mut().zip(&need_g) {
+                if ng > b.mapped {
+                    let old = b.mapped;
+                    for i in old..ng {
+                        top -= 1;
+                        let gr = ek.pb_vm.unmap(top)?;
+                        b.vm.map(i, gr)?;
+                    }
+                    self.g.memset(b.vm.ptr + (old * gran) as u64, (ng - old) * gran)?;
+                    b.mapped = ng;
+                }
+            }
+            self.g.sync()?;
+            if std::env::var_os("LUMA_VRAM_LOG").is_some() {
+                let kv_mb: usize = ek.kv.iter().map(|b| b.mapped * gran).sum::<usize>() / 1_000_000;
+                eprintln!("elastic kv: pos {need_pos} -> KV {kv_mb} MB mapped, lend slab {:.2} GB", new_pb_bytes as f64 / 1e9);
+            }
+        }
+        let ek = self.elastic_kv.as_mut().unwrap();
+        ek.next_grow_pos = ek
+            .kv
+            .iter()
+            .map(|b| {
+                if b.mapped >= b.vm.len() {
+                    usize::MAX
+                } else {
+                    let cap_rows = (b.mapped * gran) / b.row_bytes;
+                    cap_rows.saturating_sub(1).saturating_mul(b.ratio)
+                }
+            })
+            .min()
+            .unwrap_or(usize::MAX);
+        Ok(())
+    }
+
+    /// LUMA_KV_ELASTIC: unmap KV granules above `keep_pos` and return them to the top of `pb_vm`.
+    fn shrink_kv(&mut self, keep_pos: usize) -> Result<()> {
+        let Some(ek) = self.elastic_kv.as_ref() else { return Ok(()) };
+        let gran = ek.gran;
+        let need_g: Vec<usize> = ek
+            .kv
+            .iter()
+            .map(|b| {
+                if keep_pos == 0 {
+                    0
+                } else {
+                    let max_rows = b.vm.bytes / b.row_bytes;
+                    let rows = (keep_pos / b.ratio + 1).min(max_rows);
+                    (rows * b.row_bytes).div_ceil(gran).min(b.vm.len())
+                }
+            })
+            .collect();
+        let freed: usize = ek.kv.iter().zip(&need_g).map(|(b, &ng)| b.mapped.saturating_sub(ng)).sum();
+        if freed == 0 {
+            return Ok(());
+        }
+        self.g.sync_all()?;
+        let ek = self.elastic_kv.as_mut().unwrap();
+        let mut top = ek.pb_vm.mapped();
+        for (b, &ng) in ek.kv.iter_mut().zip(&need_g) {
+            while b.mapped > ng {
+                b.mapped -= 1;
+                let gr = b.vm.unmap(b.mapped)?;
+                ek.pb_vm.map(top, gr)?;
+                top += 1;
+            }
+        }
+        let new_pb_bytes = top * gran;
+        let pb_ptr = ek.pb_vm.ptr;
+        let margin = ek.margin;
+        ek.next_grow_pos = ek
+            .kv
+            .iter()
+            .map(|b| {
+                if b.mapped >= b.vm.len() {
+                    usize::MAX
+                } else {
+                    let cap_rows = (b.mapped * gran) / b.row_bytes;
+                    cap_rows.saturating_sub(1).saturating_mul(b.ratio)
+                }
+            })
+            .min()
+            .unwrap_or(usize::MAX);
+        self.pb_slab = Some(Buf::view(pb_ptr, new_pb_bytes));
+        if let Some(ld) = self.lend.as_mut() {
+            ld.cap = new_pb_bytes.saturating_sub(margin);
+            if ld.defrag && ld.kept.is_none() && let Some(e0) = self.exp0.as_mut() && let Some((start, _)) = e0.tail_span() {
+                let new_hi = pb_ptr + new_pb_bytes as u64;
+                if new_hi > start {
+                    e0.tail_set_span((new_hi - start) as usize);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn take_pb_for(&mut self, n: usize) -> Result<PrefillBufs> {
+        self.g1_unpark()?;
+        self.ensure_kv(self.pos + n)?;
         let on = self.exp0.as_ref().and_then(|e| e.tail_info()).is_some_and(|i| i.2);
         let want = self.lend.as_ref().is_some_and(|l| l.keep_max > 0 && n <= l.keep_max && l.kept.is_none());
         if !(want && on && self.images.is_empty() && self.pb_slab.is_some() && self.pb.is_none() && n > 0) {
@@ -1761,27 +2259,31 @@ impl<'m> GpuModel<'m> {
     /// switched on (GPU0's tables and the CPU worker's flag together) at LUMA_LEND_ON's step (or, at 0, once its upload
     /// is done).
     fn lend_poll(&mut self) -> Result<()> {
+        self.ensure_kv(self.pos + 1)?;
         let Some(ld) = self.lend.as_mut() else { return Ok(()) };
         let e0 = self.exp0.as_mut().expect("GPU0 store");
         let log = std::env::var_os("LUMA_VRAM_LOG").is_some();
         // LUMA_LEND_KEEP: a short prompt done: its buffers' region back to the tail, which is picked again
         // (from the picks and the prompt's tokens) incrementally, into that region and the leaving experts'
+        let mut g0_placed_now: Vec<(usize, usize)> = vec![];
         if let Some(region) = ld.kept.take() {
             self.g.sync_all()?;
             self.pb = None;
             let a = self.arena.expect("arena");
-            let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[region])?;
+            let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[region], None, true)?;
+            g0_placed_now = placed;
             ld.post = Some(0);
             ld.on_steps = 0;
             if log {
-                eprintln!("lend: re-pick after the prompt at position {}: {} leave, {} of {} entering placed", self.pos, leaving.len(), placed.len(), n_in);
+                eprintln!("lend: re-pick after the prompt at position {}: {} leave, {} of {} entering placed", self.pos, leaving.len(), g0_placed_now.len(), n_in);
             }
         }
         // an incremental re-pick (after a short prompt, or LUMA_LEND_SWAP's RESELECT) switched in at LUMA_LEND_ON's step
-        // (its upload waited for if not done), so the same tokens give the same outputs run to run, whatever the timing
+        // (or LUMA_LEND_SWAP_ON when set; its upload waited for if not done), so the same tokens give the same outputs run to run
         if let Some(k) = ld.post.as_mut() {
             *k += 1;
-            if *k >= ld.on_after.max(1) {
+            let target = if ld.swap_on > 0 { ld.swap_on } else { ld.on_after.max(1) };
+            if *k >= target {
                 e0.tail_feed(&self.g, &ld.bg, usize::MAX)?;
                 self.g.sync_bg(&ld.bg)?;
                 let r = e0.tail_swap_poll(&self.g)?;
@@ -1800,27 +2302,35 @@ impl<'m> GpuModel<'m> {
             }
         }
         // LUMA_LEND_RESELECT: the tail on for N steps: dropped here and picked again below
+        let mut g1_do_swap = false;
         if ld.reselect > 0 && self.pb_slab.is_some() && e0.tail_info().is_some_and(|i| i.2) && !e0.tail_swapping() {
             ld.on_steps += 1;
-            if ld.on_steps > ld.reselect {
+            if ld.on_steps > ld.cur_reselect {
                 self.g.sync_all()?;
                 if ld.swap {
                     // [wild] incremental: the leaving experts are the CPU's from the next step, the entering ones are
                     // uploaded into their regions beside decode and switched in at LUMA_LEND_ON's step (above)
                     let a = self.arena.expect("arena");
-                    let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[])?;
+                    let defer_decay = self.g1_lend.as_ref().is_some_and(|x| x.adapt);
+                    let g1_static_excl: Option<std::collections::HashSet<(usize, usize)>> = self.g1_lend.as_ref().filter(|x| !x.adapt).and_then(|_| self.exp1.as_ref().map(|e1| e1.tail_items().into_iter().collect()));
+                    let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[], g1_static_excl.as_ref(), !defer_decay)?;
+                    g0_placed_now = placed;
+                    g1_do_swap = defer_decay;
                     ld.on_steps = 0;
+                    ld.cur_reselect = (ld.cur_reselect.saturating_mul(2)).min(ld.reselect);
                     ld.post = Some(0);
                     if log {
-                        eprintln!("lend: swap out at position {}: {} leave, {} of {} entering placed", self.pos, leaving.len(), placed.len(), n_in);
+                        eprintln!("lend: swap out at position {}: {} leave, {} of {} entering placed", self.pos, leaving.len(), g0_placed_now.len(), n_in);
                     }
                 } else {
                     ld.flag.on.store(false, std::sync::atomic::Ordering::SeqCst);
                     e0.tail_end(&self.g, &ld.bg)?;
                     self.pb = ld.parked.take();
+                    ld.cur_reselect = (ld.cur_reselect.saturating_mul(2)).min(ld.reselect);
                 }
             }
         }
+        let mut g0_started = false;
         match e0.tail_info() {
             None if self.pb.is_some() => {
                 self.g.sync_all()?;
@@ -1832,7 +2342,9 @@ impl<'m> GpuModel<'m> {
                 }
                 let a = self.arena.expect("arena");
                 let (nl, ne) = (self.m.cfg.n_layers, self.m.cfg.n_experts);
-                let picked = ld.pick(nl, ne);
+                let defer_decay = self.g1_lend.as_ref().is_some_and(|x| x.adapt) && self.g1p.is_some();
+                let picked = ld.pick(nl, ne, !defer_decay);
+                g0_started = defer_decay;
                 if log && !ld.flag.recent.is_empty() {
                     let st: std::collections::HashSet<&(usize, usize)> = ld.items.iter().collect();
                     eprintln!("lend: adaptive tail at position {}: {} experts, {} of them in the static tail", self.pos, picked.len(), picked.iter().filter(|k| st.contains(k)).count());
@@ -1846,9 +2358,11 @@ impl<'m> GpuModel<'m> {
                     })
                     .collect();
                 let t = std::time::Instant::now();
+                let cap = ld.cap;
+                let defrag = ld.defrag;
                 match self.pb_slab.as_ref() {
-                    Some(s) => self.g.with_carve(s.ptr, s.bytes, || e0.tail_begin(&self.g, &ld.bg, &items))?,
-                    None => e0.tail_begin(&self.g, &ld.bg, &items)?,
+                    Some(s) => self.g.with_carve(s.ptr, s.bytes, || e0.tail_begin(&self.g, &ld.bg, &items, cap, defrag))?,
+                    None => e0.tail_begin(&self.g, &ld.bg, &items, cap, defrag)?,
                 }
                 if log {
                     eprintln!("lend: tail upload enqueued in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -1880,6 +2394,104 @@ impl<'m> GpuModel<'m> {
                     eprintln!("lend: {n} tail experts ({:.2} GB) on at position {}, {:.0} ms after the upload began (free {:.3} GB)", bytes as f64 / 1e9, self.pos, ld.t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3), free as f64 / 1e9);
                 }
             }
+        }
+        // LUMA_G1_LEND: GPU1's idle prefill buffers lent to GPU1 experts (always disjoint from GPU0's active/pending tail)
+        if let (Some(g1l), Some(g1), Some(e1)) = (self.g1_lend.as_mut(), self.g1.as_ref(), self.exp1.as_mut()) {
+            let (nl, ne) = (self.m.cfg.n_layers, self.m.cfg.n_experts);
+            let a = self.arena.expect("arena");
+            // 1. Switch in a GPU1 swap in flight
+            if let Some(k) = g1l.post.as_mut() {
+                *k += 1;
+                let target = if g1l.swap_on > 0 { g1l.swap_on } else { g1l.on_after.max(1) };
+                if *k >= target {
+                    e1.tail_feed(g1, &g1l.bg, usize::MAX)?;
+                    g1.sync_bg(&g1l.bg)?;
+                    if let Some((entering, bytes)) = e1.tail_swap_poll(g1)? {
+                        self.g.bind();
+                        g1l.patch_mask(&self.g, ne, &entering, &[], &ld.flag)?;
+                        if log {
+                            eprintln!("g1 lend: re-pick in at position {}: {} experts ({:.0} MB)", self.pos, entering.len(), bytes as f64 / 1e6);
+                        }
+                    }
+                    g1l.post = None;
+                }
+            }
+            // 2. Start GPU1 adaptive swap in lockstep with GPU0's reselect
+            if g1_do_swap && e1.tail_info().is_some_and(|i| i.2) && !e1.tail_swapping() {
+                g1.sync_all()?;
+                let mut excl: std::collections::HashSet<(usize, usize)> = e0.tail_items().into_iter().collect();
+                excl.extend(g0_placed_now.iter().copied());
+                let cur1: std::collections::HashSet<(usize, usize)> = e1.tail_items().into_iter().collect();
+                let (want1, scores1) = g1l.choose(nl, ne, &ld.flag.recent, Some(&cur1), &excl);
+                let wset1: std::collections::HashSet<(usize, usize)> = want1.iter().copied().collect();
+                let mut leaving1: Vec<(usize, usize)> = cur1.iter().filter(|k| !wset1.contains(k)).copied().collect();
+                let entering1: Vec<((usize, usize), crate::experts::RawExpert)> = want1
+                    .iter()
+                    .filter(|k| !cur1.contains(k))
+                    .map(|&(l, e)| {
+                        let [gate, up, down] = a.get(l, e).expect("g1 tail expert in arena");
+                        let x = &self.m.layers[l].experts[e];
+                        ((l, e), crate::experts::RawExpert { gate, up, down, gu: x.gate.ty, dn: x.down.ty })
+                    })
+                    .collect();
+                let (placed1, extra_lv1) = e1.tail_swap_begin(g1, &g1l.bg, &leaving1, &entering1, &[], g1l.defrag, if g1l.defrag { Some(&scores1) } else { None })?;
+                leaving1.extend(extra_lv1);
+                self.g.bind();
+                g1l.patch_mask(&self.g, ne, &[], &leaving1, &ld.flag)?;
+                g1l.post = Some(0);
+                if log {
+                    eprintln!("g1 lend: swap out at position {}: {} leave, {} of {} entering placed", self.pos, leaving1.len(), placed1.len(), entering1.len());
+                }
+            }
+            // 3. Initial GPU1 tail start / poll / switch-on
+            match e1.tail_info() {
+                None if self.g1p.is_some() => {
+                    g1.sync_all()?;
+                    g1l.parked = self.g1p.take();
+                    let mut excl: std::collections::HashSet<(usize, usize)> = e0.tail_items().into_iter().collect();
+                    excl.extend(g0_placed_now.iter().copied());
+                    let (picked1, _) = g1l.choose(nl, ne, &ld.flag.recent, None, &excl);
+                    self.g.bind();
+                    g1l.sync_mask(&self.g, ne, &picked1, &ld.flag)?;
+                    let items1: Vec<((usize, usize), crate::experts::RawExpert)> = picked1
+                        .iter()
+                        .map(|&(l, e)| {
+                            let [gate, up, down] = a.get(l, e).expect("g1 tail expert in arena");
+                            let x = &self.m.layers[l].experts[e];
+                            ((l, e), crate::experts::RawExpert { gate, up, down, gu: x.gate.ty, dn: x.down.ty })
+                        })
+                        .collect();
+                    let cap1 = g1l.cap;
+                    let defrag1 = g1l.defrag;
+                    g1.with_carve(g1l.slab.ptr, g1l.slab.bytes, || e1.tail_begin(g1, &g1l.bg, &items1, cap1, defrag1))?;
+                    g1l.steps = 0;
+                    if ld.sync {
+                        e1.tail_wait(g1, &g1l.bg)?;
+                    }
+                }
+                Some((_, _, false)) => {
+                    g1l.steps += 1;
+                    if g1l.on_after == 0 {
+                        e1.tail_poll(g1)?;
+                    } else if g1l.steps >= g1l.on_after {
+                        e1.tail_wait(g1, &g1l.bg)?;
+                    }
+                }
+                _ => {}
+            }
+            if let Some((n1, bytes1, true)) = e1.tail_info() {
+                if !ld.flag.on1.load(std::sync::atomic::Ordering::Relaxed) {
+                    ld.flag.on1.store(true, std::sync::atomic::Ordering::SeqCst);
+                    g1l.mask_active = true;
+                    if log {
+                        eprintln!("g1 lend: {n1} GPU1 tail experts ({:.2} GB) on at position {}", bytes1 as f64 / 1e9, self.pos);
+                    }
+                }
+            }
+            self.g.bind();
+        }
+        if g1_do_swap || g0_started {
+            ld.decay_recent();
         }
         Ok(())
     }
@@ -2038,8 +2650,9 @@ impl<'m> GpuModel<'m> {
             self.aux_fork()?;
             self.on_aux(|s| {
                 if let Some((t0, t1, atp, btp)) = dplan_gpu {
+                    let g1m = s.g1_lend.as_ref().filter(|x| x.mask_active).map_or(0, |x| x.g0_mask_buf.ptr);
                     s.g.launch(s.k["lane_plan_gpu"], (1, 1, 1), 1, 0, &[
-                        Arg::P(idx_buf), Arg::P(t0), Arg::P(t1), Arg::P(atp), Arg::P(btp),
+                        Arg::P(idx_buf), Arg::P(t0), Arg::P(t1), Arg::P(atp), Arg::P(btp), Arg::P(g1m),
                         Arg::I(li as i32), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::I(nb as i32), Arg::P(dplan),
                     ])?;
                 } else {
@@ -3267,9 +3880,7 @@ impl<'m> GpuModel<'m> {
         self.lend_poll()?;
         let r = self.step_enqueue_mode(token, StepPost::TopK128).and_then(|()| {
             // LUMA_LEND: the next batch of the tail's upload, while the step runs
-            if let (Some(ld), Some(e0)) = (self.lend.as_ref(), self.exp0.as_mut()) {
-                e0.tail_feed(&self.g, &ld.bg, ld.feed)?;
-            }
+            self.lend_feed()?;
             self.step_finish_topk_sync(token)
         });
         if let Some(p) = self.prof.as_mut() {
@@ -3285,9 +3896,7 @@ impl<'m> GpuModel<'m> {
         self.lend_poll()?;
         let r = self.step_enqueue_mode(token, StepPost::SampleFull { inv_t, u }).and_then(|()| {
             // LUMA_LEND: the next batch of the tail's upload, while the step runs
-            if let (Some(ld), Some(e0)) = (self.lend.as_ref(), self.exp0.as_mut()) {
-                e0.tail_feed(&self.g, &ld.bg, ld.feed)?;
-            }
+            self.lend_feed()?;
             self.step_finish_sample_full_sync(token)
         });
         if let Some(p) = self.prof.as_mut() {
@@ -3303,9 +3912,7 @@ impl<'m> GpuModel<'m> {
         self.lend_poll()?;
         let r = self.step_enqueue_mode(token, StepPost::TopK128Sum { inv_t }).and_then(|()| {
             // LUMA_LEND: the next batch of the tail's upload, while the step runs
-            if let (Some(ld), Some(e0)) = (self.lend.as_ref(), self.exp0.as_mut()) {
-                e0.tail_feed(&self.g, &ld.bg, ld.feed)?;
-            }
+            self.lend_feed()?;
             self.step_finish_topk_sum_sync(token)
         });
         if let Some(p) = self.prof.as_mut() {
@@ -3330,9 +3937,7 @@ impl<'m> GpuModel<'m> {
         self.lend_poll()?;
         let r = self.step_enqueue(token).and_then(|()| {
             // LUMA_LEND: the next batch of the tail's upload, while the step runs
-            if let (Some(ld), Some(e0)) = (self.lend.as_ref(), self.exp0.as_mut()) {
-                e0.tail_feed(&self.g, &ld.bg, ld.feed)?;
-            }
+            self.lend_feed()?;
             self.step_finish_sync(token)
         });
         if let Some(p) = self.prof.as_mut() {
@@ -3565,6 +4170,7 @@ impl<'m> GpuModel<'m> {
         if self.pos + 1 > self.max_ctx {
             bail!("context full");
         }
+        self.ensure_kv(self.pos + 1)?;
         self.engram_hist.push(c.engram_token_map[token as usize] as i64);
         // Engram rows read while layer 0 (no engram) is enqueued and runs; each engram layer waits only for its own rows
         // (disjoint ranges of eng_host). Requested first thing in the step, with only the history's last
@@ -4397,6 +5003,8 @@ impl GpuModel<'_> {
             None => (&p.rings, &p.states, &p.counters, p.engram.len(), p.pos),
         };
         self.engram_job_discard();
+        self.shrink_kv(pos)?;
+        self.ensure_kv(pos)?;
         let g = &self.g;
         for (i, l) in self.layers.iter_mut().enumerate() {
             g.htod_sync(l.window.ptr, &rings[i * rb..(i + 1) * rb])?;
@@ -4563,6 +5171,7 @@ impl GpuModel<'_> {
         self.pos = 0;
         self.tokp_ready_pos = usize::MAX;
         self.topk_k = 0;
+        let _ = self.shrink_kv(0);
     }
 
     /// Logits after every token of `tokens` (one pass, decoder on every row): quality evaluation. At most

@@ -1918,6 +1918,7 @@ impl GpuModel<'_> {
     }
 
     pub(super) fn prefill_pass(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool) -> Result<Option<Vec<Vec<f32>>>> {
+        self.ensure_kv(self.pos + tokens.len())?;
         // Keep ownership outside all fallible layer work. Kernels/copies can still reference these pinned
         // buffers on an early return, including returns before the CPU caller starts or after it joins.
         let mut hybrid = self.hybrid.take();
@@ -2270,7 +2271,9 @@ impl GpuModel<'_> {
                 self.rms_rows(hrow(pb.x.ptr, d), &l.ffn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             }
             let tq = std::time::Instant::now();
-            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn)?);
+            let tail_n = if last { lend_prefill_tail() } else { 0 };
+            let tail_from = if tail_n > 0 { Some(n.saturating_sub(tail_n)) } else { None };
+            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn, tail_from)?);
             let dt = tq.elapsed();
             self.ptimes.moe_total += dt;
             if dt > self.ptimes.moe_max {
@@ -2904,7 +2907,8 @@ impl GpuModel<'_> {
     }
 
     /// `untrimmed`: the layer's row count before layer 20's cone trim, which decides the hybrid (as it did untrimmed)
-    fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, untrimmed: usize, hybrid: Option<&mut Hybrid>, shipped_g1: bool) -> Result<MoeTail> {
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, untrimmed: usize, hybrid: Option<&mut Hybrid>, shipped_g1: bool, tail_from: Option<usize>) -> Result<MoeTail> {
         let m = self.m;
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
@@ -3078,10 +3082,16 @@ impl GpuModel<'_> {
             for &e in &sel {
                 counts[e as usize] += 1;
             }
-            if let Some(r) = self.lend_recent().filter(|r| !r.is_empty() && lend_prefill_counts()) {
-                for (e, &cnt) in counts.iter().enumerate() {
-                    if cnt > 0 {
-                        r[li * c.n_experts + e].fetch_add(cnt as u32, std::sync::atomic::Ordering::Relaxed);
+            if let Some(r) = self.lend_recent().filter(|r| !r.is_empty()) {
+                if lend_prefill_counts() {
+                    for (e, &cnt) in counts.iter().enumerate() {
+                        if cnt > 0 {
+                            r[li * c.n_experts + e].fetch_add(cnt as u32, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                } else if let Some(tf) = tail_from {
+                    for &e in &sel[tf * c.top_k..] {
+                        r[li * c.n_experts + e as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -3132,10 +3142,16 @@ impl GpuModel<'_> {
             // LUMA_LEND_ADAPT: this pass's tokens per expert counted for the next lent tail, unless
             // LUMA_LEND_PREFILL=0 (the tail then follows decode picks only: a prompt, tool output mostly, routes unlike the
             // text decode writes, and a long one's counts outweighed a response's decode picks for its whole length)
-            if let Some(r) = self.lend_recent().filter(|r| !r.is_empty() && lend_prefill_counts()) {
-                for (e, b) in by.iter().enumerate() {
-                    if !b.is_empty() {
-                        r[li * c.n_experts + e].fetch_add(b.len() as u32, std::sync::atomic::Ordering::Relaxed);
+            if let Some(r) = self.lend_recent().filter(|r| !r.is_empty()) {
+                if lend_prefill_counts() {
+                    for (e, b) in by.iter().enumerate() {
+                        if !b.is_empty() {
+                            r[li * c.n_experts + e].fetch_add(b.len() as u32, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                } else if let Some(tf) = tail_from {
+                    for &e in &sel[tf * c.top_k..] {
+                        r[li * c.n_experts + e as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -4103,4 +4119,11 @@ pub(crate) struct MoeTail {
 fn lend_prefill_counts() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LUMA_LEND_PREFILL").map_or(true, |v| v != "0"));
     *ON
+}
+
+/// LUMA_LEND_PREFILL_TAIL (read once; default 0): when LUMA_LEND_PREFILL=0, count only the last N tokens of the
+/// final prefill chunk into the lent tail's recent counts to seed the initial tail without letting long prompts dominate
+fn lend_prefill_tail() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_LEND_PREFILL_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    *N
 }

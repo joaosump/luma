@@ -140,7 +140,7 @@ fn lent_tail_equals_one_store() {
     // full and base-only stores differ (the tail's experts are picked)
     let (l, t, sel, wts, x) = &cs[1];
     assert_ne!(run(&g, &full, *l, sel, wts, x, k, *t, c.dim), run(&g, &only, *l, sel, wts, x, k, *t, c.dim));
-    st.tail_begin(&g, &bg, &ri(&tail)).unwrap();
+    st.tail_begin(&g, &bg, &ri(&tail), 0, false).unwrap();
     assert_eq!(st.tail_info().map(|i| (i.0, i.2)), Some((tail.len(), false)));
     cmp(&st, &only, "tail uploading, off");
     st.tail_wait(&g, &bg).unwrap();
@@ -150,7 +150,7 @@ fn lent_tail_equals_one_store() {
     assert!(st.tail_info().is_none());
     cmp(&st, &only, "tail dropped");
     // again, fed in batches while "steps" run, and switched on by polling
-    st.tail_begin(&g, &bg, &ri(&tail)).unwrap();
+    st.tail_begin(&g, &bg, &ri(&tail), 0, false).unwrap();
     assert!(!st.tail_poll(&g).unwrap(), "nothing enqueued yet: the tail cannot be on");
     let t0 = std::time::Instant::now();
     while st.tail_info().is_some_and(|i| !i.2) {
@@ -196,7 +196,7 @@ fn tail_swap_equals_one_store() {
     let fin = GpuExperts::build(&g, c, &ri(base.iter().chain(kept.iter().copied()).chain(entering.iter())), true).unwrap();
     let mut st = GpuExperts::build(&g, c, &ri(&base), true).unwrap();
     let bg = g.bg_stream().unwrap();
-    st.tail_begin(&g, &bg, &ri(&tail)).unwrap();
+    st.tail_begin(&g, &bg, &ri(&tail), 0, false).unwrap();
     st.tail_wait(&g, &bg).unwrap();
     let k = 6;
     let mut cs = vec![];
@@ -216,7 +216,8 @@ fn tail_swap_equals_one_store() {
             assert_eq!(d, 0, "{what}: layer {l} T = {t}");
         }
     };
-    let placed = st.tail_swap_begin(&g, &bg, &leaving, &ri(&entering), &[]).unwrap();
+    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &leaving, &ri(&entering), &[], false, None).unwrap();
+    assert!(extra_leaving.is_empty());
     assert_eq!(placed, vec![(0, 8), (0, 9), (2, 4)], "every entering expert fits a freed region");
     assert!(st.tail_swap_poll(&g).unwrap().is_none(), "nothing uploaded yet");
     cmp(&st, &mid, "swap begun (leaving out, entering not yet in)");
@@ -259,7 +260,7 @@ fn tail_keep_evict_refill_equals_one_store() {
     let full = GpuExperts::build(&g, c, &ri(base.iter().chain(tail.iter())), true).unwrap();
     let mut st = GpuExperts::build(&g, c, &ri(&base), true).unwrap();
     let bg = g.bg_stream().unwrap();
-    st.tail_begin(&g, &bg, &ri(&tail)).unwrap();
+    st.tail_begin(&g, &bg, &ri(&tail), 0, false).unwrap();
     st.tail_wait(&g, &bg).unwrap();
     let k = 6;
     let mut cs = vec![];
@@ -298,7 +299,8 @@ fn tail_keep_evict_refill_equals_one_store() {
     g.sync().unwrap();
     cmp(&st, &mid, "region overwritten");
     let back: Vec<&((usize, usize), Mats)> = tail.iter().filter(|(k, _)| gone.contains(k)).collect();
-    let placed = st.tail_swap_begin(&g, &bg, &[], &ri(back.iter().copied()), &[(low, (hi - low) as usize)]).unwrap();
+    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &[], &ri(back.iter().copied()), &[(low, (hi - low) as usize)], false, None).unwrap();
+    assert!(extra_leaving.is_empty());
     assert_eq!(placed.len(), gone.len(), "the region holds every evicted expert again");
     let t0 = std::time::Instant::now();
     loop {
@@ -309,4 +311,68 @@ fn tail_keep_evict_refill_equals_one_store() {
         }
     }
     cmp(&st, &full, "refilled");
+}
+
+/// LUMA_LEND_DEFRAG: coalescing two non-contiguous small freed holes (or adjacent freed slots) fits a larger mixed-width
+/// entering expert and produces bit-identical outputs to a single combined store.
+#[test]
+fn tail_swap_defrag_equals_one_store() {
+    let g = Gpu::new(0).unwrap();
+    let c = ExpCfg { n_layers: 2, n_experts: 12, inter: 2304, dim: 5120, lim: 10.0 };
+    let mut seed = 0xdef4_a900_0000_0001u64;
+    let tre = |gu: GType, dn: GType, seed: &mut u64| Mats {
+        gu,
+        dn,
+        gate: t16_matrix(gu, c.dim, c.inter, seed),
+        up: t16_matrix(gu, c.dim, c.inter, seed),
+        down: t16_matrix(dn, c.inter, c.dim, seed),
+    };
+    let base: Vec<((usize, usize), Mats)> = vec![
+        ((0, 0), tre(GType::Exl3M1K2, GType::Exl3M1K2, &mut seed)),
+        ((1, 0), tre(GType::Exl3M1K15, GType::Exl3M1K15, &mut seed)),
+    ];
+    let tail: Vec<((usize, usize), Mats)> = vec![
+        ((0, 1), tre(GType::Exl3M1K2, GType::Exl3M1K2, &mut seed)),
+        ((0, 2), tre(GType::Exl3M1K2, GType::Exl3M1K2, &mut seed)),
+        ((1, 1), tre(GType::Exl3M1K15, GType::Exl3M1K15, &mut seed)),
+        ((1, 2), tre(GType::Exl3M1K15, GType::Exl3M1K15, &mut seed)),
+        ((1, 3), tre(GType::Exl3M1K15, GType::Exl3M1K15, &mut seed)),
+    ];
+    let entering: Vec<((usize, usize), Mats)> = vec![
+        ((0, 3), tre(GType::Exl3M1K3, GType::Exl3M1K3, &mut seed)),
+    ];
+    fn ri<'a>(v: impl IntoIterator<Item = &'a ((usize, usize), Mats)>) -> Vec<((usize, usize), RawExpert<'a>)> {
+        v.into_iter().map(|(k, m)| (*k, raw(m))).collect()
+    }
+    let mut st = GpuExperts::build(&g, c, &ri(&base), true).unwrap();
+    let bg = g.bg_stream().unwrap();
+    let total: usize = ri(&tail).iter().map(|(_, x)| x.gate.len().next_multiple_of(256) + x.up.len().next_multiple_of(256) + x.down.len().next_multiple_of(256)).sum();
+    st.tail_begin(&g, &bg, &ri(&tail), total, true).unwrap();
+    st.tail_wait(&g, &bg).unwrap();
+    // Leave two adjacent 1.5-bit experts; together their coalesced hole fits one 3-bit expert that fits neither alone.
+    let leaving = vec![(1, 1), (1, 2)];
+    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &leaving, &ri(&entering), &[], true, None).unwrap();
+    assert!(extra_leaving.is_empty());
+    assert_eq!(placed, vec![(0, 3)], "coalesced 2x1.5-bit hole fits 3-bit entering expert");
+    let t0 = std::time::Instant::now();
+    loop {
+        assert!(t0.elapsed().as_secs() < 60, "defrag swap never switched in");
+        st.tail_feed(&g, &bg, 2).unwrap();
+        if let Some((ent, _)) = st.tail_swap_poll(&g).unwrap() {
+            assert_eq!(ent, placed);
+            break;
+        }
+    }
+    let kept: Vec<&((usize, usize), Mats)> = tail.iter().filter(|(k, _)| !leaving.contains(k)).chain(entering.iter()).collect();
+    let fin = GpuExperts::build(&g, c, &ri(base.iter().chain(kept.iter().copied())), true).unwrap();
+    let k = 4;
+    for l in 0..2 {
+        for t in [1usize, 2] {
+            let sel: Vec<i32> = (0..t * k).map(|j| [0, 1, 2, 3][(j + l) % 4]).collect();
+            let wts: Vec<f32> = (0..t * k).map(|_| 0.1 + (rng(&mut seed) % 100) as f32 * 0.002).collect();
+            let x: Vec<f32> = (0..t * c.dim).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
+            let (p, q) = (run(&g, &st, l, &sel, &wts, &x, k, t, c.dim), run(&g, &fin, l, &sel, &wts, &x, k, t, c.dim));
+            assert_eq!(p, q, "defrag swap layer {l} T={t}");
+        }
+    }
 }

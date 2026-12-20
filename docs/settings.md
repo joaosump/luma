@@ -269,8 +269,15 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | `LUMA_LEND_EXTRA_MB` | `0` | `N`: grow the slab by N MB taken from GPU0's base expert store, so the tail holds more experts |
 | `LUMA_LEND_ADAPT` | off | Any non-empty value other than `0`: pick each turn's tail from the conversation's recent routing (every decode pick and every prefill pass's tokens per expert, by each expert's share of its layer's recent picks, halved at every pick) instead of the expert ranking |
 | `LUMA_LEND_PREFILL` | on | With `LUMA_LEND_ADAPT`: count prefill passes' tokens per expert too; `0` = decode picks only |
+| `LUMA_LEND_PREFILL_TAIL` | `0` | With `LUMA_LEND_ADAPT` and `LUMA_LEND_PREFILL=0`: count only the last N tokens of the final prefill chunk to seed the initial tail without letting long prompts dominate |
 | `LUMA_LEND_RESELECT` | `0` | `N`: pick the tail again after N decode steps with it on (long generations); `0` = never |
+| `LUMA_LEND_FIRST` | `0` | `N`: initial reselect interval after a cold prompt, doubling toward `LUMA_LEND_RESELECT` after each swap; `0` = use `LUMA_LEND_RESELECT` |
 | `LUMA_LEND_SWAP` | off | *Experimental.* `1`: a re-pick uploads only the experts that change, with the tail kept on; they switch in `LUMA_LEND_ON` steps after the re-pick |
+| `LUMA_LEND_SWAP_ON` | `0` | `N`: switch an incremental re-pick in at step N instead of `LUMA_LEND_ON`; `0` = use `LUMA_LEND_ON` |
+| `LUMA_LEND_DEFRAG` | off | *Experimental.* `1`: coalesced best-fit decreasing slab allocator with adjacent-cold eviction for `LUMA_LEND_SWAP` |
+| `LUMA_LEND_HYST` | `1.0` | Score multiplier for experts already resident in the lent tail during adaptive re-picks to reduce churn |
+| `LUMA_KV_ELASTIC` | off | *Experimental.* `1`: back slot-0 compressed KV and indexer key buffers with CUDA virtual-memory granules lent to the prefill/tail slab when unused, preserving full `--max-ctx` |
+| `LUMA_G1_LEND` | off | *Experimental.* `1`: carve GPU1's prefill buffers from a slab and lend them to GPU1 experts between prompts (adaptive with `LUMA_LEND_ADAPT`, `static` for fixed placement) |
 | `LUMA_LEND_KEEP` | `0` | `N` (at most `--chunk`): a prompt of at most N new tokens and no image keeps the tail on, taking its prefill buffers from the end of the tail's region only. `0` = off |
 
 #### Deferral, GPU lane
