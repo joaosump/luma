@@ -310,13 +310,14 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | `LUMA_IDX_FUSE` | on | Fused indexer and compressor micro-kernels; `0` runs them separately |
 | `LUMA_KV_ON_MAIN` | on | On index layers the KV row (wkv and its finish) runs on the main stream after q_b and RoPE; `0` restores the earlier stream order |
 | `LUMA_CAND_LATE` | on | The candidate layer's block top-k and compaction are deferred behind attention and the output projection; `0` restores the earlier order |
-| `LUMA_G1_SPLIT` | on | In one-token decode with the fused tail, a dual-K layer's two quantization-type pairs on GPU1 run on GPU1's two streams at once, each sum in its own row of the exchange slot, added by GPU0's combine in the one-stream order (the same bits); `0` runs them one after the other |
+| `LUMA_DUAL_K_FUSE` | on | In one-token decode, fuse a dual-K EXL3 layer's two quantization-type pairs (`1.5`–`3`-bit) into one 5-kernel pass per GPU (preserving the two-pass accumulation order, bit-identical); `0` runs the two type pairs as separate passes |
+| `LUMA_G1_SPLIT` | on | In one-token decode with the fused tail, a dual-K layer's two quantization-type pairs on GPU1 run on GPU1's two streams at once, each sum in its own row of the exchange slot, added by GPU0's combine in the one-stream order (the same bits); `0` runs them one after the other. Skipped automatically on layers fused by `LUMA_DUAL_K_FUSE` |
 | `LUMA_G1_SPIN` | on | In one-token decode GPU1's streams wait for each layer's route in a one-thread spinning kernel; `0` uses `cuStreamWaitValue32` |
 | `LUMA_WAIT_EARLY` | on | GPU0's stream waits for the decode FFN half's hyper-connection mixes and GPU1's flags before the CPU's flag instead of after it; `0` restores the earlier order |
 | `LUMA_L2PF` | `all` | Which of the next layer's attention weights are pulled into L2 during the CPU wait: `all` (the whole layer, about 97 MB), `qakv` (q_a and kv only, about 7.5 MB) or `off`. The values read are the same |
 | `LUMA_L2PF_LD` | on with an L2 of 64 MB or more | The L2 prefetch with real loads on a low-priority stream of its own; `0` uses `cp.async.bulk` prefetch hints on the aux stream |
 | `LUMA_L2PF_BLOCKS` | about 2 per 7 SMs | Grid of the `LUMA_L2PF_LD` prefetch kernel |
-| `LUMA_L2PF_EARLY` | on (with `LUMA_L2PF_LD`) | Start the next layer's L2 prefetch right after GPU0's routed experts; `0` starts it after the shared expert |
+| `LUMA_L2PF_EARLY` | on for single-K layers, off for `LUMA_DUAL_K_FUSE` layers (with `LUMA_L2PF_LD`) | Start the next layer's L2 prefetch right after GPU0's routed experts; `0` always starts it after the shared expert and `1` always starts it right after GPU0's routed experts |
 | `LUMA_M1F_EF` | on | On compute capability 10.0 and newer, the EXL3 dense GEMVs load weights with an L2 evict-first hint; `0` disables it |
 | `LUMA_WORKER_SPIN_MS` | `50` | The CPU expert worker spins this long waiting for the next layer, then polls every millisecond |
 | `LUMA_SPIN_WAIT` | off | *Experimental. Set (any value).* GPU0's stream waits for the CPU's handoff flag with a spinning kernel instead of `cuStreamWaitValue32`; `luma gen` then also prints the handoff legs |

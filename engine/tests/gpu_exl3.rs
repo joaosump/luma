@@ -547,3 +547,59 @@ fn m1_dense_k5_matches_reference() {
         prev = Some(bits);
     }
 }
+
+/// Fused single-pass dual-K EXL3 decode (`LUMA_DUAL_K_FUSE`): verifies bit-for-bit equality
+/// between fused and unfused paths across mixed K2 pairs in 3..=6 and partial-absent selections.
+#[test]
+fn m1_dual_k_fuse_matches_unfused() {
+    let g = Gpu::new(0).unwrap();
+    let mut seed = 0x5eed_d0a1_f05e_1300u64;
+    let c = ExpCfg { n_layers: 1, n_experts: 8, inter: 512, dim: 512, lim: 7.0 };
+    let cases = [
+        ("k1p5_k3_and_k2_k3", (GType::Exl3M1K15, GType::Exl3M1K3), (GType::Exl3M1K2, GType::Exl3M1K3)),
+        ("k1p5_k2_and_k2p5_k3", (GType::Exl3M1K15, GType::Exl3M1K2), (GType::Exl3M1K25, GType::Exl3M1K3)),
+        ("k2_k2_and_k2_k3", (GType::Exl3M1K2, GType::Exl3M1K2), (GType::Exl3M1K2, GType::Exl3M1K3)),
+        ("k1p5_k1p5_and_k1p5_k3", (GType::Exl3M1K15, GType::Exl3M1K15), (GType::Exl3M1K15, GType::Exl3M1K3)),
+    ];
+    for (cname, p1, p2) in cases {
+        // Leave experts 6 and 7 non-resident so partial-absent selections are exercised too
+        let pairs = [p1, p1, p1, p2, p2, p2];
+        let mats: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, GType, GType)> = pairs
+            .iter()
+            .map(|&(gu, dn)| (random_matrix(gu, c.dim, c.inter, &mut seed), random_matrix(gu, c.dim, c.inter, &mut seed), random_matrix(dn, c.inter, c.dim, &mut seed), gu, dn))
+            .collect();
+        let items: Vec<((usize, usize), RawExpert)> = mats.iter().enumerate().map(|(e, m)| ((0, e), RawExpert { gate: &m.0, up: &m.1, down: &m.2, gu: m.3, dn: m.4 })).collect();
+        let mut st = GpuExperts::build(&g, c, &items, true).unwrap();
+        assert!(st.can_dual_fuse(0, 6), "{cname}: expected can_dual_fuse");
+        let k = 6usize;
+        for (rlabel, sel) in [
+            ("mixed", vec![0i32, 3, 1, 4, 2, 5]),
+            ("primary_only", vec![0i32, 1, 2, 0, 1, 2]),
+            ("secondary_only", vec![3i32, 4, 5, 3, 4, 5]),
+            ("partial_absent", vec![0i32, 6, 3, 7, 1, 4]),
+            ("all_absent", vec![6i32, 7, 6, 7, 6, 7]),
+        ] {
+            let wts: Vec<f32> = (0..k).map(|_| 0.1 + (rng(&mut seed) % 100) as f32 * 0.004).collect();
+            let x: Vec<f32> = (0..c.dim).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
+            g.htod_sync(st.sel.ptr, &sel).unwrap();
+            g.htod_sync(st.wts.ptr, &wts).unwrap();
+            g.htod_sync(st.x.ptr, &x).unwrap();
+
+            st.set_dual_k_fuse(false);
+            st.run_device_fast(&g, 0, st.sel.ptr, st.wts.ptr, k, 1, st.x.ptr, st.out.ptr).unwrap();
+            let unfused: Vec<f32> = g.download(st.out.ptr, c.dim).unwrap();
+
+            st.set_dual_k_fuse(true);
+            st.run_device_fast(&g, 0, st.sel.ptr, st.wts.ptr, k, 1, st.x.ptr, st.out.ptr).unwrap();
+            let fused: Vec<f32> = g.download(st.out.ptr, c.dim).unwrap();
+
+            let mut diffs = 0usize;
+            for r in 0..c.dim {
+                if fused[r].to_bits() != unfused[r].to_bits() {
+                    diffs += 1;
+                }
+            }
+            assert_eq!(diffs, 0, "m1_dual_k_fuse ({cname}/{rlabel}): {diffs} bit mismatches");
+        }
+    }
+}

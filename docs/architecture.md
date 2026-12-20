@@ -212,10 +212,13 @@ VRAM. It changes the model's routing (logged at load); off by default.
   pairs per scoring block, with the query chain on the main stream right after qr (`LUMA_IDX_QFIRST`); dedicated
   single-token scoring and fused indexer / compressor kernels (`LUMA_IDX_OPT`, `LUMA_IDX_FUSE`) are bit-exact.
 - **GPU1's experts.** GPU1 waits for each layer's route in a one-thread kernel spinning on the handoff flag
-  (`LUMA_G1_SPIN`) rather than a stream wait. When GPU1 holds experts of both quantization types of a dual-K layer, the
-  two type pairs run on GPU1's two streams at once, each summed into its own row of the exchange slot and raising its
-  own flag; GPU0's combine adds the two rows in the order the one-stream path adds them (`LUMA_G1_SPLIT`). GPU0 queues
-  its waits for the hyper-connection mixes and GPU1 ahead of the CPU's (`LUMA_WAIT_EARLY`). All three are bit-exact.
+  (`LUMA_G1_SPIN`) rather than a stream wait. On dual-K EXL3 layers (`1.5`–`3`-bit), `LUMA_DUAL_K_FUSE` fuses both
+  quantization-type pairs into a single 5-kernel pass on both GPU0 and GPU1 (accumulating primary and secondary sums
+  in the two-pass order, bit-exact), removing the second GPU1 stream, its `GPU1B` wait and one host-memory row read.
+  When dual-K fusion is disabled or a layer uses unsupported types, the two type pairs run on GPU1's two streams at
+  once, each summed into its own row of the exchange slot and raising its own flag; GPU0's combine adds the two rows
+  in the order the one-stream path adds them (`LUMA_G1_SPLIT`). GPU0 queues its waits for the hyper-connection mixes
+  and GPU1 ahead of the CPU's (`LUMA_WAIT_EARLY`). All are bit-exact.
 - **L2 prefetch.** While GPU0 waits for the CPU, the next layer's attention weights are pulled into L2 with real loads
   on a low-priority stream of their own (`LUMA_L2PF_LD`, on GPUs with at least 64 MB of L2; `=0` uses `cp.async.bulk`
   prefetch hints); bit-exact.

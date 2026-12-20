@@ -2738,11 +2738,17 @@ impl<'m> GpuModel<'m> {
             None => self.g.memset(self.out0.ptr, t * d * 4)?,
         }
         self.ev(li, 3)?;
-        // [DS-D97] LUMA_L2PF_EARLY (default on with l2pf_ld; 0 legacy post-sh_down): start next-layer L2 prefetch
-        // right after GPU0 routed experts while sh_gu/sh_down run with L2::evict_first
-        static L2PF_EARLY_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_L2PF_EARLY").is_ok_and(|v| v == "0"));
+        // LUMA_L2PF_EARLY: start next-layer L2 prefetch right after GPU0 routed experts while sh_gu/sh_down run with
+        // L2::evict_first. Default on for single-K layers, off when GPU0 fuses a dual-K layer in one pass (where GPU0
+        // routed experts finish earlier and early prefetch contends with shared_expert). Explicit 1 / 0 overrides.
+        static L2PF_EARLY_ENV: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| match std::env::var("LUMA_L2PF_EARLY").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        });
         let want_l2pf = t == 1 && self.verify_t == 0 && li + 1 < c.n_layers && l2pf_mode() != L2pf::Off;
-        let l2pf_early = *L2PF_EARLY_ENV && self.l2pf_ld.is_some();
+        let g0_dual_fused = self.exp0.as_ref().is_some_and(|e| e.can_dual_fuse(li, c.top_k));
+        let l2pf_early = L2PF_EARLY_ENV.unwrap_or(!g0_dual_fused) && self.l2pf_ld.is_some();
         if want_l2pf && l2pf_early {
             self.l2_prefetch_attn(li + 1)?;
         }
@@ -4325,9 +4331,9 @@ impl<'m> GpuModel<'m> {
         let has_ffn_abl = self.ablate_on && self.ablate.get(li).and_then(|s| s[ABL_FFN].as_ref()).is_some();
         let fuse_hc = self.fuse_tail && c.hc == 4 && self.worker.is_some() && !self.skip_experts && self.verify_t == 0 && !has_ffn_abl;
         // LUMA_G1_SPLIT (default on; 0 off): with the fused combines, a dual-K GPU1 layer's two type pairs run on GPU1's
-        // two streams at once instead of one after the other
+        // two streams at once instead of one after the other (skipped when GPU1 fuses both pairs in one pass via LUMA_DUAL_K_FUSE)
         static G1_SPLIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_G1_SPLIT").is_ok_and(|v| v == "0"));
-        self.g1_split_layer = *G1_SPLIT && fuse_hc && !self.defer && self.exp1.as_ref().is_some_and(|s| s.is_dual(li));
+        self.g1_split_layer = *G1_SPLIT && fuse_hc && !self.defer && self.exp1.as_ref().is_some_and(|s| s.is_dual(li) && !s.can_dual_fuse(li, c.top_k));
         // GPU1's layer enqueued here, not all 40 before layer 0's first launch (that cost GPU0 ~0.4 ms
         // per token of idle start); the host stays far ahead of both GPUs
         if self.worker.is_some() && !self.skip_experts {

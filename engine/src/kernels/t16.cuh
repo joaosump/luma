@@ -1307,6 +1307,413 @@ M1D_GEMV_HI_OPT(8)
 M1D_GEMV_HI_OPT(10)
 M1D_GEMV_HI_OPT(12)
 
+// ---------------------------------------------------------------- Fused dual-K EXL3 decode (LUMA_DUAL_K_FUSE)
+// One 5-kernel pass over both residency tables (tab0 = primary tab16, tab1 = secondary tab0): halves dual-K launches
+// and keeps wide GPUs saturated across both type pairs at once. Bit-identical to two separate run_t16 passes:
+// t16d_post_down_p_dual sums tab0 picks in pick order, then tab1 picks in pick order, and writes sum0 + sum1.
+
+extern "C" __global__ void t16d_prep_gu_dual(const float *__restrict__ x, const int *__restrict__ sel,
+                                             const ExpSlot *__restrict__ tab0, const ExpSlot *__restrict__ tab1,
+                                             const unsigned char *__restrict__ base, int layer, int E, int K, int T, int k, int n,
+                                             int k2_0, int k2_1,
+                                             uint32_t *__restrict__ xpg, float *__restrict__ xdg, int *__restrict__ xsg,
+                                             uint32_t *__restrict__ xpu, float *__restrict__ xdu, int *__restrict__ xsu) {
+  pdl_entry();
+  const int role = (int)blockIdx.y;
+  uint32_t *xp = role ? xpu : xpg;
+  float *xd = role ? xdu : xdg;
+  int *xs = role ? xsu : xsg;
+  const int lane = threadIdx.x & 31, wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = k / 256;
+  if (wg >= T * K * groups) return;
+  const int j = wg / groups, gr = wg % groups;
+  const size_t idx = (size_t)layer * E + sel[j];
+  ExpSlot s = tab0[idx];
+  int k2 = k2_0;
+  if (s.gate == ~0ull) {
+    s = tab1[idx];
+    k2 = k2_1;
+  }
+  if (s.gate == ~0ull) return;
+  const __half *suh = (const __half *)(t16_mat(s, base, role) + t16_trellis_bytes(k2, k, n));
+  const float *xr = x + (size_t)(j / K) * k;
+  float v[2][4];
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    const int i = 256 * gr + 128 * h + 4 * lane;
+#pragma unroll
+    for (int q = 0; q < 4; q++) v[h][q] = xr[i + q] * __half2float(suh[i + q]);
+    t16_had128_warp(v[h], lane);
+  }
+  float m = 0.f;
+#pragma unroll
+  for (int h = 0; h < 2; h++)
+#pragma unroll
+    for (int q = 0; q < 4; q++) m = fmaxf(m, fabsf(v[h][q]));
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const float id = m > 0.f ? 127.f / m : 0.f;
+  int sum = 0;
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    int q[4];
+#pragma unroll
+    for (int qq = 0; qq < 4; qq++) q[qq] = __float2int_rn(v[h][qq] * id), sum += q[qq];
+    const size_t r = (size_t)j * k + 256 * gr + 128 * h + 4 * lane;
+    const uint32_t b0 = q[0] & 255, b1 = q[1] & 255, b2 = q[2] & 255, b3 = q[3] & 255;
+    xp[r / 2] = b0 | b0 << 8 | b1 << 16 | b1 << 24;
+    xp[r / 2 + 1] = b2 | b2 << 8 | b3 << 16 | b3 << 24;
+  }
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+  if (lane == 0) xd[(size_t)j * groups + gr] = m / 127.f, xs[(size_t)j * groups + gr] = sum;
+}
+
+template <bool PF>
+__device__ __forceinline__ void t16d_post_gu_prep_dual_body(const float *__restrict__ pg, const float *__restrict__ pu, int S,
+                                                            const int *__restrict__ sel, const float *__restrict__ wts,
+                                                            const ExpSlot *__restrict__ tab0, const ExpSlot *__restrict__ tab1,
+                                                            const unsigned char *__restrict__ base, int layer, int E, int K, int T,
+                                                            int k, int n, int kg0, int kd0, int kg1, int kd1, float lim,
+                                                            uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
+  __shared__ float mh[4];
+  __shared__ int sh[4];
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, wb = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, nblk = n / 128, picks = T * K;
+  const bool live = wb < picks * nblk;
+  const int j = live ? wb / nblk : 0, b = wb % nblk, i = 128 * b + 4 * lane;
+  const size_t idx = (size_t)layer * E + sel[j];
+  ExpSlot s = tab0[idx];
+  int kg = kg0, kd = kd0;
+  if (s.gate == ~0ull) {
+    s = tab1[idx];
+    kg = kg1;
+    kd = kd1;
+  }
+  const bool run = live && s.gate != ~0ull;
+  float sgv[4] = {0, 0, 0, 0}, suv[4] = {0, 0, 0, 0}, sdv[4] = {0, 0, 0, 0}, wj = 0.f;
+  if (run) {
+    const size_t svo = t16_trellis_bytes(kg, k, n) + 2 * (size_t)k;
+    const __half *svg = (const __half *)(base + s.gate + svo), *svu = (const __half *)(base + s.up + svo);
+    const __half *suh = (const __half *)(t16_mat(s, base, 2) + t16_trellis_bytes(kd, n, k));
+#pragma unroll
+    for (int t = 0; t < 4; t++) sgv[t] = __half2float(svg[i + t]), suv[t] = __half2float(svu[i + t]), sdv[t] = __half2float(suh[i + t]);
+    wj = wts[j];
+  }
+  if constexpr (PF) pdl_entry();
+  float v[4] = {0, 0, 0, 0};
+  float m = 0.f;
+  if (run) {
+    float g[4] = {0, 0, 0, 0}, u[4] = {0, 0, 0, 0};
+    for (int q = 0; q < S; q++)
+#pragma unroll
+      for (int t = 0; t < 4; t++) g[t] += pg[((size_t)q * picks + j) * n + i + t], u[t] += pu[((size_t)q * picks + j) * n + i + t];
+    t16_had128_warp(g, lane);
+    t16_had128_warp(u, lane);
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      const float gv = fminf(g[t] * sgv[t], lim), uv = fminf(fmaxf(u[t] * suv[t], -lim), lim);
+      const float hv = bf16r(gv / (1.f + expf(-gv)) * uv * wj);
+      v[t] = hv * sdv[t];
+    }
+    t16_had128_warp(v, lane);
+#pragma unroll
+    for (int q = 0; q < 4; q++) m = fmaxf(m, fabsf(v[q]));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  }
+  if (lane == 0) mh[w] = m;
+  __syncthreads();
+  const float mg = fmaxf(mh[w & ~1], mh[w | 1]);
+  const float id = mg > 0.f ? 127.f / mg : 0.f;
+  int sum = 0;
+  if (run) {
+    int q[4];
+#pragma unroll
+    for (int qq = 0; qq < 4; qq++) q[qq] = __float2int_rn(v[qq] * id), sum += q[qq];
+    const size_t r = (size_t)j * n + i;
+    const uint32_t b0 = q[0] & 255, b1 = q[1] & 255, b2 = q[2] & 255, b3 = q[3] & 255;
+    xp[r / 2] = b0 | b0 << 8 | b1 << 16 | b1 << 24;
+    xp[r / 2 + 1] = b2 | b2 << 8 | b3 << 16 | b3 << 24;
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+  }
+  if (lane == 0) sh[w] = sum;
+  __syncthreads();
+  if (run && lane == 0 && (b & 1) == 0) {
+    const int groups = n / 256, gr = b / 2;
+    xd[(size_t)j * groups + gr] = mg / 127.f, xs[(size_t)j * groups + gr] = sh[w] + sh[w + 1];
+  }
+}
+extern "C" __global__ void t16d_post_gu_prep_dual(const float *__restrict__ pg, const float *__restrict__ pu, int S,
+                                                  const int *__restrict__ sel, const float *__restrict__ wts,
+                                                  const ExpSlot *__restrict__ tab0, const ExpSlot *__restrict__ tab1,
+                                                  const unsigned char *__restrict__ base, int layer, int E, int K, int T,
+                                                  int k, int n, int kg0, int kd0, int kg1, int kd1, float lim,
+                                                  uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
+  pdl_entry();
+  t16d_post_gu_prep_dual_body<false>(pg, pu, S, sel, wts, tab0, tab1, base, layer, E, K, T, k, n, kg0, kd0, kg1, kd1, lim, xp, xd, xs);
+}
+extern "C" __global__ void t16d_post_gu_prep_dual_pf(const float *__restrict__ pg, const float *__restrict__ pu, int S,
+                                                     const int *__restrict__ sel, const float *__restrict__ wts,
+                                                     const ExpSlot *__restrict__ tab0, const ExpSlot *__restrict__ tab1,
+                                                     const unsigned char *__restrict__ base, int layer, int E, int K, int T,
+                                                     int k, int n, int kg0, int kd0, int kg1, int kd1, float lim,
+                                                     uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
+  t16d_post_gu_prep_dual_body<true>(pg, pu, S, sel, wts, tab0, tab1, base, layer, E, K, T, k, n, kg0, kd0, kg1, kd1, lim, xp, xd, xs);
+}
+
+template <bool PF>
+__device__ __forceinline__ void t16d_post_down_p_dual_body(const float *__restrict__ pd, int S, const int *__restrict__ sel,
+                                                           const ExpSlot *__restrict__ tab0, const ExpSlot *__restrict__ tab1,
+                                                           const unsigned char *__restrict__ base, int layer, int E, int K, int T,
+                                                           int k, int n, int kd0, int kd1, float *__restrict__ out) {
+  __shared__ float vs[16][128];
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nblk = n / 128, picks = T * K;
+  const int t = blockIdx.x / nblk, b = blockIdx.x % nblk;
+  const size_t svo0 = t16_trellis_bytes(kd0, k, n) + 2 * (size_t)k;
+  const size_t svo1 = t16_trellis_bytes(kd1, k, n) + 2 * (size_t)k;
+  const size_t idxw = (size_t)layer * E + sel[t * K + (w < K ? w : 0)];
+  const bool resw = w < K && (tab0[idxw].gate != ~0ull || tab1[idxw].gate != ~0ull);
+  float svk[16];
+  uint32_t rmask0 = 0, rmask1 = 0;
+  if (threadIdx.x < 128) {
+    const int i = 128 * b + threadIdx.x;
+#pragma unroll
+    for (int kk = 0; kk < 16; kk++) {
+      svk[kk] = 0.f;
+      if (kk >= K) break;
+      const size_t idx = (size_t)layer * E + sel[t * K + kk];
+      const ExpSlot s0 = tab0[idx];
+      if (s0.gate != ~0ull) {
+        rmask0 |= 1u << kk;
+        svk[kk] = __half2float(((const __half *)(base + s0.down + svo0))[i]);
+      } else {
+        const ExpSlot s1 = tab1[idx];
+        if (s1.gate != ~0ull) {
+          rmask1 |= 1u << kk;
+          svk[kk] = __half2float(((const __half *)(base + s1.down + svo1))[i]);
+        }
+      }
+    }
+  }
+  if constexpr (PF) pdl_entry();
+  if (resw) {
+    const int j = t * K + w, i = 128 * b + 4 * lane;
+    float v[4] = {0, 0, 0, 0};
+    for (int q = 0; q < S; q++)
+#pragma unroll
+      for (int r = 0; r < 4; r++) v[r] += pd[((size_t)q * picks + j) * n + i + r];
+    t16_had128_warp(v, lane);
+#pragma unroll
+    for (int r = 0; r < 4; r++) vs[w][4 * lane + r] = v[r];
+  }
+  __syncthreads();
+  if (threadIdx.x >= 128) return;
+  float o0 = 0.f, o1 = 0.f;
+#pragma unroll
+  for (int kk = 0; kk < 16; kk++) {
+    if (kk >= K) break;
+    if (rmask0 >> kk & 1u) o0 += vs[kk][threadIdx.x] * svk[kk];
+  }
+#pragma unroll
+  for (int kk = 0; kk < 16; kk++) {
+    if (kk >= K) break;
+    if (rmask1 >> kk & 1u) o1 += vs[kk][threadIdx.x] * svk[kk];
+  }
+  out[(size_t)t * n + 128 * b + threadIdx.x] = o0 + o1;
+}
+extern "C" __global__ void t16d_post_down_p_dual(const float *__restrict__ pd, int S, const int *__restrict__ sel,
+                                                 const ExpSlot *__restrict__ tab0, const ExpSlot *__restrict__ tab1,
+                                                 const unsigned char *__restrict__ base, int layer, int E, int K, int T,
+                                                 int k, int n, int kd0, int kd1, float *__restrict__ out) {
+  pdl_entry();
+  t16d_post_down_p_dual_body<false>(pd, S, sel, tab0, tab1, base, layer, E, K, T, k, n, kd0, kd1, out);
+}
+extern "C" __global__ void t16d_post_down_p_dual_pf(const float *__restrict__ pd, int S, const int *__restrict__ sel,
+                                                    const ExpSlot *__restrict__ tab0, const ExpSlot *__restrict__ tab1,
+                                                    const unsigned char *__restrict__ base, int layer, int E, int K, int T,
+                                                    int k, int n, int kd0, int kd1, float *__restrict__ out) {
+  t16d_post_down_p_dual_body<true>(pd, S, sel, tab0, tab1, base, layer, E, K, T, k, n, kd0, kd1, out);
+}
+
+template <int K2, bool EF>
+__device__ __forceinline__ void m1d_gemv_k_slot(const uint4 *__restrict__ xp, const float *__restrict__ xd, const int *__restrict__ xs,
+                                                ExpSlot sl, const unsigned char *__restrict__ base, int role, int k, int n, int S,
+                                                float *__restrict__ part, uint32_t *sm_raw, uint32_t (*smq)[256],
+                                                int j, int s, int nb, int c, int picks, int nbs, int groups) {
+  const int lane = threadIdx.x & 31;
+  const int g0 = groups * s / S, g1 = groups * (s + 1) / S;
+  if (g0 >= g1) {
+    part[((size_t)s * picks + j) * n + 16 * nb + c] = 0.f;
+    return;
+  }
+  constexpr int WT = 4 * K2;
+  const int s0 = m1_s0(K2, c), sh = s0 & 31, i0 = (s0 >> 5) % WT;
+  const int i1 = (i0 + 1) % WT, i2 = (i0 + 2) % WT, i3 = (i0 + 3) % WT;
+  const uint32_t step = (uint32_t)nbs * WT;
+  const uint32_t *xe = (const uint32_t *)(xp + (size_t)j * (k / 8)) + 128 * g0;
+  constexpr int TW = 2 * WT, CH = TW / 4, TH = (K2 == 4 || K2 == 6) ? 8 : 16;
+  uint32_t *const buf = sm_raw + ((threadIdx.x >> 5) & 3) * (2 * TH * TW);
+  const uint32_t *tw = (const uint32_t *)t16_mat(sl, base, role) + ((size_t)16 * g0 * nbs + (nb & ~1)) * WT;
+  constexpr int NQ = TH * CH / 32;
+  static_assert(TH * CH % 32 == 0, "chunks per stage must split evenly over the warp");
+  uint32_t goff[NQ], soff[NQ];
+#pragma unroll
+  for (int q = 0; q < NQ; q++) {
+    const int c16 = lane + 32 * q, row = c16 / CH, ch = c16 % CH;
+    goff[q] = row * step + 4 * ch, soff[q] = 4 * (row * TW + 4 * ch);
+  }
+  const uint32_t sb0 = (uint32_t)__cvta_generic_to_shared(buf), sbs = 4 * TH * TW;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint64_t l2pol = 0ull;
+  if constexpr (EF) {
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2pol));
+  }
+#endif
+  constexpr int SUB = 16 / TH;
+  const int h0 = SUB * g0, h1 = SUB * g1;
+  auto issue = [&](int hg, int bi) {
+    const uint32_t *src = tw + (size_t)(hg - h0) * TH * step;
+    const uint32_t db = sb0 + bi * sbs;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if constexpr (EF) {
+#pragma unroll
+      for (int q = 0; q < NQ; q++) asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(db + soff[q]), "l"(src + goff[q]), "l"(l2pol));
+    } else
+#endif
+    {
+#pragma unroll
+      for (int q = 0; q < NQ; q++) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(db + soff[q]), "l"(src + goff[q]));
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+  issue(h0, 0);
+  const int lo = (lane / 16) * WT, tid = threadIdx.x & 127;
+  uint32_t xw = __ldg(xe + tid);
+  float f = 0.f;
+  int ac[4] = {0, 0, 0, 0};
+  for (int hg = h0, bi = 0; hg < h1; hg++, bi ^= 1) {
+    if (hg + 1 < h1) issue(hg + 1, bi ^ 1);
+    else asm volatile("cp.async.commit_group;");
+    const int gr = SUB == 2 ? (hg >> 1) : hg;
+    const int half = SUB == 2 ? (hg & 1) : 0;
+    const int qbi = gr & 1;
+    if (half == 0) {
+      *(uint2 *)&smq[qbi][2 * tid] = make_uint2(__byte_perm(xw, 0, 0x0000), __byte_perm(xw, 0, 0x2222));
+      if (gr + 1 < g1) xw = __ldg(xe + 128 * (gr + 1 - g0) + tid);
+      ac[0] = ac[1] = ac[2] = ac[3] = 0;
+    }
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+    if (half == 0) __syncthreads();
+    else __syncwarp();
+#pragma unroll 4
+    for (int t = 0; t < TH; t++) {
+      const uint32_t *w = &buf[bi * (TH * TW) + t * TW + lo];
+      uint32_t qw[16];
+      const uint4 *q4 = (const uint4 *)&smq[qbi][16 * (half * TH + t)];
+#pragma unroll
+      for (int h = 0; h < 4; h++) {
+        const uint4 v = q4[h];
+        qw[4 * h] = v.x, qw[4 * h + 1] = v.y, qw[4 * h + 2] = v.z, qw[4 * h + 3] = v.w;
+      }
+      constexpr bool w3 = m1_rel(K2, 3, 3) > 64, w4 = m1_rel(K2, 3, 3) > 96;
+      const uint32_t a0 = w[i0], a1 = w[i1], a2 = w[i2], a3 = w3 ? w[i3] : 0u;
+      const uint32_t u[4] = {__funnelshift_l(a1, a0, sh), __funnelshift_l(a2, a1, sh), w3 ? __funnelshift_l(a3, a2, sh) : 0u,
+                             w4 ? a3 << sh : 0u};
+      if (K2 == 4) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          const uint32_t y0 = i ? __funnelshift_l(u[1], u[0], 2 * i) : u[0], y1 = i ? __funnelshift_l(u[2], u[1], 2 * i) : u[1];
+          const uint32_t st[4] = {y0 >> 16, y0 & 0xFFFFu, y1 >> 16, y1 & 0xFFFFu};
+#pragma unroll
+          for (int g = 0; g < 4; g++) ac[i] = t16_dp4a(st[g] * 0x83DCD12Du, (int)qw[2 * g + (i & 1) + 8 * (i >> 1)], ac[i]);
+        }
+      } else {
+#pragma unroll
+        for (int g = 0; g < 4; g++)
+#pragma unroll
+          for (int i = 0; i < 4; i++) ac[i] = t16_dp4a(m1_at(u, m1_rel(K2, g, i)) * 0x83DCD12Du, (int)qw[2 * g + (i & 1) + 8 * (i >> 1)], ac[i]);
+      }
+    }
+    if (half == SUB - 1) {
+      const int sg = __ldg(xs + (size_t)j * groups + gr);
+      const int iw = (ac[0] + ac[1]) + (ac[2] + ac[3]) - 510 * sg;
+      f = __fmaf_rn(__ldg(xd + (size_t)j * groups + gr), __fmaf_rn(887.f / 131072.f, (float)iw, -__fmul_rn(238.f / 131072.f, (float)sg)), f);
+    }
+    __syncwarp();
+  }
+  part[((size_t)s * picks + j) * n + 16 * nb + c] = f;
+}
+
+template <int A, int B, bool EF>
+__device__ __forceinline__ void m1d_gemv_dual_body(const uint4 *__restrict__ xp, const float *__restrict__ xd, const int *__restrict__ xs,
+                                                   const int *__restrict__ sel, const ExpSlot *__restrict__ tabA, const ExpSlot *__restrict__ tabB,
+                                                   const unsigned char *__restrict__ base, int layer, int E, int K, int T, int role,
+                                                   int k, int n, int S, float *__restrict__ part) {
+  const int lane = threadIdx.x & 31, warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int nbs = n / 16, groups = k / 256, pairs = nbs / 2, picks = T * K;
+  if (warp >= picks * pairs * S) return;
+  const int s = warp / (picks * pairs), r = warp % (picks * pairs), j = r / pairs, nb = 2 * (r % pairs) + lane / 16, c = lane % 16;
+  constexpr int SM_A = ((A == 4 || A == 6) ? 8 : 16) * (2 * 4 * A);
+  constexpr int SM_B = ((B == 4 || B == 6) ? 8 : 16) * (2 * 4 * B);
+  constexpr int SM_W = SM_A > SM_B ? SM_A : SM_B;
+  __shared__ __align__(16) uint32_t sm_raw[4 * 2 * SM_W];
+  __shared__ __align__(16) uint32_t smq[2][256];
+  const size_t idx = (size_t)layer * E + sel[j];
+  if constexpr (A == B) {
+    ExpSlot sl = tabA[idx];
+    if (sl.gate == ~0ull) sl = tabB[idx];
+    if (sl.gate != ~0ull) m1d_gemv_k_slot<A, EF>(xp, xd, xs, sl, base, role, k, n, S, part, sm_raw, smq, j, s, nb, c, picks, nbs, groups);
+  } else {
+    const ExpSlot slA = tabA[idx];
+    if (slA.gate != ~0ull) {
+      m1d_gemv_k_slot<A, EF>(xp, xd, xs, slA, base, role, k, n, S, part, sm_raw, smq, j, s, nb, c, picks, nbs, groups);
+      return;
+    }
+    const ExpSlot slB = tabB[idx];
+    if (slB.gate != ~0ull) {
+      m1d_gemv_k_slot<B, EF>(xp, xd, xs, slB, base, role, k, n, S, part, sm_raw, smq, j, s, nb, c, picks, nbs, groups);
+    }
+  }
+}
+
+#define M1D_GEMV_DUAL(A, B)                                                                                                                       \
+  extern "C" __global__ void __launch_bounds__(128) m1d_gemv_dual_##A##_##B(                                                                      \
+      const uint4 *xp, const float *xd, const int *xs, const int *sel, const ExpSlot *tabA, const ExpSlot *tabB, const unsigned char *base,       \
+      int layer, int E, int K, int T, int role, int k, int n, int S, float *part) {                                                               \
+    pdl_entry();                                                                                                                                  \
+    m1d_gemv_dual_body<A, B, false>(xp, xd, xs, sel, tabA, tabB, base, layer, E, K, T, role, k, n, S, part);                                      \
+  }                                                                                                                                               \
+  extern "C" __global__ void __launch_bounds__(128) m1d_gemv_dual_##A##_##B##_ef(                                                                 \
+      const uint4 *xp, const float *xd, const int *xs, const int *sel, const ExpSlot *tabA, const ExpSlot *tabB, const unsigned char *base,       \
+      int layer, int E, int K, int T, int role, int k, int n, int S, float *part) {                                                               \
+    pdl_entry();                                                                                                                                  \
+    m1d_gemv_dual_body<A, B, true>(xp, xd, xs, sel, tabA, tabB, base, layer, E, K, T, role, k, n, S, part);                                       \
+  }                                                                                                                                               \
+  extern "C" __global__ void __launch_bounds__(128) m1d_gemv_gu_dual_##A##_##B(                                                                   \
+      const uint4 *xpg, const float *xdg, const int *xsg, const uint4 *xpu, const float *xdu, const int *xsu, const int *sel,                     \
+      const ExpSlot *tabA, const ExpSlot *tabB, const unsigned char *base, int layer, int E, int K, int T, int k, int n, int S,                   \
+      float *pg, float *pu) {                                                                                                                     \
+    pdl_entry();                                                                                                                                  \
+    const int role = (int)blockIdx.y;                                                                                                             \
+    m1d_gemv_dual_body<A, B, false>(role ? xpu : xpg, role ? xdu : xdg, role ? xsu : xsg, sel, tabA, tabB, base, layer, E, K, T, role, k, n, S,   \
+                                    role ? pu : pg);                                                                                              \
+  }                                                                                                                                               \
+  extern "C" __global__ void __launch_bounds__(128) m1d_gemv_gu_dual_##A##_##B##_ef(                                                              \
+      const uint4 *xpg, const float *xdg, const int *xsg, const uint4 *xpu, const float *xdu, const int *xsu, const int *sel,                     \
+      const ExpSlot *tabA, const ExpSlot *tabB, const unsigned char *base, int layer, int E, int K, int T, int k, int n, int S,                   \
+      float *pg, float *pu) {                                                                                                                     \
+    pdl_entry();                                                                                                                                  \
+    const int role = (int)blockIdx.y;                                                                                                             \
+    m1d_gemv_dual_body<A, B, true>(role ? xpu : xpg, role ? xdu : xdg, role ? xsu : xsg, sel, tabA, tabB, base, layer, E, K, T, role, k, n, S,    \
+                                   role ? pu : pg);                                                                                               \
+  }
+M1D_GEMV_DUAL(3, 3)
+M1D_GEMV_DUAL(3, 4)
+M1D_GEMV_DUAL(3, 5)
+M1D_GEMV_DUAL(3, 6)
+M1D_GEMV_DUAL(4, 4)
+M1D_GEMV_DUAL(4, 5)
+M1D_GEMV_DUAL(4, 6)
+M1D_GEMV_DUAL(5, 5)
+M1D_GEMV_DUAL(5, 6)
+M1D_GEMV_DUAL(6, 6)
+
 // ---------------------------------------------------------------- GPU lane (LUMA_LANE, decode)
 // GPU0 computes the gate / up raw outputs of the last blocks of h of one of the CPU's experts (its last, in the CPU's
 // order), reading the expert from the pinned arena zero-copy, with the CPU kernel's bits: the CPU worker publishes the

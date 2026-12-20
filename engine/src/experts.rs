@@ -228,6 +228,8 @@ pub struct GpuExperts {
     iq_kinds: Vec<(IqKind, IqKind)>,
     /// QW_EXP_FAST (1 = both, 2 = gu only, 3 = down only, 0 = off): dispatch specialized per-quant moe_*_fast_* kernels
     exp_fast: u8,
+    /// LUMA_DUAL_K_FUSE (default on; 0 = off): fuse a dual-K EXL3 layer's two type pairs into one 5-kernel pass
+    dual_k_fuse: bool,
     /// LUMA_LEND: more experts in the prefill buffers' VRAM between prompts (`tail_begin`)
     tail: Option<Tail>,
     cfg: ExpCfg,
@@ -382,14 +384,23 @@ fn slot_kinds(c: &ExpCfg, maps: &[&HashMap<(usize, usize), Slot>]) -> Result<(Ve
 }
 
 /// the T16-family kernels the stores load: T16's (t16d_gemv_*) and EXL3 mul1's (m1d_gemv_*) decode
-const T16_KERNELS: [&str; 65] = [
-    "t16d_prep", "t16d_prep_gu",
+const T16_KERNELS: &[&str] = &[
+    "t16d_prep", "t16d_prep_gu", "t16d_prep_gu_dual",
     "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5",
     "m1d_gemv_3", "m1d_gemv_4", "m1d_gemv_5", "m1d_gemv_6", "m1d_gemv_8", "m1d_gemv_10", "m1d_gemv_12",
     "m1d_gemv_3_ef", "m1d_gemv_4_ef", "m1d_gemv_5_ef", "m1d_gemv_6_ef", "m1d_gemv_8_ef", "m1d_gemv_10_ef", "m1d_gemv_12_ef",
     "m1d_gemv_gu_3", "m1d_gemv_gu_4", "m1d_gemv_gu_5", "m1d_gemv_gu_6", "m1d_gemv_gu_8", "m1d_gemv_gu_10", "m1d_gemv_gu_12",
     "m1d_gemv_gu_3_ef", "m1d_gemv_gu_4_ef", "m1d_gemv_gu_5_ef", "m1d_gemv_gu_6_ef", "m1d_gemv_gu_8_ef", "m1d_gemv_gu_10_ef", "m1d_gemv_gu_12_ef",
     "t16d_post_gu", "t16d_post_down", "t16d_post_down_p", "t16d_post_gu_prep",
+    "t16d_post_gu_prep_dual", "t16d_post_gu_prep_dual_pf", "t16d_post_down_p_dual", "t16d_post_down_p_dual_pf",
+    "m1d_gemv_dual_3_3", "m1d_gemv_dual_3_4", "m1d_gemv_dual_3_5", "m1d_gemv_dual_3_6", "m1d_gemv_dual_4_4",
+    "m1d_gemv_dual_4_5", "m1d_gemv_dual_4_6", "m1d_gemv_dual_5_5", "m1d_gemv_dual_5_6", "m1d_gemv_dual_6_6",
+    "m1d_gemv_dual_3_3_ef", "m1d_gemv_dual_3_4_ef", "m1d_gemv_dual_3_5_ef", "m1d_gemv_dual_3_6_ef", "m1d_gemv_dual_4_4_ef",
+    "m1d_gemv_dual_4_5_ef", "m1d_gemv_dual_4_6_ef", "m1d_gemv_dual_5_5_ef", "m1d_gemv_dual_5_6_ef", "m1d_gemv_dual_6_6_ef",
+    "m1d_gemv_gu_dual_3_3", "m1d_gemv_gu_dual_3_4", "m1d_gemv_gu_dual_3_5", "m1d_gemv_gu_dual_3_6", "m1d_gemv_gu_dual_4_4",
+    "m1d_gemv_gu_dual_4_5", "m1d_gemv_gu_dual_4_6", "m1d_gemv_gu_dual_5_5", "m1d_gemv_gu_dual_5_6", "m1d_gemv_gu_dual_6_6",
+    "m1d_gemv_gu_dual_3_3_ef", "m1d_gemv_gu_dual_3_4_ef", "m1d_gemv_gu_dual_3_5_ef", "m1d_gemv_gu_dual_3_6_ef", "m1d_gemv_gu_dual_4_4_ef",
+    "m1d_gemv_gu_dual_4_5_ef", "m1d_gemv_gu_dual_4_6_ef", "m1d_gemv_gu_dual_5_5_ef", "m1d_gemv_gu_dual_5_6_ef", "m1d_gemv_gu_dual_6_6_ef",
     "m1d_gemv_8_ef_pf", "m1d_gemv_10_ef_pf", "m1d_gemv_12_ef_pf", "m1d_gemv_gu_8_ef_pf", "m1d_gemv_gu_10_ef_pf", "m1d_gemv_gu_12_ef_pf",
     "m1d_gemv_8_opt", "m1d_gemv_10_opt", "m1d_gemv_12_opt",
     "m1d_gemv_8_ef_opt", "m1d_gemv_10_ef_opt", "m1d_gemv_12_ef_opt",
@@ -400,6 +411,58 @@ const T16_KERNELS: [&str; 65] = [
     "t16d_post_gu_prep_pf", "t16d_post_down_p_pf",
     "t16d_post_down_p_add", "t16d_post_down_p_pf_add",
 ];
+
+/// LUMA_DUAL_K_FUSE: default on; `0` disables fused single-pass dual-K EXL3 decode.
+pub(crate) fn dual_k_fuse_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_DUAL_K_FUSE").is_ok_and(|v| v == "0"));
+    *ON
+}
+
+fn dual_k_gemv_name(a: usize, b: usize, ef: bool, gu: bool) -> &'static str {
+    match (gu, ef, a, b) {
+        (false, false, 3, 3) => "m1d_gemv_dual_3_3",
+        (false, false, 3, 4) => "m1d_gemv_dual_3_4",
+        (false, false, 3, 5) => "m1d_gemv_dual_3_5",
+        (false, false, 3, 6) => "m1d_gemv_dual_3_6",
+        (false, false, 4, 4) => "m1d_gemv_dual_4_4",
+        (false, false, 4, 5) => "m1d_gemv_dual_4_5",
+        (false, false, 4, 6) => "m1d_gemv_dual_4_6",
+        (false, false, 5, 5) => "m1d_gemv_dual_5_5",
+        (false, false, 5, 6) => "m1d_gemv_dual_5_6",
+        (false, false, 6, 6) => "m1d_gemv_dual_6_6",
+        (false, true, 3, 3) => "m1d_gemv_dual_3_3_ef",
+        (false, true, 3, 4) => "m1d_gemv_dual_3_4_ef",
+        (false, true, 3, 5) => "m1d_gemv_dual_3_5_ef",
+        (false, true, 3, 6) => "m1d_gemv_dual_3_6_ef",
+        (false, true, 4, 4) => "m1d_gemv_dual_4_4_ef",
+        (false, true, 4, 5) => "m1d_gemv_dual_4_5_ef",
+        (false, true, 4, 6) => "m1d_gemv_dual_4_6_ef",
+        (false, true, 5, 5) => "m1d_gemv_dual_5_5_ef",
+        (false, true, 5, 6) => "m1d_gemv_dual_5_6_ef",
+        (false, true, 6, 6) => "m1d_gemv_dual_6_6_ef",
+        (true, false, 3, 3) => "m1d_gemv_gu_dual_3_3",
+        (true, false, 3, 4) => "m1d_gemv_gu_dual_3_4",
+        (true, false, 3, 5) => "m1d_gemv_gu_dual_3_5",
+        (true, false, 3, 6) => "m1d_gemv_gu_dual_3_6",
+        (true, false, 4, 4) => "m1d_gemv_gu_dual_4_4",
+        (true, false, 4, 5) => "m1d_gemv_gu_dual_4_5",
+        (true, false, 4, 6) => "m1d_gemv_gu_dual_4_6",
+        (true, false, 5, 5) => "m1d_gemv_gu_dual_5_5",
+        (true, false, 5, 6) => "m1d_gemv_gu_dual_5_6",
+        (true, false, 6, 6) => "m1d_gemv_gu_dual_6_6",
+        (true, true, 3, 3) => "m1d_gemv_gu_dual_3_3_ef",
+        (true, true, 3, 4) => "m1d_gemv_gu_dual_3_4_ef",
+        (true, true, 3, 5) => "m1d_gemv_gu_dual_3_5_ef",
+        (true, true, 3, 6) => "m1d_gemv_gu_dual_3_6_ef",
+        (true, true, 4, 4) => "m1d_gemv_gu_dual_4_4_ef",
+        (true, true, 4, 5) => "m1d_gemv_gu_dual_4_5_ef",
+        (true, true, 4, 6) => "m1d_gemv_gu_dual_4_6_ef",
+        (true, true, 5, 5) => "m1d_gemv_gu_dual_5_5_ef",
+        (true, true, 5, 6) => "m1d_gemv_gu_dual_5_6_ef",
+        (true, true, 6, 6) => "m1d_gemv_gu_dual_6_6_ef",
+        _ => unreachable!("dual_k_gemv_name: unsupported pair ({a}, {b})"),
+    }
+}
 
 fn gemv_name(t: GType) -> Result<&'static str> {
     Ok(match t {
@@ -607,6 +670,7 @@ impl GpuExperts {
             t16_b,
             iq_kinds,
             exp_fast: exp_fast_default(),
+            dual_k_fuse: dual_k_fuse_on(),
             tail: None,
             cfg: c,
             tab_host,
@@ -849,6 +913,11 @@ impl GpuExperts {
     /// QW_EXP_FAST toggle: specialized per-quant moe_*_fast_* kernels (true) vs generic moe_gu_fast / moe_down_fast
     pub fn set_exp_fast(&mut self, on: bool) {
         self.exp_fast = if on { 1 } else { 0 };
+    }
+
+    /// LUMA_DUAL_K_FUSE toggle (for testing fused vs unfused dual-K EXL3 decode)
+    pub fn set_dual_k_fuse(&mut self, on: bool) {
+        self.dual_k_fuse = on;
     }
 
     /// LUMA_LEND: enqueue on `s` the upload of `items` (raw GGUF bytes in page-locked memory: the arena's)
@@ -1407,8 +1476,12 @@ impl GpuExperts {
         }
         let (tab0, tab16, mixed, t16, t16_b, _) = self.cur();
         match (t16[l], t16_b[l]) {
-            // [DS-D104] Dual-K pure T16 / EXL3 layer: primary pair in tab16 -> out, secondary pair in tab0 -> o2, out += o2
+            // [DS-D104] Dual-K pure T16 / EXL3 layer: fused single 5-kernel pass when supported (LUMA_DUAL_K_FUSE),
+            // else primary pair in tab16 -> out, secondary pair in tab0 -> o2, out += o2
             (Some((kg, kd)), Some((kg2, kd2))) => {
+                if self.dual_k_fuse && self.can_dual_fuse_types(kg, kd, kg2, kd2, k) {
+                    return self.run_t16_dual(g, l, sel, wts, k, t, x, out, kg, kd, kg2, kd2, tab16, tab0, f);
+                }
                 self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd, tab16, f, 0)?;
                 let o2 = f.t16.as_ref().unwrap().ptr + T16Ptrs::bytes(MAXT * MAXK, self.dim, self.inter) as u64;
                 self.run_t16(g, l, sel, wts, k, t, x, o2, kg2, kd2, tab0, f, out)?;
@@ -1646,6 +1719,105 @@ impl GpuExperts {
             }
         }
         Ok(())
+    }
+
+    fn can_dual_fuse_types(&self, kg1: GType, kd1: GType, kg2: GType, kd2: GType, k: usize) -> bool {
+        let ok = |ty: GType| crate::t16::mul1(ty) && crate::t16::k2(ty).is_some_and(|v| (3..=6).contains(&v));
+        self.dim % 128 == 0 && self.inter % 256 == 0 && k > 0 && k <= 16 && ok(kg1) && ok(kd1) && ok(kg2) && ok(kd2)
+    }
+
+    /// True when layer `l` will run the fused single-pass dual-K EXL3 decode path (`LUMA_DUAL_K_FUSE`).
+    pub fn can_dual_fuse(&self, l: usize, k: usize) -> bool {
+        if !self.dual_k_fuse || self.fast.is_none() {
+            return false;
+        }
+        let (_, _, _, t16, t16_b, _) = self.cur();
+        let (Some((kg1, kd1)), Some((kg2, kd2))) = (t16[l], t16_b[l]) else { return false };
+        self.can_dual_fuse_types(kg1, kd1, kg2, kd2, k)
+    }
+
+    /// Fused dual-K EXL3 decode (`LUMA_DUAL_K_FUSE`): one 5-kernel pass over both `tab16` (primary) and `tab0` (secondary).
+    #[allow(clippy::too_many_arguments)]
+    fn run_t16_dual(
+        &self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64,
+        tg1: GType, td1: GType, tg2: GType, td2: GType, tab16: u64, tab0: u64, f: &Fast,
+    ) -> Result<()> {
+        let Some(sb) = f.t16.as_ref() else { bail!("T16 layer {l} without T16 scratch") };
+        let (dim, inter, picks) = (self.dim, self.inter, t * k);
+        let b = T16Ptrs::carve(sb.ptr, picks, dim, inter);
+        let (base, e) = (Arg::P(self.buf.ptr), Arg::I(self.n_experts as i32));
+        let (li, ki, ti) = (Arg::I(l as i32), Arg::I(k as i32), Arg::I(t as i32));
+        let blocks = |warps: usize| ((warps as u32).div_ceil(4), 1, 1);
+        let (kg1, kd1) = (crate::t16::k2(tg1).unwrap(), crate::t16::k2(td1).unwrap());
+        let (kg2, kd2) = (crate::t16::k2(tg2).unwrap(), crate::t16::k2(td2).unwrap());
+        static M1D_EF_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_M1D_EF").is_ok_and(|v| v == "0"));
+        let m1d_ef = g.arch >= 100 && *M1D_EF_ENV;
+        static PF_L2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("QW_PF_L2").is_ok_and(|v| v == "0"));
+        let pf = m1d_ef && *PF_L2;
+        let (sgu_raw, sd_raw) = t16_split();
+        let sgu = sgu_raw.min(dim / 256).max(1);
+        let sd = sd_raw.min(inter / 256).max(1);
+        let bp = blocks(picks * dim / 256);
+        g.launch(
+            self.k["t16d_prep_gu_dual"],
+            (bp.0, 2, 1),
+            128,
+            0,
+            &[
+                Arg::P(x), Arg::P(sel), Arg::P(tab16), Arg::P(tab0), base, li, e, ki, ti,
+                Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(kg1 as i32), Arg::I(kg2 as i32),
+                Arg::P(b.xpg), Arg::P(b.xdg), Arg::P(b.xsg), Arg::P(b.xpu), Arg::P(b.xdu), Arg::P(b.xsu),
+            ],
+        )?;
+        let (ga, gb, gta, gtb) = if kg1 <= kg2 { (kg1, kg2, tab16, tab0) } else { (kg2, kg1, tab0, tab16) };
+        let bg = blocks(picks * inter / 32 * sgu);
+        g.launch(
+            self.k[dual_k_gemv_name(ga, gb, m1d_ef, true)],
+            (bg.0, 2, 1),
+            128,
+            0,
+            &[
+                Arg::P(b.xpg), Arg::P(b.xdg), Arg::P(b.xsg), Arg::P(b.xpu), Arg::P(b.xdu), Arg::P(b.xsu),
+                Arg::P(sel), Arg::P(gta), Arg::P(gtb), base, li, e, ki, ti,
+                Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(sgu as i32), Arg::P(b.pg), Arg::P(b.pu),
+            ],
+        )?;
+        g.launch(
+            self.k[if pf { "t16d_post_gu_prep_dual_pf" } else { "t16d_post_gu_prep_dual" }],
+            blocks(picks * inter / 128),
+            128,
+            0,
+            &[
+                Arg::P(b.pg), Arg::P(b.pu), Arg::I(sgu as i32), Arg::P(sel), Arg::P(wts),
+                Arg::P(tab16), Arg::P(tab0), base, li, e, ki, ti,
+                Arg::I(dim as i32), Arg::I(inter as i32),
+                Arg::I(kg1 as i32), Arg::I(kd1 as i32), Arg::I(kg2 as i32), Arg::I(kd2 as i32),
+                Arg::F(self.lim), Arg::P(b.xpd), Arg::P(b.xdd), Arg::P(b.xsd),
+            ],
+        )?;
+        let (da, db, dta, dtb) = if kd1 <= kd2 { (kd1, kd2, tab16, tab0) } else { (kd2, kd1, tab0, tab16) };
+        g.launch(
+            self.k[dual_k_gemv_name(da, db, m1d_ef, false)],
+            blocks(picks * dim / 32 * sd),
+            128,
+            0,
+            &[
+                Arg::P(b.xpd), Arg::P(b.xdd), Arg::P(b.xsd), Arg::P(sel),
+                Arg::P(dta), Arg::P(dtb), base, li, e, ki, ti, Arg::I(2),
+                Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(sd as i32), Arg::P(b.pd),
+            ],
+        )?;
+        g.launch(
+            self.k[if pf { "t16d_post_down_p_dual_pf" } else { "t16d_post_down_p_dual" }],
+            ((t * dim / 128) as u32, 1, 1),
+            32 * k.max(4) as u32,
+            0,
+            &[
+                Arg::P(b.pd), Arg::I(sd as i32), Arg::P(sel), Arg::P(tab16), Arg::P(tab0), base,
+                li, e, ki, ti, Arg::I(inter as i32), Arg::I(dim as i32),
+                Arg::I(kd1 as i32), Arg::I(kd2 as i32), Arg::P(out),
+            ],
+        )
     }
 }
 
