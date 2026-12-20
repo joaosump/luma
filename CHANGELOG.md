@@ -17,6 +17,19 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.2.0 - 2026-12-20
+
+- DeepSeek decode (all opt-in, off by default; default behaviour is bit-identical to v1.1.2):
+  - Zero-fragmentation adaptive lent-tail allocator and swap policy (`LUMA_LEND_DEFRAG`, `LUMA_LEND_FIRST`,
+    `LUMA_LEND_HYST`, `LUMA_LEND_SWAP_ON`, `LUMA_LEND_PREFILL_TAIL`): coalesces freed mixed-width EXL3 expert holes
+    with Best-Fit Decreasing placement and adjacent cold eviction, adds a geometric cold-start reselect ramp and
+    resident-score hysteresis, and optionally seeds the initial tail from the final tokens of the last prefill chunk.
+  - GPU0 elastic 1M KV cache (`LUMA_KV_ELASTIC`): reserves CUDA virtual-memory KV granules upfront (invariant VRAM
+    footprint) and maps unused granules contiguously onto the prefill/lent-tail slab during decode, reclaiming and
+    growing back on demand up to full 1M context.
+  - GPU1 idle prefill buffer lending (`LUMA_G1_LEND`): lends GPU1's idle prefill buffer between prompts to disjoint
+    adaptive (or static) GPU1 experts and updates a GPU0 residency bitmask for `LUMA_LANE`.
+
 ## v1.1.2 - 2026-12-18
 
 - DeepSeek decode: on the second GPU, a dual-K layer's two quantization-type pairs run on two streams at once
