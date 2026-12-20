@@ -17,6 +17,17 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.3.0 - 2026-12-20
+
+- DeepSeek decode (bit-exact):
+  - Fused single-pass dual-K EXL3 decode (`LUMA_DUAL_K_FUSE`, on by default; `=0` disables): runs both
+    quantization-type pairs of a dual-K EXL3 layer (`1.5`–`3`-bit) in a single 5-kernel pass per GPU instead of two
+    separate passes, with half-group shared-memory staging for `2`- and `3`-bit experts (`2×` SM occupancy, zero
+    register spills on `sm_86` and `sm_120`). Skips `LUMA_G1_SPLIT` on fused layers, removing GPU1's second stream,
+    its extra flag wait, and one zero-copy combine read.
+  - Defer next-layer L2 attention prefetch (`LUMA_L2PF_EARLY`) until after the shared expert by default on dual-K
+    fused layers, avoiding bandwidth contention with `shared_expert` now that GPU0's routed experts finish earlier.
+
 ## v1.2.0 - 2026-12-20
 
 - DeepSeek decode (all opt-in, off by default; default behaviour is bit-identical to v1.1.2):
