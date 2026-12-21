@@ -839,6 +839,205 @@ extern "C" __global__ void __launch_bounds__(256) sparse_attn_tc_fast_qbf16(cons
   sparse_attn_tc_body<false, true>(q, win, win_idx, W, comp, comp_idx, K, sinks, o, H, scale);
 }
 
+// Single-block 64-head fast sparse attention (bf16 q, sm_120+): 16 warps (512 threads) process all 64 heads of
+// one query token on a single shared KV tile R and double-buffered raw compressed tile raw_buf, halving KV loads
+// and FP4 dequant work vs two 32-head blocks. Bit-exact to sparse_attn_tc_fast_qbf16.
+extern "C" __global__ void __launch_bounds__(512) sparse_attn_tc_fast_qbf16_h64(
+    const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+    const uint8_t *comp, const int *comp_idx, int K,
+    const float *sinks, float *o, int H, int hd, float scale) {
+  pdl_entry();
+#if __CUDA_ARCH__ >= 1000
+  constexpr int NT = 32, PS2 = 33, PP = NT + 8, RPT = NT / 8;
+  extern __shared__ uint4 smem[];
+  __nv_bfloat16 *R = (__nv_bfloat16 *)smem;
+  uint8_t *raw_buf = (uint8_t *)(R + NT * 512);
+  float *part = (float *)(raw_buf + 2 * NT * 288);
+  __nv_bfloat16 *pb = (__nv_bfloat16 *)(part + 2 * 4 * 32 * PS2);
+  float *corr = (float *)(pb + 2 * 32 * PP), *lsum = corr + 64;
+  int *wsum = (int *)(lsum + 64), *list = wsum + 16;
+
+  const __nv_bfloat16 *qb = (const __nv_bfloat16 *)q;
+  const int t = blockIdx.x, tid = threadIdx.x;
+  const int w = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+  int nv = 0;
+  {
+    const int *wi = win_idx + (size_t)t * W, *ci = comp_idx + (size_t)t * K;
+    int n = W + K, per = (n + 511) / 512, i0 = min(tid * per, n), i1 = min(i0 + per, n), cnt = 0;
+    for (int i = i0; i < i1; i++) cnt += (i < W ? wi[i] : ci[i - W]) >= 0;
+    int inc = cnt;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) { int v = __shfl_up_sync(0xffffffff, inc, d); if (lane >= d) inc += v; }
+    if (lane == 31) wsum[w] = inc;
+    __syncthreads();
+    int pos = inc - cnt;
+#pragma unroll
+    for (int k = 0; k < 16; k++) { int s = wsum[k]; pos += k < w ? s : 0; nv += s; }
+    for (int i = i0; i < i1; i++) {
+      int idx = i < W ? wi[i] : ci[i - W];
+      if (idx >= 0) list[pos++] = idx * 2 + (i >= W);
+    }
+  }
+  uint32_t qa[8][4];
+  {
+    const int lw = w & 7, hb = (w >> 3) * 32, mt = lw & 1, ks = lw >> 1;
+    const __nv_bfloat16 *q0 = qb + ((size_t)t * H + hb + mt * 16 + g) * 512 + ks * 128 + 2 * c, *q1 = q0 + 8 * 512;
+#pragma unroll
+    for (int kk = 0; kk < 8; kk++) {
+      qa[kk][0] = *(const uint32_t *)(q0 + kk * 16);
+      qa[kk][1] = *(const uint32_t *)(q1 + kk * 16);
+      qa[kk][2] = *(const uint32_t *)(q0 + kk * 16 + 8);
+      qa[kk][3] = *(const uint32_t *)(q1 + kk * 16 + 8);
+    }
+  }
+  if ((tid & 7) == 0) lsum[tid >> 3] = -1e30f;
+  __syncthreads();
+
+  auto load_comp = [&](int tile) {
+    uint8_t *dst = raw_buf + (tile & 1) * NT * 288;
+    for (int k = tid; k < NT * 18; k += 512) {
+      int r = (k * 3641) >> 16, ch = k - r * 18, e = tile * NT + r;
+      if (e < nv && (list[e] & 1)) {
+        cp_async16(dst + r * 288 + ch * 16, comp + (size_t)(list[e] >> 1) * 288 + ch * 16, 16);
+      }
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+  auto load_win_to_R = [&](int tile) {
+    for (int k = tid; k < NT * 64; k += 512) {
+      int r = k >> 6, ch = k & 63, e = tile * NT + r;
+      if (e >= nv || !(list[e] & 1)) {
+        cp_async16(R + r * 512 + ((ch ^ (r & 7)) << 3), win + (e < nv ? (size_t)(list[e] >> 1) * 512 + ch * 8 : 0), e < nv ? 16 : 0);
+      }
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+
+  float l_run = 0.f;
+  float oacc[2][8][4];
+#pragma unroll
+  for (int a = 0; a < 2; a++)
+#pragma unroll
+    for (int b = 0; b < 8; b++) oacc[a][b][0] = oacc[a][b][1] = oacc[a][b][2] = oacc[a][b][3] = 0.f;
+  const int ntile = (nv + NT - 1) / NT;
+  if (ntile) load_comp(0);
+  for (int it = 0; it < ntile; it++) {
+    const bool has_win = (it * NT < nv && !(list[it * NT] & 1)) || (it * NT + NT > nv);
+    const bool has_comp = (list[min(it * NT + NT, nv) - 1] & 1);
+    if (has_win) load_win_to_R(it);
+    if (it + 1 < ntile) { load_comp(it + 1); asm volatile("cp.async.wait_group 1;"); }
+    else { asm volatile("cp.async.wait_group 0;"); }
+    __syncthreads();
+    if (has_comp) {
+      const uint8_t *src = raw_buf + (it & 1) * NT * 288;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        int k = tid + j * 512, r = k >> 6, ch = k & 63, e = it * NT + r;
+        if (e < nv && (list[e] & 1)) {
+          const uint8_t *row = src + r * 288;
+          uint4 dec = fp4_bf16x8(*(const uint32_t *)(row + ch * 4), row[256 + ch / 2]);
+          *(uint4 *)(R + r * 512 + ((ch ^ (r & 7)) << 3)) = dec;
+        }
+      }
+      __syncthreads();
+    }
+
+    const int lw = (threadIdx.x >> 5) & 7, hg = threadIdx.x >> 8, mt = lw & 1, ks = lw >> 1;
+    float *pw = part + ((hg * 4 + ks) * 32 + mt * 16 + g) * PS2 + 2 * c;
+#pragma unroll
+    for (int np = 0; np < 2; np++) {
+      float sacc0[4] = {0.f, 0.f, 0.f, 0.f}, sacc1[4] = {0.f, 0.f, 0.f, 0.f};
+      const int mi = (threadIdx.x & 31) >> 3, lr = threadIdx.x & 7;
+      const int r = np * 16 + (mi >> 1) * 8 + lr;
+#pragma unroll
+      for (int kk = 0; kk < 8; kk++) {
+        uint32_t b[4];
+        int ch = ks * 16 + kk * 2 + (mi & 1);
+        ldsm4(b, R + r * 512 + ((ch ^ (r & 7)) << 3));
+        mma_bf16(sacc0, qa[kk], b[0], b[1]);
+        mma_bf16(sacc1, qa[kk], b[2], b[3]);
+      }
+      pw[(2 * np) * 8] = sacc0[0]; pw[(2 * np) * 8 + 1] = sacc0[1];
+      pw[8 * PS2 + (2 * np) * 8] = sacc0[2]; pw[8 * PS2 + (2 * np) * 8 + 1] = sacc0[3];
+      pw[(2 * np + 1) * 8] = sacc1[0]; pw[(2 * np + 1) * 8 + 1] = sacc1[1];
+      pw[8 * PS2 + (2 * np + 1) * 8] = sacc1[2]; pw[8 * PS2 + (2 * np + 1) * 8 + 1] = sacc1[3];
+    }
+    __syncthreads();
+
+    {
+      const int sh = threadIdx.x >> 3, sj = threadIdx.x & 7, hhg = sh >> 5, lsh = sh & 31;
+      float sv[RPT], mx = -INFINITY;
+#pragma unroll
+      for (int k = 0; k < RPT; k++) {
+        float s = 0.f;
+#pragma unroll
+        for (int z = 0; z < 4; z++) s += part[((hhg * 4 + z) * 32 + lsh) * PS2 + sj * RPT + k];
+        sv[k] = it * NT + sj * RPT + k < nv ? s * scale : -INFINITY;
+        mx = fmaxf(mx, sv[k]);
+      }
+#pragma unroll
+      for (int d = 1; d < 8; d <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
+      const float m_old = lsum[sh];
+      const float mn = fmaxf(m_old, mx), cr = expf(m_old - mn);
+      float ps = 0.f;
+#pragma unroll
+      for (int k = 0; k < RPT; k++) {
+        float pf = expf(sv[k] - mn);
+        __nv_bfloat16 p = __float2bfloat16(pf);
+        ps += __bfloat162float(p);
+        pb[sh * PP + sj * RPT + k] = p;
+      }
+#pragma unroll
+      for (int d = 1; d < 8; d <<= 1) ps += __shfl_xor_sync(0xffffffff, ps, d);
+      l_run = l_run * cr + ps;
+      if (sj == 0) { corr[sh] = cr; lsum[sh] = mn; }
+    }
+    __syncthreads();
+
+    const int hb = (threadIdx.x >> 8) * 32;
+#pragma unroll
+    for (int a = 0; a < 2; a++) {
+      float c0 = corr[hb + a * 16 + g], c1 = corr[hb + a * 16 + g + 8];
+#pragma unroll
+      for (int b = 0; b < 8; b++) oacc[a][b][0] *= c0, oacc[a][b][1] *= c0, oacc[a][b][2] *= c1, oacc[a][b][3] *= c1;
+    }
+#pragma unroll
+    for (int kk = 0; kk < 2; kk++) {
+      uint32_t pa0[4], pa1[4];
+      const int mi = (threadIdx.x & 31) >> 3, lr = threadIdx.x & 7;
+      ldsm4(pa0, pb + (hb + (mi & 1) * 8 + lr) * PP + kk * 16 + (mi >> 1) * 8);
+      ldsm4(pa1, pb + (hb + 16 + (mi & 1) * 8 + lr) * PP + kk * 16 + (mi >> 1) * 8);
+#pragma unroll
+      for (int np = 0; np < 4; np++) {
+        uint32_t b[4];
+        int r = kk * 16 + (mi & 1) * 8 + lr, ch = lw * 8 + np * 2 + (mi >> 1);
+        ldsm4t(b, R + r * 512 + ((ch ^ (r & 7)) << 3));
+        mma_bf16(oacc[0][2 * np], pa0, b[0], b[1]);
+        mma_bf16(oacc[0][2 * np + 1], pa0, b[2], b[3]);
+        mma_bf16(oacc[1][2 * np], pa1, b[0], b[1]);
+        mma_bf16(oacc[1][2 * np + 1], pa1, b[2], b[3]);
+      }
+    }
+    __syncthreads();
+  }
+  if ((threadIdx.x & 7) == 0) lsum[threadIdx.x >> 3] = l_run + expf(sinks[threadIdx.x >> 3] - lsum[threadIdx.x >> 3]);
+  __syncthreads();
+#pragma unroll
+  for (int a = 0; a < 2; a++) {
+    const int lw = (threadIdx.x >> 5) & 7, hb = (threadIdx.x >> 8) * 32;
+    int h0 = hb + a * 16 + g;
+    float l0 = lsum[h0], l1 = lsum[h0 + 8];
+    float *o0 = o + ((size_t)t * H + h0) * 512 + lw * 64 + 2 * c, *o1 = o0 + 8 * 512;
+#pragma unroll
+    for (int b = 0; b < 8; b++) {
+      *(float2 *)(o0 + b * 8) = make_float2(bf16r(oacc[a][b][0] / l0), bf16r(oacc[a][b][1] / l0));
+      *(float2 *)(o1 + b * 8) = make_float2(bf16r(oacc[a][b][2] / l1), bf16r(oacc[a][b][3] / l1));
+    }
+  }
+#endif
+}
+
+
 // store a [hd] f32 vector into a bf16 cache row
 extern "C" __global__ void store_bf16(const float *x, __nv_bfloat16 *dst, int n) {
   pdl_entry();

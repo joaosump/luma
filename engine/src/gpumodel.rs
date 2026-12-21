@@ -449,6 +449,17 @@ pub struct Placement {
 /// (also in the arena, which they are uploaded from on a background stream; the arena and the file set stay as without
 /// it). A prompt takes the buffers back first (`take_pb`): its prefill runs at the placement without the tail, the
 /// first decode step after it lends them again and decode switches the tail on once its upload is done.
+/// LUMA_PF_CHUNK_ADAPT (Class A, default 0 = off): when > --chunk and a prompt has more than --chunk tokens,
+/// dynamically carve larger prefill buffers (up to this many tokens) inside the existing elastic-KV `pb_slab`
+/// using a prompt-sized `score_ctx`, keeping all static GPU0 experts and zero-NVMe placement intact while falling
+/// back to --chunk automatically whenever the slab cannot fit.
+pub(crate) fn pf_chunk_adapt() -> usize {
+    static V: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("LUMA_PF_CHUNK_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    *V
+}
+
 struct Lend {
     /// the tail: (layer, expert) in placement order
     items: Vec<(usize, usize)>,
@@ -460,6 +471,8 @@ struct Lend {
     /// the prefill buffers (views of GpuModel::pb_slab) while the tail holds their VRAM: given back as they are by
     /// `take_pb`
     parked: Option<PrefillBufs>,
+    /// original base-chunk PrefillBufs parked while an adaptive larger chunk is carved in pb_slab
+    adapt_saved: Option<PrefillBufs>,
     /// when the current tail's upload was enqueued (for LUMA_VRAM_LOG)
     t0: Option<std::time::Instant>,
     /// LUMA_LEND_ON=N (default 16; 0 = as soon as the upload is done, timing-dependent): the tail switches
@@ -962,12 +975,12 @@ pub const KERNELS: &[&str] = &[
     "gemv_q2_k", "gemv_iq3_xxs", "gemv_iq4_nl", "gemv_iq4_xs", "dequant_i8_q2k_rows", "gemv_q5_k",
     // T16 / EXL3 mul1 experts in prefill (t16.cuh)
     "dequant_t16_f16", "dequant_m1_f16", "dequant_m1_f16_3", "t16_pre", "t16_post", "t16_post_gu",
-    "gather_t16_pre2", "t16_post_gu_pre", "t16_post_scatter_add",
+    "gather_t16_pre2", "t16_post_gu_pre", "t16_post_scatter_add", "t16_post_gu_pre_f16", "t16_post_scatter_add_f16",
     // dual-K second run accumulates into out in t16d_post_down_p_*_add
     "t16d_post_down_p_add", "t16d_post_down_p_pf_add",
     // EXL3 mul1 dense matrices (LUMA_DENSE_EXL3, t16.cuh)
     "m1f_gemv_10", "m1f_gemv_10_ef", "m1f_gemv_12", "m1f_gemv_12_ef", "m1f_gemv_12_old", "dequant_m1x_f16", "dequant_m1x_f16_opt", "t16_post_ld",
-    "t16_post_ld_v4", "pack_t16_pre", "pack_t16_pre_fp8", "pack_t16_pre_bf16", "q_post_rope_bf16",
+    "t16_post_ld_v4", "t16_post_ld_f16", "t16_post_ld_f16_v4", "pack_t16_pre", "pack_t16_pre_fp8", "pack_t16_pre_bf16", "q_post_rope_bf16",
     // [DS-P33 / DS-P37 / DS-P39 / DS-P43] LUMA_PF_TAIL_DMA + LUMA_PF_ATTN_FUSE + LUMA_G1_OUT_BF16 + LUMA_PF_ENGRAM_BF16
     "moe_tail_fused", "moe_tail_fused_bf16", "hc_pre_rms_rows", "attn_tail_fused", "qwp_bf16_f32",
     "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias",
@@ -1507,9 +1520,10 @@ impl<'m> GpuModel<'m> {
             gm.g.bind();
             g1_probe = Some(g1);
             // leave room for GPU1's prefill buffers (x16, out, rows/wrow at tmax; scratch at sub; double-buffered w16)
+            let g1_chunk = pl.prefill_chunk.max(pf_chunk_adapt());
             let pre1 = if pl.prefill_chunk > 0 {
-                let sub = std::env::var("LUMA_PREFILL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).clamp(1, pl.prefill_chunk);
-                pl.prefill_chunk * (c.dim * 6 + 64) + sub * (c.dim * 10 + c.inter * 10) + 6 * c.inter * c.dim * 2 + (192 << 20)
+                let sub = std::env::var("LUMA_PREFILL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).clamp(1, g1_chunk);
+                g1_chunk * (c.dim * 6 + 64) + sub * (c.dim * 10 + c.inter * 10) + 6 * c.inter * c.dim * 2 + (192 << 20)
             } else {
                 0
             };
@@ -1597,13 +1611,14 @@ impl<'m> GpuModel<'m> {
                 };
                 gm.exp1 = Some(crate::experts::GpuExperts::new(&g1, m, &b)?);
                 if pl.prefill_chunk > 0 {
+                    let g1_chunk = pl.prefill_chunk.max(pf_chunk_adapt());
                     let g1_free_pre = g1.mem_info()?.0;
-                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub)?;
+                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub)?;
                     let g1p_vram = g1_free_pre.saturating_sub(g1.mem_info()?.0);
                     if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 && g1p_vram > (64 << 20) {
                         drop(g1p);
                         let slab = g1.alloc(g1p_vram)?;
-                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub))?);
+                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub))?);
                         g1_slab_init = Some(slab);
                     } else {
                         gm.g1p = Some(g1p);
@@ -1862,7 +1877,7 @@ impl<'m> GpuModel<'m> {
                         gm.g1_lend = Some(G1Lend { slab: g1_slab, parked: None, bg: g1_bg, cands: cands1, cap: g1_cap, adapt: g1_adapt, defrag, hyst, g0_mask_buf, g0_mask_host: vec![0u32; nwords], mask_active: false, on_after, swap_on, steps: 0, post: None });
                     }
                 }
-                gm.lend = Some(Lend { items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
+                gm.lend = Some(Lend { items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, adapt_saved: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
             }
             gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xchs.clone(), on_cpu, lent, c.top_k, arena, fcache));
             let d0 = xch.buf.dev_ptr(&gm.g)?;
@@ -1991,6 +2006,10 @@ impl<'m> GpuModel<'m> {
         self.g1_unpark()?;
         // LUMA_LEND_KEEP: a short prompt's buffers still here (no decode step since): dropped, the full set
         // goes where the tail is
+        if let Some(ld) = self.lend.as_mut().filter(|l| l.adapt_saved.is_some()) {
+            self.g.sync_all()?;
+            self.pb = ld.adapt_saved.take();
+        }
         if let Some(ld) = self.lend.as_mut().filter(|l| l.kept.is_some()) {
             anyhow::ensure!(self.pb.is_some(), "take_pb: a short prompt's prefill buffers are still in use");
             self.g.sync_all()?;
@@ -2205,7 +2224,30 @@ impl<'m> GpuModel<'m> {
         let on = self.exp0.as_ref().and_then(|e| e.tail_info()).is_some_and(|i| i.2);
         let want = self.lend.as_ref().is_some_and(|l| l.keep_max > 0 && n <= l.keep_max && l.kept.is_none());
         if !(want && on && self.images.is_empty() && self.pb_slab.is_some() && self.pb.is_none() && n > 0) {
-            return self.take_pb();
+            let pb = self.take_pb()?;
+            let adapt = pf_chunk_adapt();
+            if adapt > pb.tmax && n > pb.tmax && self.pb_slab.is_some() && self.lend.is_some() {
+                let slab = self.pb_slab.as_ref().unwrap();
+                let (slab_ptr, slab_bytes) = (slab.ptr, slab.bytes);
+                let score_ctx = (self.pos + n).next_multiple_of(1 << 16).min(self.max_ctx).max(1 << 16);
+                const DRY: u64 = 1 << 44;
+                let need = self.g.with_carve(DRY, 1 << 40, || {
+                    let probe = PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx)?;
+                    let end = self.g.alloc(1)?.ptr;
+                    drop(probe);
+                    Ok((end - DRY) as usize + 4096)
+                })?;
+                if need <= slab_bytes {
+                    self.g.sync_all()?;
+                    self.lend.as_mut().unwrap().adapt_saved = Some(pb);
+                    let apb = self.g.with_carve(slab_ptr, slab_bytes, || PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx))?;
+                    if std::env::var_os("LUMA_VRAM_LOG").is_some() {
+                        eprintln!("pf_chunk_adapt: carved {adapt}-token pb (score_ctx={score_ctx}, {:.2} GB / {:.2} GB slab)", need as f64 / 1e9, slab_bytes as f64 / 1e9);
+                    }
+                    return Ok(apb);
+                }
+            }
+            return Ok(pb);
         }
         let t = std::time::Instant::now();
         let log = std::env::var_os("LUMA_VRAM_LOG").is_some();
@@ -2329,6 +2371,10 @@ impl<'m> GpuModel<'m> {
                     ld.cur_reselect = (ld.cur_reselect.saturating_mul(2)).min(ld.reselect);
                 }
             }
+        }
+        if ld.adapt_saved.is_some() && self.pb.is_some() {
+            self.g.sync_all()?;
+            self.pb = ld.adapt_saved.take();
         }
         let mut g0_started = false;
         match e0.tail_info() {

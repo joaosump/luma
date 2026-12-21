@@ -359,6 +359,8 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_ATTN_FUSE` | on | Fused norm, ablation and packing kernels around attention |
 | `LUMA_PF_ATTN_FAST` | off | *Experimental.* `1`: the tensor-core attention rounds q and p to one bf16 instead of two (about 1.6x faster attention kernel). Changes outputs |
 | `LUMA_PF_Q_BF16` | on | Fuse q_b's prefill epilogue (f16 output, t16 post, forward RoPE, bf16 packing) into bf16 q for the fast tensor-core attention kernel; `0` restores the separate f32 passes |
+| `LUMA_PF_ATTN_H64` | on | On `sm_120+` with `LUMA_PF_ATTN_FAST=1`, `LUMA_PF_Q_BF16=1`, and 64 attention heads, run all 64 heads of a query token in one 512-thread block over a shared KV tile (`sparse_attn_tc_fast_qbf16_h64`, bit-exact); `0` uses two 32-head blocks |
+| `LUMA_PF_F16_DIRECT` | on | Feed FP16-accumulated prefill GEMM outputs (`LUMA_DS_PF_FP16_ACC`) directly into fused EXL3 post-Hadamard epilogues without an intermediate `qwp_f16_f32` conversion pass (bit-exact); `0` restores `qwp_f16_f32` |
 | `LUMA_PF_T16_FUSE` | on | Fused packing and pre-Hadamard, vectorized post-processing on EXL3 dense prefill GEMMs |
 | `LUMA_PF_TAIL_DMA` | on | GPU1 and CPU partial sums copied into GPU memory by the copy engine and added in one fused tail kernel, instead of zero-copy adds over PCIe |
 | `LUMA_PF_IDX_CLEAN` | on | GPU-filled indexer positions, fused candidate block-max and masked decoder scoring |
@@ -372,6 +374,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_SHIP_OVERLAP` | on | Rows for GPU1 are shipped on GPU0's side stream right after each attention pass, behind the remaining passes |
 | `LUMA_PF_CPU_BATCH` | `12` | Parallel output zeroing, sparse row lists and L3-resident expert batching in the CPU share; `0` = off |
 | `LUMA_DS_PF_FP16_ACC` | `0` | *Experimental.* cuBLAS GEMMs with FP16 accumulation: `1` GPU0's routed experts, `2` also dense attention and the shared expert. Changes outputs |
+| `LUMA_PF_CHUNK_ADAPT` | `0` | *Experimental.* When set above `--chunk` and a prompt exceeds `--chunk` tokens, dynamically carve larger prefill buffers (up to this many tokens) inside the existing elastic-KV prefill slab using a prompt-sized indexer score buffer, keeping all static GPU0 experts intact and falling back to `--chunk` automatically when the slab cannot fit. Changes outputs |
 
 #### Second GPU in prefill
 
@@ -383,6 +386,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_HYBRID_G1_TOK_US` | `1.5` | GPU1 cost per token, microseconds, in that split's cost model |
 | `LUMA_G1_OUT_BF16` | off | *Experimental.* `1`: GPU1's partial expert sums go back to GPU0 as bf16 instead of f32 (half the transfer). Changes outputs |
 | `LUMA_G1_PF_FUSE` | on | On GPU1, the row gather and the T16 pre-processing of gate and up in one kernel |
+| `LUMA_G1_PF_FP16_ACC` | off | *Experimental.* `1`: use cuBLAS FP16 accumulation with direct FP16 EXL3 epilogues on GPU1 routed experts during prefill. Changes outputs |
 
 #### Conversation cache
 

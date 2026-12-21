@@ -382,14 +382,14 @@ fn main() -> Result<()> {
             anyhow::ensure!(!ids.is_empty(), "--ids: empty prompt");
             let m = load(&model, engram.as_deref())?;
             let mut gm = luma::gpumodel::GpuModel::with_placement(&m, 0, ctx, luma::gpumodel::Placement { gpu0_gb, gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone(), slots: 1 })?;
-            let pb = gm.take_pb()?;
+            let total = ids.len();
+            let pb = gm.take_pb_for(total)?;
             // chunk plan: the final chunk must hold the decoder cone (19 x 128 tokens) or the whole prompt
             let cone = (m.cfg.n_layers - 1 - m.cfg.cand_layer) * m.cfg.window;
-            let total = ids.len();
             let mut bounds = vec![];
             let mut s0 = 0;
             while s0 < total {
-                let mut e = (s0 + chunk).min(total);
+                let mut e = (s0 + pb.tmax).min(total);
                 if e < total && total - e < cone {
                     e = total.saturating_sub(cone).max(s0 + 1);
                 }

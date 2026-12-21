@@ -281,6 +281,53 @@ extern "C" __global__ void t16_post_scatter_add(const float *y, const __half *sv
   }
 }
 
+extern "C" __global__ void t16_post_gu_pre_f16(const __half *gate, const __half *up, const __half *sg, const __half *su,
+                                               const __half *sd_suh, const float *w, __half *h, int cols, int rows,
+                                               float lim) {
+  pdl_entry();
+  const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = cols >> 7, lane = threadIdx.x & 31;
+  if (group >= rows * groups) return;
+  const int r = group / groups, c = (group % groups) * 128 + lane;
+  const size_t i = (size_t)r * cols + c;
+  float g[4], u[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) g[j] = __half2float(gate[i + j * 32]), u[j] = __half2float(up[i + j * 32]);
+  t16_had128_bfly(g, lane);
+  t16_had128_bfly(u, lane);
+  const float wt = w ? w[r] : 1.f;
+  float v[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float gv = fminf(g[j] * 0.08838834764831845f * __half2float(sg[c + j * 32]), lim);
+    const float uv = fminf(fmaxf(u[j] * 0.08838834764831845f * __half2float(su[c + j * 32]), -lim), lim);
+    const __half hv = __float2half(bf16r(gv / (1.f + expf(-gv)) * uv * wt));
+    v[j] = __fmul_rn(__half2float(hv), __half2float(sd_suh[c + j * 32]));
+  }
+  t16_had128_bfly(v, lane);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) h[i + j * 32] = __float2half(v[j] * 0.08838834764831845f);
+}
+
+extern "C" __global__ void t16_post_scatter_add_f16(const __half *y, const __half *svh, const int *rows, float *out,
+                                                    int cols, int n_rows) {
+  pdl_entry();
+  const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = cols >> 7, lane = threadIdx.x & 31;
+  if (group >= n_rows * groups) return;
+  const int r = group / groups, c = (group % groups) * 128 + lane;
+  const size_t i = (size_t)r * cols + c;
+  const size_t oi = (size_t)rows[r] * cols + c;
+  float v[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __half2float(y[i + j * 32]);
+  t16_had128_bfly(v, lane);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float val = __fmul_rn(__fmul_rn(v[j], 0.08838834764831845f), __half2float(svh[c + j * 32]));
+    out[oi + j * 32] = __fadd_rn(out[oi + j * 32], val);
+  }
+}
+
+
 // ---------------------------------------------------------------- decode (docs/t16.md "v4")
 // Device-driven like moe_*_fast: pick j of T x K (token j / K) runs if its expert is resident here (tab entry). Per
 // pick and matrix: t16d_prep (x * suh, had128, int8 per 256 written as pair words [x_k x_k x_k+1 x_k+1], group scale
@@ -782,23 +829,22 @@ __device__ __forceinline__ int m1_s0(int K2, int c) { return t16_bit_end(K2, 32 
 // / 33.7 us on 5120 x 2304, T16 32.1 / 32.8 / 33.5; stored tiles are contiguous and stay direct, 30.3 / 31.1 / 31.9
 // vs T16 30.9 / 31.4 / 32.2; gpu_exl3 dequant_speed on the RTX 3090).
 template <int K2, bool repacked>
-__device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *out, int n, int k, int bx, int by) {
+__device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *out, int n, int k, int bx, int by, uint32_t *sw) {
   const int kt = k >> 4, nt = n >> 4;
   const int lane = threadIdx.x & 31, ti0 = bx * 32, ti = ti0 + lane, c = threadIdx.x >> 5, tj = by;
-  constexpr int nw = 4 * K2;
+  constexpr int nw = 4 * K2, stride = nw + 1;
   const int s0 = m1_s0(K2, c), i0 = (s0 >> 5) % nw;
   if constexpr (K2 <= 6) {
     uint32_t ww[4];
     if (repacked) {
-      __shared__ uint32_t sw[32][nw + 1];  // odd row stride: the 32 lanes' tiles in distinct banks
       for (int i = threadIdx.x; i < 32 * nw; i += blockDim.x) {
         const int tl = i / nw, wd = i % nw;
-        if (ti0 + tl < kt) sw[tl][wd] = ((const uint32_t *)(w + ((size_t)(ti0 + tl) * nt + tj) * 4 * nw))[wd];
+        if (ti0 + tl < kt) sw[tl * stride + wd] = ((const uint32_t *)(w + ((size_t)(ti0 + tl) * nt + tj) * 4 * nw))[wd];
       }
       __syncthreads();
       if (ti >= kt) return;
 #pragma unroll
-      for (int j = 0; j < 4; j++) ww[j] = sw[lane][(i0 + j) % nw];
+      for (int j = 0; j < 4; j++) ww[j] = sw[lane * stride + (i0 + j) % nw];
     } else {
       if (ti >= kt) return;
       const uint32_t *tw = (const uint32_t *)(w + ((size_t)tj * kt + ti) * 4 * nw);
@@ -823,17 +869,16 @@ __device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *o
     constexpr int K = K2 / 2;
     unsigned short v[16];
     if (repacked) {
-      __shared__ uint32_t sw[32][nw + 1];
       for (int i = threadIdx.x; i < 32 * nw; i += blockDim.x) {
         const int tl = i / nw, wd = i % nw;
-        if (ti0 + tl < kt) sw[tl][wd] = ((const uint32_t *)(w + ((size_t)(ti0 + tl) * nt + tj) * 4 * nw))[wd];
+        if (ti0 + tl < kt) sw[tl * stride + wd] = ((const uint32_t *)(w + ((size_t)(ti0 + tl) * nt + tj) * 4 * nw))[wd];
       }
       __syncthreads();
       if (ti >= kt) return;
 #pragma unroll
       for (int g = 0; g < 4; g++) {
         const int b0 = s0 + 8 * g * K, wi = (b0 >> 5) % nw, wi1 = wi + 1 == nw ? 0 : wi + 1, sh = b0 & 31;
-        const uint64_t v64 = ((uint64_t)sw[lane][wi] << 32) | (uint64_t)sw[lane][wi1];
+        const uint64_t v64 = ((uint64_t)sw[lane * stride + wi] << 32) | (uint64_t)sw[lane * stride + wi1];
 #pragma unroll
         for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = __half_as_ushort(m1_value((uint32_t)(v64 >> (48 - sh - i * K)) & 0xFFFFu));
       }
@@ -858,28 +903,29 @@ __device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *o
   }
 }
 // dequant_m1_f16's per-block work for block (bx, by) of its grid
-__device__ __forceinline__ void m1_dequant_f16_at(int k2, const unsigned char *w, __half *out, int n, int k, int repacked, int bx, int by) {
+__device__ __forceinline__ void m1_dequant_f16_at(int k2, const unsigned char *w, __half *out, int n, int k, int repacked, int bx, int by, uint32_t *sw) {
   if (repacked) {
-    if (k2 == 3) m1_dequant_f16<3, true>(w, out, n, k, bx, by);
-    else if (k2 == 4) m1_dequant_f16<4, true>(w, out, n, k, bx, by);
-    else if (k2 == 5) m1_dequant_f16<5, true>(w, out, n, k, bx, by);
-    else if (k2 == 6) m1_dequant_f16<6, true>(w, out, n, k, bx, by);
-    else if (k2 == 8) m1_dequant_f16<8, true>(w, out, n, k, bx, by);
-    else if (k2 == 10) m1_dequant_f16<10, true>(w, out, n, k, bx, by);
-    else m1_dequant_f16<12, true>(w, out, n, k, bx, by);
+    if (k2 == 3) m1_dequant_f16<3, true>(w, out, n, k, bx, by, sw);
+    else if (k2 == 4) m1_dequant_f16<4, true>(w, out, n, k, bx, by, sw);
+    else if (k2 == 5) m1_dequant_f16<5, true>(w, out, n, k, bx, by, sw);
+    else if (k2 == 6) m1_dequant_f16<6, true>(w, out, n, k, bx, by, sw);
+    else if (k2 == 8) m1_dequant_f16<8, true>(w, out, n, k, bx, by, sw);
+    else if (k2 == 10) m1_dequant_f16<10, true>(w, out, n, k, bx, by, sw);
+    else m1_dequant_f16<12, true>(w, out, n, k, bx, by, sw);
   } else {
-    if (k2 == 3) m1_dequant_f16<3, false>(w, out, n, k, bx, by);
-    else if (k2 == 4) m1_dequant_f16<4, false>(w, out, n, k, bx, by);
-    else if (k2 == 5) m1_dequant_f16<5, false>(w, out, n, k, bx, by);
-    else if (k2 == 6) m1_dequant_f16<6, false>(w, out, n, k, bx, by);
-    else if (k2 == 8) m1_dequant_f16<8, false>(w, out, n, k, bx, by);
-    else if (k2 == 10) m1_dequant_f16<10, false>(w, out, n, k, bx, by);
-    else m1_dequant_f16<12, false>(w, out, n, k, bx, by);
+    if (k2 == 3) m1_dequant_f16<3, false>(w, out, n, k, bx, by, sw);
+    else if (k2 == 4) m1_dequant_f16<4, false>(w, out, n, k, bx, by, sw);
+    else if (k2 == 5) m1_dequant_f16<5, false>(w, out, n, k, bx, by, sw);
+    else if (k2 == 6) m1_dequant_f16<6, false>(w, out, n, k, bx, by, sw);
+    else if (k2 == 8) m1_dequant_f16<8, false>(w, out, n, k, bx, by, sw);
+    else if (k2 == 10) m1_dequant_f16<10, false>(w, out, n, k, bx, by, sw);
+    else m1_dequant_f16<12, false>(w, out, n, k, bx, by, sw);
   }
 }
 extern "C" __global__ void dequant_m1_f16(int k2, const unsigned char *w, __half *out, int n, int k, int repacked) {
   pdl_entry();
-  m1_dequant_f16_at(k2, w, out, n, k, repacked, blockIdx.x, blockIdx.y);
+  __shared__ uint32_t sw[32 * 49];
+  m1_dequant_f16_at(k2, w, out, n, k, repacked, blockIdx.x, blockIdx.y, sw);
 }
 
 // [qwen4-35b] An expert's gate, up and down (an EXL3 layer's [inter][d], [inter][d] and [d][inter]) in one launch
@@ -889,15 +935,16 @@ extern "C" __global__ void dequant_m1_f16_3(int k2g, int k2d, const unsigned cha
                                             const unsigned char *wd, __half *og, __half *ou, __half *od, int d, int inter,
                                             int repacked) {
   pdl_entry();
+  __shared__ uint32_t sw[32 * 49];
   const int gx = (d + 511) / 512, ng = gx * (inter / 16), dx = (inter + 511) / 512;
   int b = blockIdx.x;
   if (b < 2 * ng) {
     const bool up = b >= ng;
     b -= up ? ng : 0;
-    m1_dequant_f16_at(k2g, up ? wu : wg, up ? ou : og, inter, d, repacked, b % gx, b / gx);
+    m1_dequant_f16_at(k2g, up ? wu : wg, up ? ou : og, inter, d, repacked, b % gx, b / gx, sw);
   } else {
     b -= 2 * ng;
-    m1_dequant_f16_at(k2d, wd, od, d, inter, repacked, b % dx, b / dx);
+    m1_dequant_f16_at(k2d, wd, od, d, inter, repacked, b % dx, b / dx, sw);
   }
 }
 
@@ -2470,6 +2517,43 @@ extern "C" __global__ void t16_post_ld_v4(float *y, int ldy, const __half *svh, 
       __fmul_rn(v[2], __half2float(__low2half(h23))),
       __fmul_rn(v[3], __half2float(__high2half(h23))));
 }
+
+// Fused f16->f32 + t16_post_ld (reads f16 [rows][cols], writes f32 [rows][ldy]); bit-exact to qwp_f16_f32 + t16_post_ld.
+extern "C" __global__ void t16_post_ld_f16(const __half *src, float *y, int ldy, const __half *svh, int cols, int rows) {
+  pdl_entry();
+  const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = cols >> 7, lane = threadIdx.x & 31;
+  if (group >= rows * groups) return;
+  const int r = group / groups, c = (group % groups) * 128 + 4 * lane;
+  const __half *s = src + (size_t)r * cols + c;
+  float *p = y + (size_t)r * ldy + c;
+  float v[4] = {__half2float(s[0]), __half2float(s[1]), __half2float(s[2]), __half2float(s[3])};
+  t16_had128_warp(v, lane);
+#pragma unroll
+  for (int j = 0; j < 4; j++) p[j] = v[j] * __half2float(svh[c + j]);
+}
+
+extern "C" __global__ void t16_post_ld_f16_v4(const __half *src, float *y, int ldy, const __half *svh, int cols, int rows) {
+  pdl_entry();
+  const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = cols >> 7, lane = threadIdx.x & 31;
+  if (group >= rows * groups) return;
+  const int r = group / groups, c = (group % groups) * 128 + 4 * lane;
+  const uint2 ld = *(const uint2 *)(src + (size_t)r * cols + c);
+  const __half2 s01 = *reinterpret_cast<const __half2 *>(&ld.x);
+  const __half2 s23 = *reinterpret_cast<const __half2 *>(&ld.y);
+  float v[4] = {
+      __half2float(__low2half(s01)), __half2float(__high2half(s01)),
+      __half2float(__low2half(s23)), __half2float(__high2half(s23))};
+  t16_had128_warp(v, lane);
+  const uint2 sv = *(const uint2 *)(svh + c);
+  const __half2 h01 = *reinterpret_cast<const __half2 *>(&sv.x);
+  const __half2 h23 = *reinterpret_cast<const __half2 *>(&sv.y);
+  *(float4 *)(y + (size_t)r * ldy + c) = make_float4(
+      __fmul_rn(v[0], __half2float(__low2half(h01))),
+      __fmul_rn(v[1], __half2float(__high2half(h01))),
+      __fmul_rn(v[2], __half2float(__low2half(h23))),
+      __fmul_rn(v[3], __half2float(__high2half(h23))));
+}
+
 
 // [LUMA_PF_Q_BF16] Fused q_b epilogue: f16 GEMM output -> f32 (qwp_f16_f32), t16_post_ld_v4 (had128 * svh,
 // __fmul_rn), forward RoPE on the last rd dims of each head (rope_pos, same arithmetic), then the bf16 rounding

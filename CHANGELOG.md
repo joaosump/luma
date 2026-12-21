@@ -17,6 +17,25 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.4.0 - 2026-12-21
+
+- DeepSeek prefill (bit-exact):
+  - Single-block 64-head fast sparse attention on `sm_120+` (`LUMA_PF_ATTN_H64`, on by default with
+    `LUMA_PF_ATTN_FAST=1` and `LUMA_PF_Q_BF16=1`; `=0` disables): processes all 64 query heads in one 512-thread block
+    over a single shared KV tile with double-buffered raw compressed KV staging, halving KV global loads and FP4
+    dequantization work (`~30%` faster attention kernel on RTX 5090, zero register spills on `sm_86` and `sm_120`).
+  - Direct FP16 T16 prefill epilogues (`LUMA_PF_F16_DIRECT`, on by default with `LUMA_DS_PF_FP16_ACC`; `=0` disables):
+    reads FP16-accumulated cuBLAS GEMM outputs directly in `t16_post_gu_pre_f16`, `t16_post_scatter_add_f16`, and
+    `t16_post_ld_f16` / `t16_post_ld_f16_v4`, eliminating intermediate `qwp_f16_f32` conversion launches and buffer
+    traffic across routed MoE and EXL3 dense prefill projections.
+  - Unified shared-memory staging buffer in `dequant_m1_f16` / `dequant_m1_f16_3` (`25.5 KB -> 6.3 KB` static shared
+    memory per block across all bit widths).
+- DeepSeek prefill (experimental, opt-in, off by default):
+  - `LUMA_G1_PF_FP16_ACC=1`: cuBLAS FP16 accumulation with direct FP16 T16 epilogues on GPU1 routed experts.
+  - `LUMA_PF_CHUNK_ADAPT=N`: dynamically carves larger prefill buffers (up to `N` tokens) inside the existing elastic-KV
+    prefill slab for prompts longer than `--chunk`, using a prompt-sized indexer score buffer so static GPU0 expert
+    placement is preserved and long contexts automatically fall back to `--chunk`.
+
 ## v1.3.0 - 2026-12-20
 
 - DeepSeek decode (bit-exact):

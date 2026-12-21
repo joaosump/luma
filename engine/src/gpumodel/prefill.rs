@@ -143,7 +143,7 @@ impl Gpu1Prefill {
         let mut k = std::collections::HashMap::new();
         for n in [
             "gather_h", "gather_h_t16_pre2", "dequant_f16", "dequant_iq_f16_x8", "dequant_t16_f16", "dequant_m1_f16", "dequant_m1_f16_3",
-            "t16_pre", "t16_post", "t16_post_gu", "t16_post_gu_pre", "t16_post_scatter_add",
+            "t16_pre", "t16_post", "t16_post_gu", "t16_post_gu_pre", "t16_post_scatter_add", "t16_post_gu_pre_f16", "t16_post_scatter_add_f16",
             "swiglu_rows_f16", "scatter_add", "store_bf16",
         ] {
             k.insert(n, g1.kernel(n)?);
@@ -264,7 +264,7 @@ impl PrefillBufs {
             i8s: f(2 * c.inter + c.dim + 2 * (sub + 4))?,
             i8d: f(32768 + sub)?,
             w16: g.alloc(max_w * 2)?,
-            score: f(SUB * score_ctx)?,
+            score: f(if tmax > 4096 { (SUB * score_ctx).max(tmax * c.dim) } else { SUB * score_ctx })?,
             keep: g.alloc(SUB * nb)?,
             keep_tail: g.alloc((c.n_layers - 1 - c.cand_layer) * c.window * nb)?,
             topk_scratch: g.alloc(crate::gpumodel::topk_scratch_bytes(c, score_ctx, SUB))?,
@@ -370,6 +370,12 @@ fn pf_q_bf16() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_Q_BF16").is_ok_and(|v| v == "0"));
     *ON
 }
+/// LUMA_PF_F16_DIRECT (read once; default on, 0 off): feed f16-acc GEMM outputs directly into fused T16 epilogues
+/// (`t16_post_gu_pre_f16`, `t16_post_scatter_add_f16`, `t16_post_ld_f16*`) instead of staging via `qwp_f16_f32`, bit-exact.
+fn pf_f16_direct() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_F16_DIRECT").is_ok_and(|v| v == "0"));
+    *ON
+}
 /// [DS-P35] LUMA_PF_ENGRAM_SMT (read once; default on, 0 off): pin `engram_pool` to SMT siblings (`engram_cpus`, 16..31)
 /// instead of `all_cpus` (0..31) so background engram gather does not preempt `CpuMoe` on P-cores 0..13, bit-exact.
 fn pf_engram_smt() -> bool {
@@ -462,6 +468,13 @@ fn g1_out_bf16() -> bool {
 ///   0 = off (default, FP32-acc cuBLAS, bit-exact)
 ///   1 = GPU0 (RTX 5090 sm_120) routed experts only (gate/up/down via CUBLAS_COMPUTE_16F)
 ///   2 = GPU0 routed experts + dense attention/MLA + shared expert
+/// LUMA_G1_PF_FP16_ACC (Class A, default off, 1 on): use CUBLAS_COMPUTE_16F + direct f16 T16 epilogues on GPU1
+/// routed experts (doubles Ampere FP16 tensor throughput).
+fn g1_pf_fp16_acc() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LUMA_G1_PF_FP16_ACC").is_ok_and(|v| v == "1"));
+    *ON
+}
+
 fn ds_pf_fp16_acc() -> u8 {
     static M: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| match std::env::var("LUMA_DS_PF_FP16_ACC").ok().as_deref() {
         Some("1") => 1,
@@ -1359,16 +1372,28 @@ impl GpuModel<'_> {
                 let rows_p = gp.rows.ptr + ((off + s0) * 4) as u64;
                 let w_p = gp.wrow.ptr + ((off + s0) * 4) as u64;
                 static G1_PF_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_G1_PF_FUSE").is_ok_and(|v| v == "0"));
+                let g1_f16 = g1_pf_fp16_acc() && *G1_PF_FUSE && pf_moe_fuse && t16g && t16d;
                 if *G1_PF_FUSE && pf_moe_fuse && t16g {
                     let act_u = gp.act16.ptr + (gp.sub * d * 2) as u64;
                     g1.launch(gp.k["gather_h_t16_pre2"], wgrid(d, ns), 128, 0, &[Arg::P(gp.x16.ptr), Arg::P(rows_p), Arg::P(gp.act16.ptr), Arg::P(act_u), Arg::P(wg + tbg), Arg::P(wu + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
                     if let Some(gs) = gp.gu_stream.as_ref() {
                         g1.record(gp.ev_gx, false)?;
                         g1.wait_bg(gp.ev_gx, gs)?;
-                        g1.gemm_f16_bg(gs, act_u, slot + msz, gp.gu.ptr, ns, d, inter, inter)?;
+                        if g1_f16 {
+                            g1.gemm_f16h_c16_bg(gs, act_u, slot + msz, gp.gu.ptr, ns, d, inter, inter)?;
+                        } else {
+                            g1.gemm_f16_bg(gs, act_u, slot + msz, gp.gu.ptr, ns, d, inter, inter)?;
+                        }
                         g1.record_bg(gp.ev_gu, gs)?;
-                        g1.gemm_f16(gp.act16.ptr, slot, gp.gg.ptr, ns, d, inter, inter)?;
+                        if g1_f16 {
+                            g1.gemm_f16h_c16(gp.act16.ptr, slot, gp.gg.ptr, ns, d, inter, inter)?;
+                        } else {
+                            g1.gemm_f16(gp.act16.ptr, slot, gp.gg.ptr, ns, d, inter, inter)?;
+                        }
                         g1.wait(gp.ev_gu, false)?;
+                    } else if g1_f16 {
+                        g1.gemm_f16h_c16(gp.act16.ptr, slot, gp.gg.ptr, ns, d, inter, inter)?;
+                        g1.gemm_f16h_c16(act_u, slot + msz, gp.gu.ptr, ns, d, inter, inter)?;
                     } else {
                         g1.gemm_f16(gp.act16.ptr, slot, gp.gg.ptr, ns, d, inter, inter)?;
                         g1.gemm_f16(act_u, slot + msz, gp.gu.ptr, ns, d, inter, inter)?;
@@ -1385,7 +1410,10 @@ impl GpuModel<'_> {
                         g1.gemm_f16(gp.gx16.ptr, slot + msz, gp.gu.ptr, ns, d, inter, inter)?;
                     }
                 }
-                if pf_moe_fuse && t16g && t16d {
+                if g1_f16 {
+                    let (sg, su) = (wg + tbg + 2 * d as u64, wu + tbg + 2 * d as u64);
+                    g1.launch(gp.k["t16_post_gu_pre_f16"], wgrid(inter, ns), 128, 0, &[Arg::P(gp.gg.ptr), Arg::P(gp.gu.ptr), Arg::P(sg), Arg::P(su), Arg::P(wd + tbd), Arg::P(w_p), Arg::P(gp.h16.ptr), Arg::I(inter as i32), Arg::I(ns as i32), Arg::F(c.swiglu_limit)])?;
+                } else if pf_moe_fuse && t16g && t16d {
                     let (sg, su) = (wg + tbg + 2 * d as u64, wu + tbg + 2 * d as u64);
                     g1.launch(gp.k["t16_post_gu_pre"], wgrid(inter, ns), 128, 0, &[Arg::P(gp.gg.ptr), Arg::P(gp.gu.ptr), Arg::P(sg), Arg::P(su), Arg::P(wd + tbd), Arg::P(w_p), Arg::P(gp.h16.ptr), Arg::I(inter as i32), Arg::I(ns as i32), Arg::F(c.swiglu_limit)])?;
                 } else {
@@ -1399,14 +1427,19 @@ impl GpuModel<'_> {
                         g1.launch(gp.k["t16_pre"], wgrid(inter, ns), 128, 0, &[Arg::P(gp.h16.ptr), Arg::P(gp.h16.ptr), Arg::P(wd + tbd), Arg::I(inter as i32), Arg::I(ns as i32)])?;
                     }
                 }
-                g1.gemm_f16(gp.h16.ptr, slot + 2 * msz, gp.go.ptr, ns, inter, d, d)?;
-                if pf_moe_fuse && t16d {
-                    g1.launch(gp.k["t16_post_scatter_add"], wgrid(d, ns), 128, 0, &[Arg::P(gp.go.ptr), Arg::P(wd + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(gp.out.ptr), Arg::I(d as i32), Arg::I(ns as i32)])?;
+                if g1_f16 {
+                    g1.gemm_f16h_c16(gp.h16.ptr, slot + 2 * msz, gp.go.ptr, ns, inter, d, d)?;
+                    g1.launch(gp.k["t16_post_scatter_add_f16"], wgrid(d, ns), 128, 0, &[Arg::P(gp.go.ptr), Arg::P(wd + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(gp.out.ptr), Arg::I(d as i32), Arg::I(ns as i32)])?;
+                } else {
+                    g1.gemm_f16(gp.h16.ptr, slot + 2 * msz, gp.go.ptr, ns, inter, d, d)?;
+                    if pf_moe_fuse && t16d {
+                        g1.launch(gp.k["t16_post_scatter_add"], wgrid(d, ns), 128, 0, &[Arg::P(gp.go.ptr), Arg::P(wd + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(gp.out.ptr), Arg::I(d as i32), Arg::I(ns as i32)])?;
                 } else {
                     if t16d {
                         g1.launch(gp.k["t16_post"], wgrid(d, ns), 128, 0, &[Arg::P(gp.go.ptr), Arg::P(wd + tbd + 2 * inter as u64), Arg::I(d as i32), Arg::I(ns as i32)])?;
                     }
-                    g1.launch(gp.k["scatter_add"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(gp.go.ptr), Arg::P(rows_p), Arg::P(gp.out.ptr), Arg::I(d as i32)])?;
+                        g1.launch(gp.k["scatter_add"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(gp.go.ptr), Arg::P(rows_p), Arg::P(gp.out.ptr), Arg::I(d as i32)])?;
+                    }
                 }
             }
             g1.record(gp.ev_wfree[b], false)?;
@@ -1576,6 +1609,22 @@ impl GpuModel<'_> {
         }
     }
 
+
+    /// Fused f16-acc GEMM + T16 post-Hadamard epilogue: skips `qwp_f16_f32` when `use_f16 && pf_f16_direct()`.
+    /// Bit-exact to `gemm_pf_f16` + `t16_post_ld[_v4]`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_pf_t16_post(&self, pb: &PrefillBufs, use_f16: bool, x: u64, w: u64, y: u64, ldy: usize, svh: u64, n: usize, k: usize, nn: usize, v4_ok: bool) -> Result<()> {
+        let wgrid = (((nn / 128 * n) as u32).div_ceil(4), 1, 1);
+        if use_f16 && pf_f16_direct() && y != pb.tmp.ptr && n * nn * 2 <= pb.tmp.bytes {
+            self.g.gemm_f16h_c16(x, w, pb.tmp.ptr, n, k, nn, nn)?;
+            let post_k = if v4_ok && ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_f16_v4" } else { "t16_post_ld_f16" };
+            return self.g.launch(self.k[post_k], wgrid, 128, 0, &[Arg::P(pb.tmp.ptr), Arg::P(y), Arg::I(ldy as i32), Arg::P(svh), Arg::I(nn as i32), Arg::I(n as i32)]);
+        }
+        self.gemm_pf_f16(pb, use_f16, pb.tmp.ptr, x, w, y, n, k, nn, ldy)?;
+        let post_k = if v4_ok && ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_v4" } else { "t16_post_ld" };
+        self.g.launch(self.k[post_k], wgrid, 128, 0, &[Arg::P(y), Arg::I(ldy as i32), Arg::P(svh), Arg::I(nn as i32), Arg::I(n as i32)])
+    }
+
     /// EXL3 dense matrix `idx` of w's batch: y[n][ldy] = x[n][ldx] (cols 0..k) . W^T (f16 inputs, as the
     /// f16 path). `pack_k`: "pack_t16_pre" (raw), "pack_t16_pre_fp8" (fused fake_fp8), or "pack_t16_pre_bf16" (fused round_bf16).
     #[allow(clippy::too_many_arguments)]
@@ -1589,9 +1638,7 @@ impl GpuModel<'_> {
         g.launch(self.k[pack_k], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
         let kn = if pf_once_dq() && m1.k2 == 12 { "dequant_m1x_f16_opt" } else { "dequant_m1x_f16" };
         g.launch(self.k[kn], ((k as u32).div_ceil(512), (nn / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(pb.w16.ptr), Arg::I(nn as i32), Arg::I(k as i32)])?;
-        self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, pb.w16.ptr, y, n, k, nn, ldy)?;
-        let post_k = if ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_v4" } else { "t16_post_ld" };
-        g.launch(self.k[post_k], wgrid(nn), 128, 0, &[Arg::P(y), Arg::I(ldy as i32), Arg::P(base + tb + 2 * k as u64), Arg::I(nn as i32), Arg::I(n as i32)])
+        self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.act16.ptr, pb.w16.ptr, y, ldy, base + tb + 2 * k as u64, n, k, nn, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1613,9 +1660,7 @@ impl GpuModel<'_> {
         let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
         let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
         g.launch(self.k[pack_k], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-        self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, w16, y, n, k, nn, ldy)?;
-        let post_k = if ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_v4" } else { "t16_post_ld" };
-        g.launch(self.k[post_k], wgrid(nn), 128, 0, &[Arg::P(y), Arg::I(ldy as i32), Arg::P(base + tb + 2 * k as u64), Arg::I(nn as i32), Arg::I(n as i32)])
+        self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.act16.ptr, w16, y, ldy, base + tb + 2 * k as u64, n, k, nn, true)
     }
 
     /// Dequantize one DMat (or batch entry `idx` of an EXL3 dense batch) to F16 at `dst`.
@@ -1650,9 +1695,7 @@ impl GpuModel<'_> {
                 g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
                 g.launch(self.k["t16_pre"], wgrid(k), 128, 0, &[Arg::P(pb.act16.ptr), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
             }
-            self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, w16, y, n, k, nn, ldy)?;
-            let post_k = if pf_t16_fuse() && ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_v4" } else { "t16_post_ld" };
-            return g.launch(self.k[post_k], wgrid(nn), 128, 0, &[Arg::P(y), Arg::I(ldy as i32), Arg::P(base + tb + 2 * k as u64), Arg::I(nn as i32), Arg::I(n as i32)]);
+            return self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.act16.ptr, w16, y, ldy, base + tb + 2 * k as u64, n, k, nn, pf_t16_fuse());
         }
         let mut xin = x;
         if w.act_fp8 {
@@ -1820,9 +1863,7 @@ impl GpuModel<'_> {
         g.launch(self.k["t16_pre"], wgrid(k), 128, 0, &[Arg::P(a16), Arg::P(a16), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
         let kn = if pf_once_dq() && m1.k2 == 12 { "dequant_m1x_f16_opt" } else { "dequant_m1x_f16" };
         g.launch(self.k[kn], ((k as u32).div_ceil(512), (nn / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(pb.w16.ptr), Arg::I(nn as i32), Arg::I(k as i32)])?;
-        self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, a16, pb.w16.ptr, y, n, k, nn, ldy)?;
-        let post_k = if pf_t16_fuse() && ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_v4" } else { "t16_post_ld" };
-        g.launch(self.k[post_k], wgrid(nn), 128, 0, &[Arg::P(y), Arg::I(ldy as i32), Arg::P(base + tb + 2 * k as u64), Arg::I(nn as i32), Arg::I(n as i32)])
+        self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, a16, pb.w16.ptr, y, ldy, base + tb + 2 * k as u64, n, k, nn, pf_t16_fuse())
     }
 
     /// y[n][ldy] = x[n][ldx] (cols 0..k) . W[r0..r0+rows]^T in int8 (LUMA_PREFILL_I8): x per token and W
@@ -2989,9 +3030,7 @@ impl GpuModel<'_> {
                     let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
                     let wgrid = |cols: usize| (((cols / 128 * ns) as u32).div_ceil(4), 1, 1);
                     s.g.launch(s.k["t16_pre"], wgrid(k), 128, 0, &[Arg::P(pb.h16.ptr), Arg::P(pb.h16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(ns as i32)])?;
-                    s.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.h16.ptr, wd, as_, ns, k, nn, d)?;
-                    let post_k = if pf_t16_fuse() && d % 4 == 0 && as_ % 16 == 0 { "t16_post_ld_v4" } else { "t16_post_ld" };
-                    s.g.launch(s.k[post_k], wgrid(nn), 128, 0, &[Arg::P(as_), Arg::I(d as i32), Arg::P(base + tb + 2 * k as u64), Arg::I(nn as i32), Arg::I(ns as i32)])?;
+                    s.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.h16.ptr, wd, as_, d, base + tb + 2 * k as u64, ns, k, nn, pf_t16_fuse())?;
                 } else {
                     s.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.h16.ptr, wd, as_, ns, inter, d, d)?;
                 }
@@ -3716,6 +3755,7 @@ impl GpuModel<'_> {
             let pf_moe_fuse = *PF_MOE_FUSE;
             let can_fuse_g = pf_moe_fuse && t16g && pb.act16.bytes >= 2 * sub * d * 2;
             let f16_e = ds_pf_fp16_acc() >= 1 && (2 * sub * inter * 2) <= pb.tmp.bytes;
+            let f16_direct = pf_f16_direct() && pf_moe_fuse && t16g && t16d && ds_pf_fp16_acc() >= 1;
             let (tmp_g, tmp_u) = (pb.tmp.ptr, pb.tmp.ptr + (sub * inter * 2) as u64);
             for s0 in (0..nt).step_by(sub) {
                 let ns = sub.min(nt - s0);
@@ -3727,10 +3767,21 @@ impl GpuModel<'_> {
                     if let Some(gs) = gu_par {
                         self.g.record(pb.ev_gx, false)?;
                         self.g.wait_bg(pb.ev_gx, gs)?;
-                        self.gemm_pf_f16_bg(gs, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                        if f16_direct {
+                            self.g.gemm_f16h_c16_bg(gs, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                        } else {
+                            self.gemm_pf_f16_bg(gs, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                        }
                         self.g.record_bg(pb.ev_gu, gs)?;
-                        self.gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                        if f16_direct {
+                            self.g.gemm_f16h_c16(tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                        } else {
+                            self.gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                        }
                         self.g.wait(pb.ev_gu, false)?;
+                    } else if f16_direct {
+                        self.g.gemm_f16h_c16(tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                        self.g.gemm_f16h_c16(tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                     } else {
                         self.gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
                         self.gemm_pf_f16(pb, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
@@ -3770,7 +3821,10 @@ impl GpuModel<'_> {
                         }
                     }
                 }
-                if pf_moe_fuse && t16g && t16d {
+                if f16_direct && can_fuse_g {
+                    let (sg, su) = (gp + tbg + 2 * d as u64, up + tbg + 2 * d as u64);
+                    self.g.launch(self.k["t16_post_gu_pre_f16"], wgrid(inter, ns), 128, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(sg), Arg::P(su), Arg::P(dp + tbd), Arg::P(w_p), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::I(ns as i32), Arg::F(c.swiglu_limit)])?;
+                } else if pf_moe_fuse && t16g && t16d {
                     let (sg, su) = (gp + tbg + 2 * d as u64, up + tbg + 2 * d as u64);
                     self.g.launch(self.k["t16_post_gu_pre"], wgrid(inter, ns), 128, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(sg), Arg::P(su), Arg::P(dp + tbd), Arg::P(w_p), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::I(ns as i32), Arg::F(c.swiglu_limit)])?;
                 } else {
@@ -3785,14 +3839,19 @@ impl GpuModel<'_> {
                         self.g.launch(self.k["t16_pre"], wgrid(inter, ns), 128, 0, &[Arg::P(pb.h16.ptr), Arg::P(pb.h16.ptr), Arg::P(dp + tbd), Arg::I(inter as i32), Arg::I(ns as i32)])?;
                     }
                 }
-                self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
-                if pf_moe_fuse && t16d {
-                    self.g.launch(self.k["t16_post_scatter_add"], wgrid(d, ns), 128, 0, &[Arg::P(pb.go.ptr), Arg::P(dp + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32), Arg::I(ns as i32)])?;
+                if f16_direct {
+                    self.g.gemm_f16h_c16(pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
+                    self.g.launch(self.k["t16_post_scatter_add_f16"], wgrid(d, ns), 128, 0, &[Arg::P(pb.go.ptr), Arg::P(dp + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32), Arg::I(ns as i32)])?;
+                } else {
+                    self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
+                    if pf_moe_fuse && t16d {
+                        self.g.launch(self.k["t16_post_scatter_add"], wgrid(d, ns), 128, 0, &[Arg::P(pb.go.ptr), Arg::P(dp + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32), Arg::I(ns as i32)])?;
                 } else {
                     if t16d {
                         self.g.launch(self.k["t16_post"], wgrid(d, ns), 128, 0, &[Arg::P(pb.go.ptr), Arg::P(dp + tbd + 2 * inter as u64), Arg::I(d as i32), Arg::I(ns as i32)])?;
                     }
-                    self.g.launch(self.k["scatter_add"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.go.ptr), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32)])?;
+                        self.g.launch(self.k["scatter_add"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.go.ptr), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32)])?;
+                    }
                 }
             }
             Ok(())
