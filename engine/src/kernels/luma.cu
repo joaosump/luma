@@ -3009,6 +3009,29 @@ extern "C" __global__ void engram_gate_t(float *h, const float *kv, const float 
   for (int i = threadIdx.x; i < d; i += blockDim.x) hk[i] = bf16r(hk[i] + gt * val[i]);
 }
 
+// engram_gate_t reading fp16 kv directly from a CUBLAS_COMPUTE_16F projection (LUMA_PF_ENGRAM_FP16_ACC)
+extern "C" __global__ void engram_gate_t_f16(float *h, const __half *kv, const float *qk, int d, float eps) {
+  pdl_entry();
+  __shared__ float sh[32];
+  int k = blockIdx.x, t = blockIdx.y;
+  float *hk = h + ((size_t)t * 4 + k) * d;
+  const __half *kt = kv + (size_t)t * 5 * d;
+  const __half *key = kt + (size_t)k * d, *val = kt + (size_t)4 * d;
+  float sh2 = 0.f, sk2 = 0.f, sd = 0.f;
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    float hi = hk[i], ki = __half2float(key[i]);
+    sh2 += hi * hi;
+    sk2 += ki * ki;
+    sd += hi * qk[k * d + i] * ki;
+  }
+  sh2 = block_sum(sh2, sh);
+  sk2 = block_sum(sk2, sh);
+  sd = block_sum(sd, sh);
+  float dt = sd * rsqrtf(sh2 / d + eps) * rsqrtf(sk2 / d + eps) * rsqrtf((float)d);
+  float gt = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(dt), 1e-6f)), dt)));
+  for (int i = threadIdx.x; i < d; i += blockDim.x) hk[i] = bf16r(hk[i] + gt * __half2float(val[i]));
+}
+
 // y = bf16(y) elementwise over n, plus add (y += x) variants are add_inplace / round_bf16
 
 // decode ring <- the last W rows of a chunk: ring[(p0 + t) % W] = src[t] for t >= T - W; grid T, block 128 (hd bf16)

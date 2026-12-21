@@ -340,6 +340,8 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PREFILL_PIN_THREADS` | `8` | Pinned staging reader threads, 1-32 |
 | `LUMA_PREFILL_PIN_IO` | O_DIRECT | `mapping`: the staging threads copy file-tier experts from the mapping after `MADV_WILLNEED`, through the page cache, instead of O_DIRECT reads |
 | `LUMA_PREFILL_PRESTAGE` | off | *Experimental.* `1`: before a layer's attention, copy its first streamed arena experts into the idle tail of a buffer, so the copy engine works during attention |
+| `LUMA_PF_PRESTAGE_SLAB` | on | Pre-stage the hottest non-resident arena experts into the unused elastic-KV prefill slab tail (and `pb.h` tail on partial chunks) on a background stream during attention, after the previous layer's MoE tail H2D finishes (bit-exact); `0` = off |
+| `LUMA_PF_PRESTAGE_MAX_MB` | auto | Cap on pre-staged expert bytes per layer in MiB (default: `16 KB/token` on chunk 0, `42 KB/token` on later chunks) |
 | `LUMA_PREFILL_DQ_AHEAD` | `2` | Dequantize the next expert ahead on a background stream: `2` on layers with more than 4,096 tokens, `1` always, `0` off |
 | `LUMA_PREFILL_GU_PAR` | on | The up GEMM runs on its own stream beside the gate GEMM |
 | `LUMA_HYBRID` | on (with an arena) | Hybrid prefill: for passes of up to `LUMA_HYBRID_MAX` tokens the CPU takes the arena experts with the fewest tokens while the GPU streams the rest. Results differ from the all-GPU path at the level of decode's CPU experts. `0` = all on the GPU |
@@ -368,6 +370,8 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_ENGRAM_BF16` | on | Engram rows kept and sent as BF16 bits (exact for these values): half the RAM and PCIe traffic |
 | `LUMA_PF_ENGRAM_SMT` | on | The Engram gather threads run on `LUMA_ENGRAM_CPUS` instead of `LUMA_ALL_CPUS`, so they do not preempt the CPU expert pool |
 | `LUMA_PF_ENGRAM_SCALE_WARM` | on | The first Engram layer's FP8 scale tensor is read into the page cache at load |
+| `LUMA_ENGRAM_WARM_MARGIN_GB` | `3` | Minimum available host RAM margin (GiB) required to warm the first Engram layer's FP8 scale tensor into page cache at load |
+| `LUMA_PF_ENGRAM_FP16_ACC` | off | *Experimental.* `1`: use cuBLAS FP16 accumulation with `engram_gate_t_f16` for the multi-pass Engram KV projection in prefill. Changes outputs |
 | `LUMA_PF_ENGRAM_ODIRECT` | on | The first Engram layer's FP8 weights are read with O_DIRECT in prefill, so they do not evict the warmed scales |
 | `LUMA_PF_ENGRAM_MMAP` | on | The warmed scale tensor is read from a memory mapping instead of one `pread` per row |
 | `LUMA_PF_ENGRAM_NOZERO` | on | Skips the single-threaded zero fill of the Engram row buffer before its parallel writes |

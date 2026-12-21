@@ -363,6 +363,8 @@ pub struct GpuModel<'m> {
     /// LUMA_PREFILL_GU_PAR=1: the stream prefill's up GEMM runs on beside the gate's (prefill.rs)
     gu_stream: Option<crate::gpu::BgStream>,
     pre_plan: Vec<(usize, u64, usize)>,
+    /// Per-layer non-GPU0/non-GPU1 arena expert order (hottest first from --rank), used by prestage_slab.
+    pre_order: Vec<Vec<usize>>,
     /// LUMA_PREFILL_PIN (default on): pinned host slots the file-tier experts of a prefill layer are staged through
     pin: Option<prefill::PinStage>,
     g1p: Option<prefill::Gpu1Prefill>,
@@ -957,7 +959,7 @@ impl Lane {
 pub const KERNELS: &[&str] = &[
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "store_fp4_e4m3", "compress_pool", "router_topk", "swiglu", "add_inplace",
-    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "to_f16", "qwp_f16_f32", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "gemv_q6p_sk", "gemv_q6g", "dequant_i8_rows", "gather_q8", "swiglu_q8", "scatter_add_q8", "quant_rows_i8", "dequant_q6p_i8_rows", "scale_i32_rows", "dequant_i8_ptq1_rows", "dequant_i8_q2_rows", "dequant_i8_q3k_rows", "dequant_q6p_f16",
+    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "engram_gate_t_f16", "dequant_f16", "to_f16", "qwp_f16_f32", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "gemv_q6p_sk", "gemv_q6g", "dequant_i8_rows", "gather_q8", "swiglu_q8", "scatter_add_q8", "quant_rows_i8", "dequant_q6p_i8_rows", "scale_i32_rows", "dequant_i8_ptq1_rows", "dequant_i8_q2_rows", "dequant_i8_q3k_rows", "dequant_q6p_f16",
     "mxfp4_codes_f32", "indexer_score_i8", "publish_pred", "dequant_f16_x8", "hc_dots_t", "hc_dots_t12m12", "dequant_q2_0_x8", "dequant_ptq1_0_x8",
     "dequant_i8_iq_rows", "hc_bcast", "hc_post_pre_mb", "kv_finish", "rope_fp8", "l2_prefetch", "l2_prefetch_ld", "gemv_q6p1", "gemv_q6p_sk1", "gemv_f16_1",
     "gemv_f16_sk1", "gemv_bf16_sk1", "router_publish", "combine_defer", "gemv_fp8b32_o", "gemv_fp8b32_o1", "ablate_rows",
@@ -1362,10 +1364,11 @@ impl<'m> GpuModel<'m> {
             hybrid: None,
             route_host: None,
             chunk_in: None,
-            pre_stream: if std::env::var("LUMA_PREFILL_PRESTAGE").is_ok_and(|v| v == "1") { Some(g.hi_stream()?) } else { None },
+            pre_stream: if prefill::prestage_on() || prefill::pf_prestage_slab() { Some(g.bg_stream()?) } else { None },
             dq_stream: if prefill::dq_ahead_mode() != 0 { Some(g.bg_stream()?) } else { None },
             gu_stream: if prefill::gu_par_on() { Some(g.hi_stream()?) } else { None },
             pre_plan: Vec::new(),
+            pre_order: Vec::new(),
             pin: None,
             prof_host: std::env::var("LUMA_PROF").is_ok_and(|v| v == "host"),
             warned_nan: false,
@@ -1461,14 +1464,23 @@ impl<'m> GpuModel<'m> {
                     pb_vm.map(pb_base_grans + i, gr)?;
                 }
                 let slab_bytes = pb_vm.mapped() * gran;
-                gm.pb = Some(gm.g.with_carve(pb_vm.ptr, pb_base_bytes, || PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx))?);
+                let pb = gm.g.with_carve(pb_vm.ptr, pb_base_bytes, || {
+                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx)?;
+                    p.slab_end = gm.g.alloc(1).map(|b| b.ptr).unwrap_or(pb_vm.ptr + pb_base_bytes as u64);
+                    Ok(p)
+                })?;
+                gm.pb = Some(pb);
                 gm.pb_slab = Some(Buf::view(pb_vm.ptr, slab_bytes));
                 let margin = std::env::var("LUMA_LEND_MARGIN_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20;
                 eprintln!("elastic kv: {} KV granules ({:.2} GB) lent to prefill slab (total {:.2} GB)", total_kv_grans, (total_kv_grans * gran) as f64 / 1e9, slab_bytes as f64 / 1e9);
                 gm.elastic_kv = Some(ElasticKv { gran, pb_base_grans, pb_vm, kv: elastic_kv_vms, next_grow_pos: 0, margin });
             } else {
                 let slab = gm.g.alloc(pb_vram + extra)?;
-                gm.pb = Some(gm.g.with_carve(slab.ptr, slab.bytes, || PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx))?);
+                gm.pb = Some(gm.g.with_carve(slab.ptr, slab.bytes, || {
+                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx)?;
+                    p.slab_end = gm.g.alloc(1).map(|b| b.ptr).unwrap_or(slab.ptr + slab.bytes as u64);
+                    Ok(p)
+                })?);
                 gm.pb_slab = Some(slab);
             }
         }
@@ -1612,13 +1624,14 @@ impl<'m> GpuModel<'m> {
                 gm.exp1 = Some(crate::experts::GpuExperts::new(&g1, m, &b)?);
                 if pl.prefill_chunk > 0 {
                     let g1_chunk = pl.prefill_chunk.max(pf_chunk_adapt());
+                    let has_any_ffn_abl = gm.ablate.iter().any(|s| s[ABL_FFN].is_some());
                     let g1_free_pre = g1.mem_info()?.0;
-                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub)?;
+                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl)?;
                     let g1p_vram = g1_free_pre.saturating_sub(g1.mem_info()?.0);
                     if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 && g1p_vram > (64 << 20) {
                         drop(g1p);
                         let slab = g1.alloc(g1p_vram)?;
-                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub))?);
+                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl))?);
                         g1_slab_init = Some(slab);
                     } else {
                         gm.g1p = Some(g1p);
@@ -1710,6 +1723,16 @@ impl<'m> GpuModel<'m> {
                 None
             };
             gm.arena = arena;
+            if let Some(a) = arena {
+                let mut po = vec![Vec::new(); c.n_layers];
+                let order: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
+                for (l, e) in order {
+                    if !gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) && !gm.exp1.as_ref().is_some_and(|s| s.has(l, e)) && a.get(l, e).is_some() {
+                        po[l].push(e);
+                    }
+                }
+                gm.pre_order = po;
+            }
             // LUMA_LANE: the arena's device address for the CPU worker's plans, and the lane's scratch (one slot only)
             if let (Some(a), Some(table), true) = (arena, crate::handoff::lane(), pl.slots <= 1) {
                 let dev = a.buf.dev_ptr(&gm.g)?;
@@ -2240,7 +2263,11 @@ impl<'m> GpuModel<'m> {
                 if need <= slab_bytes {
                     self.g.sync_all()?;
                     self.lend.as_mut().unwrap().adapt_saved = Some(pb);
-                    let apb = self.g.with_carve(slab_ptr, slab_bytes, || PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx))?;
+                    let apb = self.g.with_carve(slab_ptr, slab_bytes, || {
+                        let mut p = PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx)?;
+                        p.slab_end = self.g.alloc(1).map(|b| b.ptr).unwrap_or(slab_ptr + slab_bytes as u64);
+                        Ok(p)
+                    })?;
                     if std::env::var_os("LUMA_VRAM_LOG").is_some() {
                         eprintln!("pf_chunk_adapt: carved {adapt}-token pb (score_ctx={score_ctx}, {:.2} GB / {:.2} GB slab)", need as f64 / 1e9, slab_bytes as f64 / 1e9);
                     }

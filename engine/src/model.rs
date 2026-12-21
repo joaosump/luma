@@ -533,7 +533,10 @@ impl EngramTables {
         if total == 0 {
             return Ok(None);
         }
-        // Check MemAvailable from /proc/meminfo so we never crowd out RAM or trigger swap
+        // Check MemAvailable from /proc/meminfo so we never crowd out RAM or trigger swap.
+        // Clean file-backed page cache is immediately reclaimable by the OS; a 3 GiB safety margin
+        // leaves ample room for runtime scratch while allowing warming on tight-RAM arena configs.
+        let margin_gb = std::env::var("LUMA_ENGRAM_WARM_MARGIN_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3);
         let avail_bytes = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| {
@@ -542,7 +545,7 @@ impl EngramTables {
                 })
             })
             .unwrap_or(0);
-        if avail_bytes < total as u64 + 6u64 * 1024 * 1024 * 1024 {
+        if avail_bytes < total as u64 + margin_gb * 1024 * 1024 * 1024 {
             return Ok(None);
         }
         let t0 = std::time::Instant::now();

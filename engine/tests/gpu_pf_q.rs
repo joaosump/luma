@@ -265,3 +265,32 @@ fn t16_post_f16_direct_matches_qwp() {
     let ln2: Vec<u32> = g.download(ld_new2.ptr, rows * ldy_odd).unwrap();
     assert_eq!(lo2, ln2, "t16_post_ld_f16 mismatch");
 }
+
+#[test]
+fn engram_gate_t_f16_matches_f32() {
+    let g = Gpu::new(0).unwrap();
+    let k = |n: &str| g.kernel(n).unwrap();
+    let mut seed = 0x3141_5926_5358_9793u64;
+    let (t, d) = (13usize, 4096usize);
+    let h_init: Vec<f32> = (0..t * 4 * d).map(|_| rand_f32(&mut seed)).collect();
+    let kv_f16 = rand_f16(&mut seed, t * 5 * d);
+    let qk: Vec<f32> = (0..4 * d).map(|_| rand_f32(&mut seed) * 0.5 + 0.5).collect();
+
+    let bh_old = g.upload(&h_init).unwrap();
+    let bh_new = g.upload(&h_init).unwrap();
+    let bkv_f16 = g.upload(&kv_f16).unwrap();
+    let bkv_f32 = g.alloc(t * 5 * d * 4).unwrap();
+    let bqk = g.upload(&qk).unwrap();
+
+    g.launch(k("qwp_f16_f32"), (((5 * d) as u32).div_ceil(256), t as u32, 1), 256, 0,
+        &[Arg::P(bkv_f16.ptr), Arg::I((5 * d) as i32), Arg::P(bkv_f32.ptr), Arg::I((5 * d) as i32), Arg::I((5 * d) as i32)]).unwrap();
+    g.launch(k("engram_gate_t"), (4, t as u32, 1), 256, 0,
+        &[Arg::P(bh_old.ptr), Arg::P(bkv_f32.ptr), Arg::P(bqk.ptr), Arg::I(d as i32), Arg::F(1e-6)]).unwrap();
+    g.launch(k("engram_gate_t_f16"), (4, t as u32, 1), 256, 0,
+        &[Arg::P(bh_new.ptr), Arg::P(bkv_f16.ptr), Arg::P(bqk.ptr), Arg::I(d as i32), Arg::F(1e-6)]).unwrap();
+
+    let old: Vec<u32> = g.download(bh_old.ptr, t * 4 * d).unwrap();
+    let new: Vec<u32> = g.download(bh_new.ptr, t * 4 * d).unwrap();
+    let bad = old.iter().zip(&new).filter(|(a, b)| a != b).count();
+    assert_eq!(bad, 0, "engram_gate_t_f16: {bad} of {} differ", old.len());
+}

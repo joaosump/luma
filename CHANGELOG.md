@@ -17,6 +17,23 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.5.0 - 2026-12-21
+
+- DeepSeek prefill (bit-exact):
+  - Elastic-slab expert pre-staging (`LUMA_PF_PRESTAGE_SLAB`, on by default; `=0` disables; optional cap
+    `LUMA_PF_PRESTAGE_MAX_MB`): pre-stages the hottest non-resident arena experts into unused prefill-slab VRAM (and
+    unused activation-buffer tail on partial chunks) on a low-priority background stream during attention, ordered
+    after the previous layer's MoE-tail H2D copy so GPU0's copy engine stays busy without delaying attention start.
+  - Reduced prefill memory footprint and Engram scale warm-up margin (`LUMA_ENGRAM_WARM_MARGIN_GB`, default `3` GiB):
+    allocates GPU1's pinned prefill output buffer at bf16 width (`-251 MB` pinned host RAM at 24K chunks) when
+    `LUMA_G1_OUT_BF16=1`, shrinks the indexer score scratch from `max(SUB * score_ctx, tmax * dim)` to
+    `max(SUB * score_ctx, 4096 * dim)` with chunked CPU-row gather/add (`-369 MB` inside the prefill slab at 64K),
+    and lowers the clean-page-cache warm-up headroom from 6 GiB to 3 GiB so large-chunk configurations consistently
+    warm the first Engram layer's scale tensor at load.
+- DeepSeek prefill (experimental, opt-in, off by default):
+  - `LUMA_PF_ENGRAM_FP16_ACC=1`: cuBLAS FP16 accumulation paired with a zero-spill direct-FP16 gating kernel
+    (`engram_gate_t_f16`) for multi-pass Engram KV projections in prefill.
+
 ## v1.4.0 - 2026-12-21
 
 - DeepSeek prefill (bit-exact):
