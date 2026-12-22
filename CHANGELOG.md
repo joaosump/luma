@@ -17,6 +17,16 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.6.1 - 2026-12-22
+
+- DeepSeek prompt cache:
+  - With `LUMA_PF_CHUNK_ADAPT`, a long prompt that changes partway now resumes at the last checkpoint before the change.
+    Checkpoints were planned where its chunks rarely ended, so most such prompts were read again from the start. They are
+    now taken at the real chunk ends, spread over the prompt (`LUMA_MID_CKPT_MAX`).
+  - Fixed wrong output after a prompt was cancelled while being read. Sent again, with `LUMA_KV_ELASTIC=1` it could resume
+    on cleared cache rows, and with any setting it lost the token history of the Engram lookups. A different prompt sent
+    in between could leave a checkpoint over rows it had overwritten.
+
 ## v1.6.0 - 2026-12-22
 
 On an RTX 5090 + RTX 3090 machine with a 1M context, the opt-in settings below together take a 70K-token DeepSeek

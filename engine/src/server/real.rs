@@ -85,11 +85,13 @@ fn point(m: &Mark) -> Point {
 
 /// LUMA_MID_CKPT (default on; 0 off): mid-prompt checkpoints at chunk ends of a long prefill (`Real::mid_targets`), so a
 /// later prompt that shares the prompt only that far resumes there, and a stopped prefill keeps its finished chunks
-/// (`Real::fall_back`). One is used only where the new prompt's own prefill would cut a chunk (`prefix::resume_mid`).
+/// (`Real::fall_back`). One is used only where the new prompt's own prefill would cut a chunk (`prefix::resume_mid`), or
+/// anywhere when chunks are sized to each prompt.
 #[derive(Clone, Copy)]
 struct MidCfg {
-    /// the prefill's chunk (tokens): a prefill's chunk ends lie on its start plus multiples of it
-    tmax: usize,
+    /// the prefill's chunk (tokens): a prefill's chunk ends lie on its start plus multiples of it. None: chunks are sized
+    /// to each prompt (`GpuModel::chunks_vary`)
+    tmax: Option<usize>,
     /// the decoder cone (`GpuModel::cone`): a chunk end with fewer tokens after it in its prefill part is not a full chunk
     cone: usize,
     /// a resume needs this many tokens after the checkpoint in its prefill's first part: the cone, and more than
@@ -466,7 +468,10 @@ impl Real {
                     Resume::Parked(i, Some(j)) => Some(parked[i].marks[j].id),
                     Resume::Fork(s, j) => others[s].as_ref().map(|v| v.marks[j].id),
                 };
-                let grid = base.map(|base| Grid { base, at: start });
+                let grid = match self.mid {
+                    Some(MidCfg { tmax: None, .. }) => Some(Grid { base: Grid::ANY, at: start }),
+                    _ => base.map(|base| Grid { base, at: start }),
+                };
                 let mid = match (self.mid, grid) {
                     (Some(c), Some(g)) if start < key.len() => {
                         let hi = self.system_cut(start, prompt).unwrap_or(prompt.len());
@@ -581,6 +586,9 @@ impl Real {
             Resume::Live => {}
             Resume::Snap => {
                 let s = self.snap.as_ref().expect("live snapshot");
+                // a stopped prefill's mid-prompt checkpoint past it (`fall_back`): this prompt leaves that one's tokens before
+                // it (`resume_mid` would have taken it) and overwrites its rows
+                self.marks.retain(|m| m.pos <= s.pos);
                 let r = self.gm.restore(s);
                 logits = exact.then(|| s.logits.clone());
                 r.or_else(|e| self.failed(e))?;
@@ -638,11 +646,13 @@ impl Real {
     fn fall_back(&mut self, key: &[u32], grid: Option<Grid>) -> Result<()> {
         if let (Some(c), Some(g)) = (self.mid, grid) {
             let p = self.gm.pos;
-            if p > g.at && (p - g.at) % c.tmax == 0 && p + c.rest <= key.len() && !self.marks.iter().any(|m| m.pos >= p) {
+            if p > g.at && c.tmax.is_none_or(|t| (p - g.at) % t == 0) && p + c.rest <= key.len() && !self.marks.iter().any(|m| m.pos >= p) {
                 self.push_mid(g)?;
                 tracing::info!(tokens = p, "prefill stopped: its chunks kept as a mid-prompt checkpoint");
             }
         }
+        // the checkpoints past the point it goes back to keep the history the state there no longer has
+        let hist = self.marks.iter().any(|m| m.grid.is_some()).then(|| self.gm.history());
         let snap_pos = self.snap.as_ref().map(|s| s.pos);
         if let Some(m) = self.marks.iter().rev().find(|m| m.grid.is_none()).filter(|m| snap_pos.is_none_or(|s| m.pos >= s)).cloned() {
             self.gm.restore_mark(&m)?;
@@ -651,8 +661,12 @@ impl Real {
             self.gm.restore(s)?;
             tracing::info!(tokens = s.pos, "prefill stopped: back to the snapshot");
         } else {
-            self.gm.reset();
+            // (the kept chunks' rows stay: their checkpoint is only the state over them)
+            self.gm.reset_keeping(self.marks.last().map_or(0, |m| m.pos));
             tracing::info!("prefill stopped: no restore point, the state is empty");
+        }
+        if let Some(h) = hist {
+            self.marks.iter().filter(|m| m.pos > self.gm.pos).for_each(|m| m.keep_history(&h));
         }
         self.cached = key[..self.gm.pos.max(self.marks.last().map_or(0, |m| m.pos))].to_vec();
         Ok(())
@@ -675,13 +689,20 @@ impl Real {
     /// The chunk ends a prefill keeps as mid-prompt checkpoints (LUMA_MID_CKPT): in its first part (`segs[0]`), on its
     /// grid, each a full chunk's end (at least the decoder cone before the part's end: the same chunk end a cold
     /// prefill from the grid's base cuts), LUMA_MID_CKPT_MIN or more before the prompt's end; the last
-    /// LUMA_MID_CKPT_MAX of them.
-    fn mid_targets(&self, grid: Option<Grid>, segs: &[(usize, usize)], len: usize) -> Vec<usize> {
+    /// LUMA_MID_CKPT_MAX of them. When chunks are sized to each prompt, the ends `pb`'s chunks have, that many spread over
+    /// them (`prefix::spread`).
+    fn mid_targets(&self, grid: Option<Grid>, segs: &[(usize, usize)], len: usize, pb: Option<&crate::gpumodel::PrefillBufs>) -> Vec<usize> {
         let (Some(c), Some(g), Some(&(lo, hi))) = (self.mid, grid, segs.first()) else { return vec![] };
-        if lo < g.at || (lo - g.at) % c.tmax != 0 {
+        let Some(tmax) = c.tmax else {
+            let Some(pb) = pb else { return vec![] };
+            let ends = std::iter::successors(Some(0), |&off| Some(self.gm.chunk_end(pb, off, hi - lo)).filter(|&e| e < hi - lo));
+            let ends: Vec<usize> = ends.skip(1).map(|e| lo + e).filter(|&p| p + c.min <= len).collect();
+            return prefix::spread(&ends, c.max);
+        };
+        if lo < g.at || (lo - g.at) % tmax != 0 {
             return vec![];
         }
-        let mut v: Vec<usize> = (1..).map(|k| lo + k * c.tmax).take_while(|&p| p + c.cone <= hi).filter(|&p| p + c.min <= len).collect();
+        let mut v: Vec<usize> = (1..).map(|k| lo + k * tmax).take_while(|&p| p + c.cone <= hi).filter(|&p| p + c.min <= len).collect();
         v.drain(..v.len().saturating_sub(c.max));
         v
     }
@@ -821,10 +842,10 @@ pub fn real_engine(args: &RealEngineArgs, metrics: &Arc<Metrics>) -> Result<Box<
     // LUMA_MID_CKPT (default on, with checkpoints on and a prefill chunk; 0 off): mid-prompt checkpoints
     let mid = (mark_gap > 0 && chunk > 0 && std::env::var("LUMA_MID_CKPT").map_or(true, |v| v != "0")).then(|| {
         let cone = gm.cone();
-        MidCfg { tmax: chunk, cone, rest: cone.max(gm.lend_keep_max() + 1), min: (env("LUMA_MID_CKPT_MIN", 0.0) as usize).max(cone), max: env("LUMA_MID_CKPT_MAX", 3.0) as usize }
+        MidCfg { tmax: (!gm.chunks_vary()).then_some(chunk), cone, rest: cone.max(gm.lend_keep_max() + 1), min: (env("LUMA_MID_CKPT_MIN", 0.0) as usize).max(cone), max: env("LUMA_MID_CKPT_MAX", 3.0) as usize }
     });
     if let Some(c) = mid {
-        tracing::info!(chunk = c.tmax, min = c.min, max = c.max, "mid-prompt checkpoints");
+        tracing::info!(chunk = c.tmax.map_or("sized to the prompt".into(), |t| t.to_string()), min = c.min, max = c.max, "mid-prompt checkpoints");
     }
     // LUMA_ABLATE per request: the `ablate` field, else LUMA_ABLATE_DEFAULT (default 1: on)
     let ablate_default = gm.has_ablate().then(|| env("LUMA_ABLATE_DEFAULT", 1.0) != 0.0);
@@ -922,11 +943,11 @@ impl Engine for Real {
                     Some(c) => vec![(start, c), (c, prompt.len())],
                     None => vec![(start, prompt.len())],
                 };
-                let mids = self.mid_targets(grid, &segs, prompt.len());
                 // LUMA_LEND_KEEP: a short prompt keeps the lent tail on
                 let tb = Instant::now();
                 let pb = self.gm.take_pb_for(prompt.len() - start)?;
                 t_pb = tb.elapsed();
+                let mids = self.mid_targets(grid, &segs, prompt.len(), Some(&pb));
                 // `GpuModel::prefill`'s chunk loop, run here so that between chunks the worker may stop a
                 // prefill nobody needs any more (None)
                 let r = (|| -> Result<Option<Vec<f32>>> {
@@ -1108,7 +1129,7 @@ impl Engine for Real {
             Some(c) => vec![(start, c), (c, prompt.len())],
             None => vec![(start, prompt.len())],
         };
-        let mids = if ready.is_some() { vec![] } else { self.mid_targets(grid, &segs, prompt.len()) };
+        let mids = if ready.is_some() { vec![] } else { self.mid_targets(grid, &segs, prompt.len(), None) };
         self.reqs[s] = Some(SlotReq { prompt: prompt.to_vec(), key, segs, seg: 0, off: 0, start, t0, prefill: None, decode_t0: None, ready, stopped: false, grid, mids });
         Ok(start)
     }

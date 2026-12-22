@@ -410,7 +410,7 @@ Conversations displaced by others are parked in host memory.
 | `LUMA_PARK_GB` | `4` | Host memory, GB, for parked conversations and checkpoints |
 | `LUMA_MARK_GAP` | `8192` | Tokens between checkpoints at earlier prompt ends; `0` = no checkpoints |
 | `LUMA_MARK_RECENT` | `8` | Newest prompt ends kept as checkpoints whatever the gap (as many as `LUMA_PARK_GB` holds); `0` = gap-spaced only |
-| `LUMA_MID_CKPT` | on | A prefill of several chunks also keeps checkpoints at its own chunk ends, so a prompt that shares only part of it resumes there with the same values as a cold prefill; `0` = off |
+| `LUMA_MID_CKPT` | on | A prefill of several chunks also keeps checkpoints at its own chunk ends, so a prompt that shares only part of it resumes there, with the same values as a cold prefill unless `LUMA_PF_CHUNK_ADAPT` sizes the chunks; `0` = off |
 | `LUMA_MID_CKPT_MIN` | the decoder cone (19 windows) | Mid-prompt checkpoints at least this many tokens before the prompt's end (never less than the cone) |
 | `LUMA_MID_CKPT_MAX` | `3` | Mid-prompt checkpoints kept per conversation |
 | `LUMA_DECODE_SHARE` | `0.5` | With `--slots` above 1: while a prompt is prefilled, the decode rounds between its chunks take this share of the chunk's time |

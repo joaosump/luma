@@ -294,6 +294,11 @@ point (each state has an identity; token 0 for a cold prompt), on the same chunk
 between chunks (the client left, the drain deadline) keeps its finished chunks the same way for a retry. A resume logs
 `resuming at a mid-prompt checkpoint`.
 
+With chunks sized to each prompt (`LUMA_PF_CHUNK_ADAPT`), two prompts cut a shared document at different places, and that
+guarantee cannot hold. A prefill then keeps `LUMA_MID_CKPT_MAX` of its real chunk ends spread over the prompt, and a later
+prompt resumes at the furthest one it shares, whatever its own chunks would be. Its values differ from a cold prefill's by
+rounding, as after any resume at an earlier prompt's end.
+
 With `--slots N` several requests decode together; while a prompt is prefilled, the decode rounds between its chunks
 take `LUMA_DECODE_SHARE` (default 0.5) of the chunk's time, so a long prompt slows the other conversations instead of
 stopping them.

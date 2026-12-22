@@ -14,9 +14,15 @@
 //! so nothing but the live conversation's checkpoints is kept): B cold, then A (resumed at B's mid-prompt checkpoint),
 //! then B again (resumed at a mid-prompt checkpoint of A's conversation): the same DS_MC_N greedy tokens as the cold B,
 //! and the logits of every one of them byte for byte.
-//! The two tests build a model each (each pins its own arena), so run them one at a time:
+//! Both need chunks of a fixed size (LUMA_PF_CHUNK_ADAPT unset or 0).
+//! (c) `any_chunks_resumed_equal_the_same_cuts`, on the server engine with chunks sized to each prompt (LUMA_PF_CHUNK_ADAPT
+//! above DS_MC_CHUNK; DS_MC_IDS of 245,000 tokens): a prompt that changes partway, a stopped prompt sent again, another
+//! prompt after a stopped one, resumed before where that one stopped, and one after a stopped prompt whose checkpoint was
+//! overwritten: the tokens reused, and tokens and logits byte for byte those of a run that cuts the same chunks.
+//! The tests build a model each (each pins its own arena), so run them one at a time:
 //!   LUMA_MODEL=... cargo test --release --features cuda --test gpu_ds_midckpt -- --ignored --nocapture --test-threads=1 prefill
 //!   LUMA_MODEL=... cargo test --release --features cuda --test gpu_ds_midckpt -- --ignored --nocapture --test-threads=1 serve
+//!   LUMA_MODEL=... cargo test --release --features cuda --test gpu_ds_midckpt -- --ignored --nocapture --test-threads=1 any
 //! Env: LUMA_MODEL (the GGUF, required), LUMA_ENGRAM (the Engram directory), DS_MC_RANK (expert rank file), DS_MC_IDS
 //! (a token-id file for the prefix and suffixes, comma or space separated; else pseudo-random ordinary tokens),
 //! DS_MC_CHUNK (16384, the server's --chunk), DS_MC_PREFIX (2 chunks + 3000), DS_MC_SUFFIX (3000), DS_MC_CTX (131072),
@@ -152,20 +158,25 @@ fn prefill_resumed_equals_cold() {
     same("B resumed at A's checkpoint vs B cold", &lb, &sb, &lr, &state(&gm));
 }
 
-/// the engine's output for one request: the prompt tokens reused, the tokens and the logits each was picked from
+/// the engine's output for one request: the prompt tokens reused, the tokens and the logits each was picked from. The
+/// request stops before its chunk `stop` (0: never), `done` tokens in
 #[derive(Default)]
 struct Rec {
     reused: usize,
     toks: Vec<u32>,
     logits: Vec<Vec<f32>>,
+    stop: usize,
+    chunks: usize,
+    done: usize,
 }
 
 impl Emit for Rec {
     fn admitted(&mut self, cached: usize) {
         self.reused = cached;
     }
-    fn prefill_chunk(&mut self, _done: usize) -> bool {
-        true
+    fn prefill_chunk(&mut self, done: usize) -> bool {
+        (self.chunks, self.done) = (self.chunks + 1, done);
+        self.chunks != self.stop
     }
     fn wants_logits(&self) -> bool {
         true
@@ -177,10 +188,8 @@ impl Emit for Rec {
     }
 }
 
-#[test]
-#[ignore]
-fn serve_resumed_equals_cold() {
-    // nothing parked, no disk tier: only the live conversation's checkpoints carry over
+/// the server engine, one slot, with nothing parked and no disk tier: only the live conversation's checkpoints carry over
+fn serve_engine() -> Box<dyn luma::server::engine::Engine> {
     unsafe {
         std::env::set_var("LUMA_PARK_SLOTS", "0");
         std::env::remove_var("LUMA_KV_DISK_DIR");
@@ -200,9 +209,11 @@ fn serve_resumed_equals_cold() {
         tokenizer: PathBuf::new(),
         slots: 1,
     };
-    let metrics = Arc::new(luma::server::metrics::Metrics::default());
-    let mut e = luma::server::real::real_engine(&args, &metrics).unwrap();
-    let (b, a) = prompts();
+    luma::server::real::real_engine(&args, &Arc::new(luma::server::metrics::Metrics::default())).unwrap()
+}
+
+/// one greedy request, stopped before its chunk `stop` (0: never)
+fn request(e: &mut Box<dyn luma::server::engine::Engine>, t: &[u32], stop: usize) -> Rec {
     let p = GenParams {
         max_new: env("DS_MC_N", 16),
         temperature: 0.0,
@@ -220,11 +231,80 @@ fn serve_resumed_equals_cold() {
         logprobs: None,
         progress: false,
     };
-    let run = |e: &mut Box<dyn luma::server::engine::Engine>, t: &[u32]| {
-        let mut r = Rec::default();
-        e.generate(t, &p, &mut r).unwrap();
-        r
+    let mut r = Rec { stop, ..Default::default() };
+    e.generate(t, &p, &mut r).unwrap();
+    assert_eq!(r.toks.is_empty(), stop > 0, "a stopped request gives no token, another one does");
+    r
+}
+
+#[test]
+#[ignore]
+fn any_chunks_resumed_equal_the_same_cuts() {
+    let mut e = serve_engine();
+    let f = std::env::var("DS_MC_IDS").expect("DS_MC_IDS: 245,000 token ids");
+    let src: Vec<u32> = std::fs::read_to_string(&f).unwrap().split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+    assert!(src.len() >= 245_000, "DS_MC_IDS: {} tokens", src.len());
+    let cat = |parts: &[std::ops::Range<usize>]| -> Vec<u32> { parts.iter().flat_map(|r| src[r.clone()].iter().copied()).collect() };
+    // another conversation: nothing of the one before it is left
+    let forget = |e: &mut Box<dyn luma::server::engine::Engine>| assert_eq!(request(e, &src[244_000..244_600], 0).reused, 0);
+    // (the first token's logits: decode after it runs on whatever experts the last requests left on the GPUs)
+    let same = |what: &str, got: &Rec, want: &Rec| {
+        let (x, y) = (&want.logits[0], &got.logits[0]);
+        let d = (x.iter().zip(y).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>() / x.iter().map(|a| (*a as f64).powi(2)).sum::<f64>()).sqrt();
+        eprintln!("{what}: reused {}, first logits off by {d:.4}, token {} (want {})", got.reused, got.toks[0], want.toks[0]);
+        assert_eq!(x.iter().zip(y).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), 0, "{what}: first logits differ");
     };
+    // (1) a document that changes partway: both prompts are as long, so cut alike
+    let (a, b) = (cat(&[0..104_000]), cat(&[0..90_000, 150_000..164_000]));
+    let cold_b = request(&mut e, &b, 0);
+    assert_eq!(cold_b.reused, 0);
+    forget(&mut e);
+    let cold_a = request(&mut e, &a, 0);
+    let rb = request(&mut e, &b, 0);
+    assert!(rb.reused > 30_000 && rb.reused <= 90_000, "B resumes inside the shared part (reused {})", rb.reused);
+    same("changed partway", &rb, &cold_b);
+    // (2) stopped after two chunks, then sent again
+    forget(&mut e);
+    let stopped = request(&mut e, &a, 2);
+    let again = request(&mut e, &a, 0);
+    assert_eq!(again.reused, stopped.done, "the finished chunks are kept");
+    same("stopped and sent again", &again, &cold_a);
+    // (3) stopped after two chunks, then a prompt that leaves it inside the second one: from the first one's end, as after
+    // the whole prompt
+    let c = cat(&[0..60_000, 120_000..164_000]);
+    forget(&mut e);
+    request(&mut e, &a, 0);
+    let want = request(&mut e, &c, 0);
+    forget(&mut e);
+    let stopped = request(&mut e, &a, 2);
+    let rc = request(&mut e, &c, 0);
+    assert!(rc.reused > 0 && rc.reused < 60_000 && stopped.done > 60_000, "C reused {}, A stopped at {}", rc.reused, stopped.done);
+    assert_eq!(rc.reused, want.reused);
+    same("another prompt after a stopped one", &rc, &want);
+    // (4) p; p + x stopped after a chunk; p + y over the same positions; z, which leaves p + y just past that chunk's end
+    forget(&mut e);
+    let p = 20_000;
+    let (x, y) = (cat(&[0..p, 30_000..130_000]), cat(&[0..p, 160_000..240_000]));
+    request(&mut e, &src[..p], 0);
+    let sx = request(&mut e, &x, 1);
+    let ry = request(&mut e, &y, 0);
+    assert!(sx.done > p && ry.reused <= p, "X stopped at {}, Y reused {}", sx.done, ry.reused);
+    let z: Vec<u32> = y[..sx.done + 200].iter().chain(&src[140_000..160_000]).copied().collect();
+    let rz = request(&mut e, &z, 0);
+    assert_eq!(rz.reused, p, "X's checkpoint at {} is not Y's", sx.done);
+    forget(&mut e);
+    request(&mut e, &src[..p], 0);
+    let want = request(&mut e, &z, 0);
+    assert_eq!(want.reused, p);
+    same("after an overwritten checkpoint", &rz, &want);
+}
+
+#[test]
+#[ignore]
+fn serve_resumed_equals_cold() {
+    let mut e = serve_engine();
+    let (b, a) = prompts();
+    let run = |e: &mut Box<dyn luma::server::engine::Engine>, t: &[u32]| request(e, t, 0);
     let cold = run(&mut e, &b);
     assert_eq!(cold.reused, 0, "the first request starts cold");
     let ra = run(&mut e, &a);

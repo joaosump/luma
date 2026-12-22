@@ -4931,9 +4931,23 @@ pub struct Mark {
     pub id: u64,
     /// the server's mid-prompt checkpoints (LUMA_MID_CKPT): where the prefill it was taken in cuts its chunks
     pub grid: Option<crate::server::prefix::Grid>,
+    /// the Engram history up to here or past it, once its conversation went back to an earlier point (`keep_history`): the
+    /// live history then ends there
+    hist: std::sync::OnceLock<std::sync::Arc<Vec<i64>>>,
 }
 
 impl Mark {
+    /// The conversation goes back to a point before this mark, which stays: `h` is its Engram history until now
+    pub fn keep_history(&self, h: &std::sync::Arc<Vec<i64>>) {
+        let _ = self.hist.set(h.clone());
+    }
+
+    /// The Engram history at this mark, `live` its conversation's
+    fn history<'a>(&'a self, live: &'a [i64]) -> Result<&'a [i64]> {
+        live.get(..self.engram_len)
+            .or_else(|| self.hist.get()?.get(..self.engram_len))
+            .ok_or_else(|| anyhow::anyhow!("checkpoint at {}: the conversation's token history ends at {}", self.pos, live.len()))
+    }
     pub fn bytes(&self) -> usize {
         self.rings.len() + self.states.len() + self.logits.len() * 4
     }
@@ -4967,7 +4981,7 @@ impl Mark {
     }
 
     pub fn from_disk(d: crate::server::kvdisk::MarkData) -> Self {
-        Self { pos: d.pos, rings: d.rings, states: d.states, counters: d.counters, engram_len: d.engram_len, logits: d.logits, id: d.id, grid: d.grid }
+        Self { pos: d.pos, rings: d.rings, states: d.states, counters: d.counters, engram_len: d.engram_len, logits: d.logits, id: d.id, grid: d.grid, hist: Default::default() }
     }
 }
 
@@ -5078,7 +5092,7 @@ impl GpuModel<'_> {
             }
             (l.n_comp, l.n_idx) = (nc, ni);
         }
-        self.engram_hist = s.engram_hist[..m.engram_len].to_vec();
+        self.engram_hist = m.history(&s.engram_hist)?.to_vec();
         self.pos = m.pos;
         self.tokp_ready_pos = usize::MAX;
         self.g.sync()
@@ -5173,7 +5187,12 @@ impl GpuModel<'_> {
                 None => states.resize(states.len() + sb, 0),
             }
         }
-        Ok(Mark { pos: self.pos, rings, states, counters: self.layers.iter().map(|l| (l.n_comp, l.n_idx)).collect(), engram_len: self.engram_hist.len(), logits: vec![], id: state_id(), grid: None })
+        Ok(Mark { pos: self.pos, rings, states, counters: self.layers.iter().map(|l| (l.n_comp, l.n_idx)).collect(), engram_len: self.engram_hist.len(), logits: vec![], id: state_id(), grid: None, hist: Default::default() })
+    }
+
+    /// The live conversation's Engram history, for `Mark::keep_history`
+    pub fn history(&self) -> std::sync::Arc<Vec<i64>> {
+        std::sync::Arc::new(self.engram_hist.clone())
     }
 
     /// A mark at a snapshot of the live conversation (its rows below the snapshot's counters are still in
@@ -5182,13 +5201,16 @@ impl GpuModel<'_> {
         let nl = self.layers.len();
         let rings = self.g.download::<u8>(s.rings.ptr, self.ring_bytes() * nl)?;
         let states = self.g.download::<u8>(s.states.ptr, self.state_bytes() * nl)?;
-        Ok(Mark { pos: s.pos, rings, states, counters: s.counters, engram_len: s.engram_len, logits: s.logits, id: s.id, grid: None })
+        Ok(Mark { pos: s.pos, rings, states, counters: s.counters, engram_len: s.engram_len, logits: s.logits, id: s.id, grid: None, hist: Default::default() })
     }
 
     /// Rewind the live conversation to its mark `m` (its rows below m's counters are still in the caches).
     pub fn restore_mark(&mut self, m: &Mark) -> Result<()> {
         let (rb, sb) = (self.ring_bytes(), self.state_bytes());
         self.engram_job_discard();
+        if self.engram_hist.len() < m.engram_len {
+            self.engram_hist = m.history(&self.engram_hist)?.to_vec();
+        }
         for (i, l) in self.layers.iter_mut().enumerate() {
             self.g.htod_sync(l.window.ptr, &m.rings[i * rb..(i + 1) * rb])?;
             if let Some((k, st)) = &l.comp_state {
@@ -5291,6 +5313,12 @@ impl GpuModel<'_> {
 
     /// Forget the sequence (caches are overwritten as positions are refilled; stale window slots are masked).
     pub fn reset(&mut self) {
+        self.reset_keeping(0)
+    }
+
+    /// `reset`, the caches' rows below position `keep` left in place for a mark there (LUMA_KV_ELASTIC gives the memory of
+    /// the rows above it back)
+    pub fn reset_keeping(&mut self, keep: usize) {
         for l in self.layers.iter_mut() {
             l.n_comp = 0;
             l.n_idx = 0;
@@ -5299,7 +5327,7 @@ impl GpuModel<'_> {
         self.pos = 0;
         self.tokp_ready_pos = usize::MAX;
         self.topk_k = 0;
-        let _ = self.shrink_kv(0);
+        let _ = self.shrink_kv(keep);
     }
 
     /// Logits after every token of `tokens` (one pass, decoder on every row): quality evaluation. At most
@@ -5343,6 +5371,12 @@ impl GpuModel<'_> {
         };
         let e = (s0 + len).min(total);
         if e < total && total - e < cone { total.saturating_sub(cone).max(s0 + 1) } else { e }
+    }
+
+    /// Whether `take_pb_for` sizes chunks to the prompt (LUMA_PF_CHUNK_ADAPT), so that two prompts sharing a prefix may cut
+    /// it at different places
+    pub fn chunks_vary(&self) -> bool {
+        self.lanes.is_empty() && self.pb_slab.is_some() && self.lend.as_ref().is_some_and(|l| pf_chunk_adapt() > l.tmax)
     }
 
     /// One chunk of `prefill(pb, tokens)`, from `s0` (0 = the call's start): where it ended, and the last

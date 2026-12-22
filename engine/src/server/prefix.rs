@@ -17,10 +17,16 @@ pub struct Point {
 /// Where a mid-prompt checkpoint lies (LUMA_MID_CKPT): at a chunk end of a prefill that started at position `at` from
 /// the restore point `base` (its `Point::id`; 0 = token 0, a cold prefill), so on `at + k * tmax`. Two prefills from
 /// the same restore point over the same tokens cut the same chunks, so their states agree at every such chunk end.
+/// Under chunks sized by the prompt (LUMA_PF_CHUNK_ADAPT) they do not: `base` is then `Grid::ANY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Grid {
     pub base: u64,
     pub at: usize,
+}
+
+impl Grid {
+    /// no state's identity: a checkpoint cut by chunks sized to its own prompt, on no other prefill's grid
+    pub const ANY: u64 = u64::MAX;
 }
 
 /// A conversation as `resume` sees it: its tokens (cache keys), its snapshot (the live conversation's last prompt end;
@@ -133,14 +139,17 @@ pub fn resume(key: &[u32], live: &View, live_pos: usize, parked: &[View], others
 /// the end of that prefill's first part (the system prompt's cut, else the prompt's end). A checkpoint qualifies only
 /// where that prefill would cut a chunk itself: on the same grid (same base, same start, a multiple of `tmax` past it)
 /// and at least `rest` tokens before `hi`, so that every chunk before it is a full chunk of that prefill and its last
-/// chunk (which recomputes the decoder cone) runs as it would. The furthest one wins; on a tie the live conversation's,
-/// then a parked one's, then another slot's.
+/// chunk (which recomputes the decoder cone) runs as it would. `tmax` None: chunks are sized to each prompt, so no other
+/// prefill's values are its cold ones bit for bit, and any checkpoint past the start and `rest` tokens before `hi`
+/// qualifies, as a prompt end's does. The furthest one wins; on a tie the live conversation's, then a parked one's, then
+/// another slot's.
 #[allow(clippy::too_many_arguments)]
-pub fn resume_mid(key: &[u32], live: &View, parked: &[View], others: &[Option<View>], grid: Grid, hi: usize, tmax: usize, rest: usize) -> Option<(Resume, usize)> {
-    if tmax == 0 {
-        return None;
-    }
-    let ok = |p: &Point, common: usize| p.grid == Some(grid) && p.pos > grid.at && (p.pos - grid.at) % tmax == 0 && p.pos + rest <= hi && p.pos <= common;
+pub fn resume_mid(key: &[u32], live: &View, parked: &[View], others: &[Option<View>], grid: Grid, hi: usize, tmax: Option<usize>, rest: usize) -> Option<(Resume, usize)> {
+    let on_grid = |p: &Point| match tmax {
+        Some(t) => p.grid == Some(grid) && p.pos > grid.at && (p.pos - grid.at) % t == 0,
+        None => p.grid.is_some() && p.pos > grid.at,
+    };
+    let ok = |p: &Point, common: usize| on_grid(p) && p.pos + rest <= hi && p.pos <= common;
     let best = |marks: &[Point], toks: &[u32]| {
         let c = lcp(key, toks);
         marks.iter().rposition(|m| ok(m, c)).map(|j| (j, marks[j].pos))
@@ -162,6 +171,13 @@ pub fn resume_mid(key: &[u32], live: &View, parked: &[View], others: &[Option<Vi
         }
     }
     out
+}
+
+/// Which `max` of a prefill's chunk ends (`ends`, ascending) to keep as mid-prompt checkpoints when chunks are sized to the
+/// prompt: the last one and others evenly before it, so a prompt that changes anywhere finds one not too far back.
+pub fn spread(ends: &[usize], max: usize) -> Vec<usize> {
+    let n = max.min(ends.len());
+    (1..=n).map(|i| ends[(i * ends.len()).div_ceil(n) - 1]).collect()
 }
 
 /// Which of a conversation's checkpoints (`marks`, by position) to keep after a prompt end was added:
@@ -233,6 +249,7 @@ mod tests {
         b.extend(200_000..201_000u32);
         // resume ignores them: cold
         assert_eq!(resume(&b, &cur, 10, &parked, &[]), (Resume::Cold, 0));
+        let tmax = Some(tmax);
         assert_eq!(resume_mid(&b, &cur, &parked, &[], g0, b.len(), tmax, rest), Some((Resume::Parked(0, Some(2)), 3000)));
         // the furthest one at least `rest` before the end of the first part
         assert_eq!(resume_mid(&b, &cur, &parked, &[], g0, 3200, tmax, rest), Some((Resume::Parked(0, Some(1)), 2000)));
@@ -244,13 +261,47 @@ mod tests {
         d[2500] = 99;
         assert_eq!(resume_mid(&d, &cur, &parked, &[], g0, d.len(), tmax, rest), Some((Resume::Parked(0, Some(1)), 2000)));
         // off the grid (a chunk size none of them is a multiple of): none
-        assert_eq!(resume_mid(&b, &cur, &parked, &[], g0, b.len(), 700, rest), None);
+        assert_eq!(resume_mid(&b, &cur, &parked, &[], g0, b.len(), Some(700), rest), None);
         // the live conversation's wins a tie; another slot's when further
         let live = View { toks: &conv[..3000], snap: None, marks: &marks[..2] };
         assert_eq!(resume_mid(&b, &live, &parked, &[], g0, 2500, tmax, rest), Some((Resume::Mark(1), 2000)));
         let om = [mid(3000, 0, 0)];
         let others = [None, Some(View { toks: &conv, snap: None, marks: &om })];
         assert_eq!(resume_mid(&b, &live, &[], &others, g0, b.len(), tmax, rest), Some((Resume::Fork(1, 0), 3000)));
+    }
+
+    /// Chunks sized to each prompt (`tmax` None): a prompt resumes at the furthest checkpoint it shares whatever the chunks
+    /// that cut it, `rest` tokens before its end and past where `resume` starts it; never past the first changed token.
+    /// Those checkpoints are on nobody's grid when chunks have a fixed size.
+    #[test]
+    fn mid_checkpoints_of_any_chunks() {
+        let rest = 300;
+        let conv = toks(9000);
+        let any = |at: usize| Grid { base: Grid::ANY, at };
+        let marks = [mid(1700, Grid::ANY, 0), mid(4100, Grid::ANY, 0), mid(8000, Grid::ANY, 0)];
+        let other: Vec<u32> = (100_000..100_010).collect();
+        let cur = View { toks: &other, snap: None, marks: &[] };
+        let parked = [View { toks: &conv, snap: Some(pt(9000, true)), marks: &marks }];
+        // changed at 7,000: the one at 4,100; changed right after one, and right at one
+        for (at, want) in [(7000, Some(4100)), (8000, Some(8000)), (7999, Some(4100)), (4100, Some(4100)), (1700, Some(1700)), (1699, None)] {
+            let mut b = conv.clone();
+            b[at] = 77;
+            assert_eq!(resume_mid(&b, &cur, &parked, &[], any(0), b.len(), None, rest).map(|r| r.1), want, "changed at {at}");
+        }
+        // too close to the prompt's end; not further than the start `resume` found
+        assert_eq!(resume_mid(&conv[..4300], &cur, &parked, &[], any(0), 4300, None, rest).map(|r| r.1), Some(1700));
+        assert_eq!(resume_mid(&conv, &cur, &parked, &[], any(8000), conv.len(), None, rest), None);
+        // a fixed chunk they happen to be a multiple of: still none
+        assert_eq!(resume_mid(&conv, &cur, &parked, &[], Grid { base: 0, at: 0 }, conv.len(), Some(100), rest), None);
+    }
+
+    #[test]
+    fn mid_checkpoints_spread() {
+        assert!(spread(&[], 3).is_empty() && spread(&[1, 2, 3], 0).is_empty());
+        assert_eq!(spread(&[5], 3), [5]);
+        assert_eq!(spread(&[1, 2, 3], 3), [1, 2, 3]);
+        assert_eq!(spread(&[1, 2, 3, 4], 3), [2, 3, 4]);
+        assert_eq!(spread(&(1..=30).collect::<Vec<_>>(), 3), [10, 20, 30]);
     }
 
     fn toks(n: usize) -> Vec<u32> {
