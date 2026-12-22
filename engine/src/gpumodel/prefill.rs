@@ -18,6 +18,13 @@ pub struct PrefillBufs {
     pub tmax: usize,
     /// rows per attention / engram / expert pass (LUMA_PREFILL_SUB, default 2048, at most tmax)
     pub sub: usize,
+    /// `h` and `x` hold bf16 (LUMA_PF_CHUNK_ADAPT's larger chunks, for prompts LUMA_PF_H_BF16 covers): the values are bf16's
+    /// already, so the kernels read and write the same numbers in half the bytes. The attention's own input is then one
+    /// pass of f32 rows (`xp`), and the candidate masks are sized by the prompt's context like the score rows
+    pub(crate) narrow: bool,
+    xp: Option<Buf>,
+    /// the candidate masks' row stride (blocks)
+    nbmax: usize,
     // chunk-wide
     h: Buf,
     x: Buf,
@@ -113,6 +120,24 @@ pub struct Gpu1Prefill {
     ev_gx: crate::gpu::Event,
     ev_gu: crate::gpu::Event,
     out: Buf,
+    /// chunk rows of one batch at most (LUMA_PF_G1_ROWS): a longer chunk runs in several. x16 then has two slots of as many
+    /// (`slots`), so a batch's rows go up (`xin`) and the one before's sums come down (`xout`) while this one's experts run
+    pub(crate) batch: usize,
+    slots: usize,
+    /// the slot of the next layer's first batch (batches take them in turn, across layers)
+    slot: std::cell::Cell<usize>,
+    xin: crate::gpu::BgStream,
+    xout: crate::gpu::BgStream,
+    /// GPU0's stream for the rows' copies to the host
+    ship: crate::gpu::BgStream,
+    /// GPU1 events per slot: its rows are up, its sum is in it, the slot is free again
+    ev_in: [crate::gpu::Event; 2],
+    ev_sum: [crate::gpu::Event; 2],
+    ev_free: [crate::gpu::Event; 2],
+    /// GPU1 events per batch: its rows of `x_host` are read
+    ev_up: Vec<crate::gpu::Event>,
+    /// GPU0 events per batch: its routing is on the host (LUMA_PF_G1_EARLY)
+    ev_route: Vec<crate::gpu::Event>,
     x_host: crate::gpu::HostBuf,
     out_host: crate::gpu::HostBuf,
     /// out_host as GPU0 addresses it (mapped): GPU0's MoE tail adds GPU1's sum straight from host memory
@@ -122,8 +147,6 @@ pub struct Gpu1Prefill {
     /// GPU0 events: x as f16 in GPU0's gx16, gx16 copied out (side stream; GPU1's upload waits for it)
     ev_x16: crate::gpu::Event,
     ev_xout: crate::gpu::Event,
-    /// [DS-P44] GPU1 event: previous layer's GPU1 htod from x_host is done (GPU0 side stream waits before overwriting)
-    ev_xin_done: crate::gpu::Event,
     /// GPU1 events, one per pass of `sub` output rows: copied out (GPU0's add waits for it)
     ev_out: Vec<crate::gpu::Event>,
     sub: usize,
@@ -138,15 +161,16 @@ pub struct Gpu1Prefill {
 }
 
 impl Gpu1Prefill {
-    /// `g` is GPU0 and `sub` its prefill rows per pass (PrefillBufs::sub)
-    pub fn new(g: &Gpu, g1: &Gpu, m: &Model, tmax: usize, sub: usize, has_any_ffn_abl: bool) -> Result<Gpu1Prefill> {
+    /// `g` is GPU0 and `sub` its prefill rows per pass (PrefillBufs::sub); `batch` rows on GPU1 at once (a multiple of
+    /// `sub`, or `tmax`) in `slots` slots, `tmax` in a chunk (the pinned host copies)
+    pub fn new(g: &Gpu, g1: &Gpu, m: &Model, (batch, slots): (usize, usize), tmax: usize, sub: usize, has_any_ffn_abl: bool) -> Result<Gpu1Prefill> {
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let mut k = std::collections::HashMap::new();
         for n in [
             "gather_h", "gather_h_t16_pre2", "dequant_f16", "dequant_iq_f16_x8", "dequant_t16_f16", "dequant_m1_f16", "dequant_m1_f16_3",
             "t16_pre", "t16_post", "t16_post_gu", "t16_post_gu_pre", "t16_post_scatter_add", "t16_post_gu_pre_f16", "t16_post_scatter_add_f16",
-            "swiglu_rows_f16", "scatter_add", "store_bf16",
+            "swiglu_rows_f16", "scatter_add", "store_bf16", "gather_h_t16_pre2_i8", "t16_post_gu_pre_i8", "t16_post_scatter_add_i8", "dequant_m1_i8_3",
         ] {
             k.insert(n, g1.kernel(n)?);
         }
@@ -161,7 +185,18 @@ impl Gpu1Prefill {
         let g1_stage = if g1s { Some(g1.alloc(64 << 20)?) } else { None };
         let copy_stream = if g1s { Some(g1.bg_stream()?) } else { None };
         Ok(Gpu1Prefill {
-            x16: g1.alloc(tmax * d * 2)?,
+            batch,
+            slots,
+            slot: Default::default(),
+            xin: g1.bg_stream()?,
+            xout: g1.bg_stream()?,
+            ship: g.hi_stream()?,
+            ev_in: [g1.event()?, g1.event()?],
+            ev_sum: [g1.event()?, g1.event()?],
+            ev_free: [g1.event()?, g1.event()?],
+            ev_up: (0..tmax.div_ceil(sub)).map(|_| g1.event()).collect::<Result<_>>()?,
+            ev_route: (0..tmax.div_ceil(sub)).map(|_| g.event()).collect::<Result<_>>()?,
+            x16: g1.alloc(slots * batch * d * 2)?,
             rows: g1.alloc(tmax * 8 * 4)?,
             wrow: g1.alloc(tmax * 8 * 4)?,
             gx16: g1.alloc(sub * d * 2)?,
@@ -176,14 +211,13 @@ impl Gpu1Prefill {
             gu_stream: if gu_par_on() { Some(g1.hi_stream()?) } else { None },
             ev_gx: g1.event()?,
             ev_gu: g1.event()?,
-            out: g1.alloc(tmax * d * 4)?,
+            out: g1.alloc(batch * d * 4)?,
             x_host: crate::gpu::HostBuf::new(tmax * d * 2)?,
             out_host,
             out_dev,
             idx_host: crate::gpu::HostBuf::new(tmax * 8 * 4 * 2)?,
             ev_x16: g.event()?,
             ev_xout: g.event()?,
-            ev_xin_done: g1.event()?,
             ev_out: (0..ev_n).map(|_| g1.event()).collect::<Result<_>>()?,
             sub,
             k,
@@ -217,7 +251,7 @@ pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [quer
 impl PrefillBufs {
     /// `score_ctx`: the positions the indexer's score rows and top-k scratch hold (max_ctx, or for
     /// LUMA_LEND_KEEP's short-prompt buffers the context the prompt reaches)
-    pub fn new(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, score_ctx: usize) -> Result<PrefillBufs> {
+    pub fn new(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, score_ctx: usize, narrow: bool) -> Result<PrefillBufs> {
         let c = &m.cfg;
         let tmax = tmax.max(1);
         let sub = std::env::var("LUMA_PREFILL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).clamp(1, tmax);
@@ -227,13 +261,17 @@ impl PrefillBufs {
         let max_w = (32768 * 1280).max(c.dim * 8192).max(25600 * 6144).max(c.n_experts * c.dim);
         anyhow::ensure!(c.idx_heads == 32 && c.idx_dim == 128, "indexer_score_i8 is built for 32 heads x 128");
         anyhow::ensure!(3 * c.inter * c.dim <= max_w && c.top_k <= 8, "prefill buffers: unexpected expert shape");
-        let nb = max_ctx / c.cand_block + 1;
-        anyhow::ensure!(!prefill_i8() || sub % 4 == 0, "LUMA_PREFILL_I8 needs LUMA_PREFILL_SUB % 4 == 0 (int8 GEMM rows)");
+        let nb = if narrow { score_ctx } else { max_ctx } / c.cand_block + 1;
+        let e = if narrow { 2 } else { 4 };
+        anyhow::ensure!((!prefill_i8() && pf_m1_i8() == 0) || sub % 4 == 0, "LUMA_PREFILL_I8 / LUMA_PF_M1_I8 need LUMA_PREFILL_SUB % 4 == 0 (int8 GEMM rows)");
         Ok(PrefillBufs {
             tmax,
             sub,
-            h: f(tmax * c.hc * c.dim)?,
-            x: f(tmax * c.dim)?,
+            narrow,
+            xp: if narrow { Some(f(sub * c.dim)?) } else { None },
+            nbmax: nb,
+            h: g.alloc(tmax * c.hc * c.dim * e)?,
+            x: g.alloc(tmax * c.dim * e)?,
             a: f(tmax * c.dim)?,
             mix_a: f(tmax * 24)?,
             mix_f: f(tmax * 24)?,
@@ -304,6 +342,18 @@ impl PrefillBufs {
         let n = *N;
         let eb = eb.div_ceil(256) * 256;
         [&self.estage[0], &self.estage[1], &self.o].iter().flat_map(|b| (0..b.bytes / eb).map(move |i| b.ptr + (i * eb) as u64)).take(n).collect()
+    }
+
+    /// chunk row `t` of `x`, and the attention's f32 input rows of the pass starting there
+    fn x_row(&self, t: usize, dim: usize) -> u64 {
+        self.x.ptr + (t * dim * if self.narrow { 2 } else { 4 }) as u64
+    }
+    fn attn_x(&self, r0: usize, dim: usize) -> u64 {
+        self.xp.as_ref().map_or_else(|| self.x_row(r0, dim), |b| b.ptr)
+    }
+    /// kernel name `f32_x`, or its form for a bf16 `x`
+    fn xk(&self, f32_x: &'static str, bf16_x: &'static str) -> &'static str {
+        if self.narrow { bf16_x } else { f32_x }
     }
 
     /// LUMA_VRAM_LOG's breakdown: (group, bytes)
@@ -388,6 +438,46 @@ fn pf_t16_fuse() -> bool {
 fn pf_q_bf16() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_Q_BF16").is_ok_and(|v| v == "0"));
     *ON
+}
+/// LUMA_PF_H_BF16 (read once; default on, 0 off): a chunk's hyper-connection streams `pb.h` stored as bf16. Every kernel
+/// that writes them rounds to bf16 first, and a text chunk's embedding rows are bf16 values (`embed_bf16`), so the narrow
+/// store is bit-exact and halves both `h`'s bytes per token and the VRAM traffic of the hc kernels. Off for a prompt with
+/// image rows (f32 values) and under the legacy hc-dot kernels (LUMA_HC_OLD, LUMA_HC_DOTS_T).
+pub(crate) fn pf_h_bf16() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !std::env::var("LUMA_PF_H_BF16").is_ok_and(|v| v == "0") && std::env::var_os("LUMA_HC_OLD").is_none() && std::env::var_os("LUMA_HC_DOTS_T").is_none()
+    });
+    *ON
+}
+/// LUMA_PF_G1_ROWS (read once; default 18432): the most chunk rows GPU1's prefill buffers take at once; a longer chunk's
+/// rows go through GPU1 in batches (g1_batch), so LUMA_PF_CHUNK_ADAPT past it takes no VRAM from GPU1's experts
+pub(crate) fn pf_g1_rows() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_G1_ROWS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n >= 1024).unwrap_or(18432));
+    *N
+}
+/// LUMA_PF_G1_EARLY (read once; default on, 0 off): of a chunk that takes GPU1 several batches of rows (LUMA_PF_G1_ROWS),
+/// each batch starts once its rows are routed, so all but the last run beside GPU0's attention over the later rows. GPU1's
+/// share of the arena experts is settled before the routing (g1_streams).
+pub(crate) fn pf_g1_early() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_G1_EARLY").is_ok_and(|v| v == "0"));
+    *ON
+}
+/// LUMA_PF_G1_STREAMS (read once; default 16): under LUMA_PF_G1_EARLY, the arena experts of a layer GPU1 streams beside its
+/// resident ones, the hottest of the ranking. Each costs GPU1 its copy once per batch (PCIe bounds GPU1 here, whatever
+/// the expert's rows), so the ones with the most rows spare GPU0 the most
+fn pf_g1_streams() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_G1_STREAMS").ok().and_then(|v| v.parse().ok()).unwrap_or(16));
+    *N
+}
+/// Whether the current switches allow PrefillBufs::narrow: the fused attention tail and the fused MoE tail write bf16 rows,
+/// the CPU's rows are gathered (LUMA_HYBRID_ROWS), and the f16 GEMM path reads them
+pub(crate) fn pf_narrow() -> bool {
+    pf_h_bf16() && pf_attn_fuse() && pf_ship_overlap() && !prefill_i8() && std::env::var("LUMA_HYBRID_ROWS").map_or(true, |v| v != "0")
+}
+/// whether an f16 value has a bf16 equal to it (at most 8 significant bits; f16's subnormals are bf16 normals)
+fn f16_is_bf16(b: u16) -> bool {
+    let m = b & 0x3ff;
+    if b & 0x7c00 != 0 { m & 7 == 0 } else { m < 256 || (m < 512 && m & 1 == 0) || m & 3 == 0 }
 }
 /// LUMA_PF_F16_DIRECT (read once; default on, 0 off): feed f16-acc GEMM outputs directly into fused T16 epilogues
 /// (`t16_post_gu_pre_f16`, `t16_post_scatter_add_f16`, `t16_post_ld_f16*`) instead of staging via `qwp_f16_f32`, bit-exact.
@@ -554,22 +644,20 @@ pub(crate) fn embed_pin() -> bool {
     *ON
 }
 
-/// LUMA_EMBED_PIN: a prefill chunk's host-side inputs, pinned and kept across chunks (prefill_pass): positions [cap] i32,
-/// window rows [cap][window] i32, embedding rows [cap][dim] f32, the first hc mix [cap][24] f32; `ev` follows the last
-/// chunk's copies out of them
+/// LUMA_EMBED_PIN: a prefill chunk's embedding rows on their way up, pinned and kept across chunks (prefill_pass): the distinct
+/// tokens' f16 rows, or [cap][dim] f32; `ev` follows the last chunk's copies out of them
 pub(crate) struct ChunkIn {
-    pos: crate::gpu::HostBuf,
-    widx: crate::gpu::HostBuf,
+    /// EMB_ROWS f32 rows at most: a longer chunk's go up in halves of the buffer, in turn (`ev_emb`)
     emb: crate::gpu::HostBuf,
-    pre: crate::gpu::HostBuf,
     ev: crate::gpu::Event,
+    ev_emb: [crate::gpu::Event; 2],
     cap: usize,
 }
+const EMB_ROWS: usize = 16384;
 
 impl ChunkIn {
-    fn new(g: &Gpu, cap: usize, dim: usize, window: usize) -> Result<ChunkIn> {
-        use crate::gpu::HostBuf;
-        Ok(ChunkIn { pos: HostBuf::new(cap * 4)?, widx: HostBuf::new(cap * window * 4)?, emb: HostBuf::new(cap * dim * 4)?, pre: HostBuf::new(cap * 24 * 4)?, ev: g.event()?, cap })
+    fn new(g: &Gpu, cap: usize, dim: usize) -> Result<ChunkIn> {
+        Ok(ChunkIn { emb: crate::gpu::HostBuf::new(cap.min(EMB_ROWS) * dim * 4)?, ev: g.event()?, ev_emb: [g.event()?, g.event()?], cap })
     }
 }
 /// A prefill's host-side times and counts since the server last took them (always on: a few Instants per
@@ -677,7 +765,41 @@ struct AttnW16 {
     idx_proj: u64,
 }
 
+/// Whether every embedding value is a bf16 value (LUMA_PF_H_BF16 needs it): a BF16 table is; an F16 one converted from a
+/// bf16 checkpoint is too, checked value by value. Run at the start of the load, whose page cache drop then takes the
+/// table's pages again (read later they pushed out the Engram scales warmed for the first prompt)
+pub(super) fn embed_is_bf16(e: &crate::model::Mat) -> bool {
+    match e.ty {
+        GType::BF16 => true,
+        GType::F16 => {
+            let b = e.bytes();
+            let per = b.len().div_ceil(16).next_multiple_of(4096);
+            std::thread::scope(|s| {
+                let h: Vec<_> = b
+                    .chunks(per)
+                    .map(|p| s.spawn(move || p.chunks(8192).all(|q| q.chunks_exact(2).fold(true, |ok, v| ok & f16_is_bf16(u16::from_le_bytes([v[0], v[1]]))))))
+                    .collect();
+                h.into_iter().all(|t| t.join().expect("embedding check thread"))
+            })
+        }
+        _ => false,
+    }
+}
+
 impl GpuModel<'_> {
+    /// bytes of one value of `pb.h` in the current pass (LUMA_PF_H_BF16)
+    fn h_elem(&self) -> usize {
+        if self.pf_hb { 2 } else { 4 }
+    }
+    /// chunk row `t` of `pb.h`
+    fn h_row(&self, pb: &PrefillBufs, t: usize) -> u64 {
+        pb.h.ptr + (t * self.m.cfg.hc * self.m.cfg.dim * self.h_elem()) as u64
+    }
+    /// kernel `f32_h`, or its form for a bf16 `pb.h`
+    fn hk(&self, f32_h: &'static str, bf16_h: &'static str) -> crate::gpu::Kernel {
+        self.k[if self.pf_hb { bf16_h } else { f32_h }]
+    }
+
     /// LUMA_WARM: the first prompt's one-time costs paid at load, without running the model (no token goes through it,
     /// so no state, pick count, lookahead statistic or cache moves): LUMA_PREFILL_PIN's pinned staging (`pin_alloc`, as
     /// the first prefill makes it), LUMA_EMBED_PIN's pinned chunk inputs at the prefill buffers' rows (a first chunk
@@ -693,7 +815,7 @@ impl GpuModel<'_> {
         let tmax = self.pb.as_ref().map_or(0, |p| p.tmax);
         if embed_pin() && tmax >= 1024 && self.chunk_in.is_none() {
             let c = &self.m.cfg;
-            self.chunk_in = Some(ChunkIn::new(&self.g, tmax, c.dim, c.window)?);
+            self.chunk_in = Some(ChunkIn::new(&self.g, tmax.max(pf_chunk_adapt()), c.dim)?);
         }
         let t_in = t1.elapsed();
         let (shapes, t_gemm, eng_warm) = std::thread::scope(|s| -> Result<_> {
@@ -753,18 +875,26 @@ impl GpuModel<'_> {
         shapes.insert((1, c.dim, c.n_experts, c.n_experts));
         for (k, out) in [(c.dim, c.inter), (c.inter, c.dim)] {
             shapes.insert((0, k, out, out));
-            if i8 {
+            if i8 || pf_m1_i8() & 1 != 0 {
                 shapes.insert((2, k, out, out));
+            }
+        }
+        for l in &self.layers {
+            for w in [(&l.q_b, I8_QOB), (&l.o_b, I8_QOB), (&l.o_a, I8_OSH), (&l.sh_gate, I8_OSH), (&l.sh_down, I8_OSH)].into_iter().filter(|w| dense_i8(w.0, w.1)) {
+                let m = w.0.m1.as_ref().unwrap();
+                shapes.insert((2, m.k, m.n, m.n));
             }
         }
         let mut rows: std::collections::BTreeSet<usize> = (0..usize::BITS).map(|i| 1usize << i).take_while(|&n| n < pb.sub).collect();
         rows.insert(pb.sub);
+        // (the int8 products' kernels change with the row count more often)
+        let i8_rows: std::collections::BTreeSet<usize> = rows.iter().filter(|&&n| pf_m1_i8() >= 1 && n >= 16 && n < pb.sub).flat_map(|&n| [n / 4 * 5, n / 4 * 6, n / 4 * 7]).collect();
         let (y, ybytes) = if pb.h.bytes > pb.tmp.bytes { (pb.h.ptr, pb.h.bytes) } else { (pb.tmp.ptr, pb.tmp.bytes) };
         let fits = |n: usize, k: usize, out: usize, ldy: usize, eb: usize| n * k * eb <= pb.act16.bytes && out * k * eb <= pb.w16.bytes && n * ldy * 4 <= ybytes;
         let (x, w) = (pb.act16.ptr, pb.w16.ptr);
         let mut done = 0;
-        for &n in &rows {
-            for &(kind, k, out, ldy) in &shapes {
+        for &n in rows.union(&i8_rows) {
+            for &(kind, k, out, ldy) in shapes.iter().filter(|s| s.0 == 2 || rows.contains(&n)) {
                 let eb = if kind == 2 { 1 } else { 2 };
                 if !fits(n, k, out, ldy, eb) || (kind == 2 && (n % 4 != 0 || k % 4 != 0 || out % 4 != 0 || ldy % 4 != 0)) {
                     continue;
@@ -786,7 +916,13 @@ impl GpuModel<'_> {
         g.sync()?;
         // LUMA_PREFILL_GU_PAR: the up product on its own stream, through the second handle
         if let Some(s) = self.gu_stream.as_ref() {
-            for &n in rows.iter().filter(|&&n| fits(n, c.dim, c.inter, c.inter, 2)) {
+            for &n in rows.union(&i8_rows).filter(|&&n| fits(n, c.dim, c.inter, c.inter, 2)) {
+                if pf_m1_i8() & 1 != 0 && n % 4 == 0 {
+                    g.gemm_i8_bg(s, x, w, y, n, c.dim, c.inter, c.inter)?;
+                }
+                if !rows.contains(&n) {
+                    continue;
+                }
                 if ds_pf_fp16_acc() >= 1 {
                     g.gemm_f16h_c16_bg(s, x, w, y, n, c.dim, c.inter, c.inter)?;
                 } else {
@@ -1138,6 +1274,9 @@ impl GpuModel<'_> {
     }
 }
 
+/// distinct rows the CPU's experts of one pass may read (Hybrid::cap): its pinned buffers' size. They hold the experts with
+/// the fewest tokens, about 2,000 rows of a 24K chunk
+const HYBRID_ROWS: usize = 24576;
 /// Hybrid small-turn prefill. With few tokens per expert, prefill streams the experts that are neither
 /// on the GPU nor needed from the file over PCIe (~21 GB/s), with the GPU mostly waiting on the copies. The CPU reads
 /// the arena at ~3x that, so for each layer it takes the arena experts with the fewest tokens until its estimated time
@@ -1162,6 +1301,8 @@ pub(crate) struct Hybrid {
     rows_dev: u64,
     compact: bool,
     max_n: usize,
+    /// the rows x, out and rows hold (HYBRID_ROWS at most): the CPU's experts of a longer pass touch no more
+    cap: usize,
     cpu_bps: f64,
     gpu_bps: f64,
     tok_s: f64,
@@ -1174,14 +1315,16 @@ impl Hybrid {
         let env = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let n = std::env::var("LUMA_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(p_cores().len()).min(p_cores().len());
         let max_n = env("LUMA_HYBRID_MAX", 4096.0) as usize;
-        let out = crate::gpu::HostBuf::new(max_n * dim * 4)?;
+        let cap = max_n.min(HYBRID_ROWS);
+        let out = crate::gpu::HostBuf::new(cap * dim * 4)?;
         let out_dev = out.dev_ptr(g)?;
-        let rows = crate::gpu::HostBuf::new(max_n * 4)?;
+        let rows = crate::gpu::HostBuf::new(cap * 4)?;
         let rows_dev = rows.dev_ptr(g)?;
         Ok(Hybrid {
             // a short spin: the workers park between layers and right after the prefill, before decode's pool needs the cores
             cm: crate::cpu::moe::CpuMoe::new(Pool::new(&p_cores()[..n], std::time::Duration::from_millis(2))),
-            x: crate::gpu::HostBuf::new(max_n * dim * 4)?,
+            x: crate::gpu::HostBuf::new(cap * dim * 4)?,
+            cap,
             out,
             out_dev,
             rows,
@@ -1249,40 +1392,169 @@ fn t16_k2(ty: i32) -> Result<usize> {
     crate::t16::k2(GType::from_id((ty % 2000) as u32)?).ok_or_else(|| anyhow::anyhow!("type {ty} is not T16"))
 }
 
+/// LUMA_PF_M1_I8's bits for the dense matrices: q_b and o_b; o_a and the shared expert
+const I8_QOB: u8 = 2;
+const I8_OSH: u8 = 4;
+/// LUMA_PF_M1_I8 (read once; default 0): prefill's EXL3 mul1 products on int8 tensor cores (kernels/pf_m1_i8.cuh), a sum of
+/// 1: the routed experts, on both GPUs; I8_QOB; I8_OSH. Class A
+pub(crate) fn pf_m1_i8() -> u8 {
+    static M: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_M1_I8").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    *M
+}
+/// Whether LUMA_PF_M1_I8 runs experts of types `gt` (gate, up) and `dt` (down) in int8: both EXL3 mul1 in one layout, of a
+/// shape the int8 kernels' blocks hold
+fn expert_i8(gt: i32, dt: i32, d: usize, inter: usize) -> bool {
+    let m1 = |t: i32| is_t16(t) && t16_dequant_kernel(t).is_ok_and(|k| k == "dequant_m1_f16");
+    pf_m1_i8() & 1 != 0 && m1(gt) && m1(dt) && (gt >= 2000) == (dt >= 2000) && d <= 5120 && inter <= 2304 && d % 128 == 0 && inter % 128 == 0
+}
+/// Whether LUMA_PF_M1_I8's `bit` runs the dense matrix `w` in int8: EXL3 of a type and shape its kernels hold
+fn dense_i8(w: &DMat, bit: u8) -> bool {
+    pf_m1_i8() & bit != 0 && w.m1.as_ref().is_some_and(|m| matches!(m.k2, 10 | 12) && m.k % 128 == 0 && m.k <= 10240 && m.n % 128 == 0)
+}
+/// Where gemm_m1_i8's products go: f32 rows, or q's bf16 rows with the forward RoPE (LUMA_PF_Q_BF16)
+enum DenseOut {
+    F32 { y: u64, ldy: usize },
+    Q { y: u64, ldy: usize, pos: u64, compressed: bool },
+}
+/// One GPU's prefill expert buffers for the int8 passes (LUMA_PF_M1_I8): act16, gg, gu, h16 and go as the f16 passes use them
+struct ExpertI8<'a> {
+    g: &'a Gpu,
+    k: &'a std::collections::HashMap<&'static str, crate::gpu::Kernel>,
+    /// the gather kernel for x's type
+    gather: &'static str,
+    /// the up product's stream beside the gate's, with the events that order them
+    gu: Option<(&'a crate::gpu::BgStream, crate::gpu::Event, crate::gpu::Event)>,
+    act: u64,
+    gg: u64,
+    gup: u64,
+    h: u64,
+    go: u64,
+    sub: usize,
+    d: usize,
+    inter: usize,
+    lim: f32,
+}
+impl ExpertI8<'_> {
+    /// An expert's rows `rows` (`ns`, weights `wts`) of x, its sums added into `out`: weights dequantized to int8 at `w`
+    /// (gate, up, down), as stored at `src`, `tb` the trellis bytes of the gate / up and of the down
+    #[allow(clippy::too_many_arguments)]
+    fn pass(&self, x: u64, rows: u64, wts: u64, out: u64, w: [u64; 3], src: [u64; 3], tb: (u64, u64), ns: usize) -> Result<()> {
+        let (g, k, d, inter) = (self.g, self.k, self.d, self.inter);
+        let p = |a: u64| Arg::P(a);
+        // the int8 rows take half of the f16 ones' place, their scales the other half
+        let (xg, xu) = (self.act, self.act + (self.sub * d * 2) as u64);
+        let (sg, su, sh) = (xg + (self.sub * d) as u64, xu + (self.sub * d) as u64, self.h + (self.sub * inter) as u64);
+        // gemm_i8 takes multiples of 4 rows: the ones past ns multiply what the buffer holds, into rows nobody reads
+        let n4 = ns.next_multiple_of(4);
+        g.launch(k[self.gather], (ns as u32, 1, 1), 640, 0, &[p(x), p(rows), p(xg), p(xu), p(src[0] + tb.0), p(src[1] + tb.0), p(sg), p(su), Arg::I(d as i32)])?;
+        if let Some((s, ev_gx, ev_gu)) = self.gu {
+            g.record(ev_gx, false)?;
+            g.wait_bg(ev_gx, s)?;
+            g.gemm_i8_bg(s, xu, w[1], self.gup, n4, d, inter, inter)?;
+            g.record_bg(ev_gu, s)?;
+            g.gemm_i8(xg, w[0], self.gg, n4, d, inter, inter)?;
+            g.wait(ev_gu, false)?;
+        } else {
+            g.gemm_i8(xg, w[0], self.gg, n4, d, inter, inter)?;
+            g.gemm_i8(xu, w[1], self.gup, n4, d, inter, inter)?;
+        }
+        let svh = 2 * d as u64;
+        g.launch(
+            k["t16_post_gu_pre_i8"],
+            (ns as u32, 1, 1),
+            576,
+            0,
+            &[p(self.gg), p(self.gup), p(sg), p(su), p(src[0] + tb.0 + svh), p(src[1] + tb.0 + svh), p(src[2] + tb.1), p(wts), p(self.h), p(sh), Arg::I(inter as i32), Arg::F(self.lim)],
+        )?;
+        g.gemm_i8(self.h, w[2], self.go, n4, inter, d, d)?;
+        g.launch(k["t16_post_scatter_add_i8"], (((d / 128 * ns) as u32).div_ceil(4), 1, 1), 128, 0, &[p(self.go), p(sh), p(src[2] + tb.1 + 2 * inter as u64), p(rows), p(out), Arg::I(d as i32), Arg::I(ns as i32)])
+    }
+}
 /// the prefill dequant kernel of a T16-family type id: EXL3 mul1's or T16's
 fn t16_dequant_kernel(ty: i32) -> Result<&'static str> {
     Ok(if crate::t16::mul1(GType::from_id((ty % 2000) as u32)?) { "dequant_m1_f16" } else { "dequant_t16_f16" })
 }
 
 impl GpuModel<'_> {
-    /// Enqueue GPU1's experts for this layer (x is already on its way: ship_x_gpu1); returns without waiting: prefill_moe
-    /// makes GPU0's stream wait for each pass of the output.
-    fn prefill_moe_gpu1(
-        &self,
-        li: usize,
-        n: usize,
-        pb_sub: usize,
-        spans: &[(usize, usize, usize)],
-        stream_spans: &[(usize, usize, usize)],
-        all_rows: &[i32],
-        all_w: &[f32],
-    ) -> Result<()> {
+    /// The rows of each of GPU1's batches for a pass of `n` expert rows: all of them where `gp.batch` holds them, else whole
+    /// passes of `sub` up to two thirds of it (the first batch starts, and the last one after the attention ends, sooner)
+    fn g1_batch(&self, n: usize) -> usize {
+        let gp = self.g1p.as_ref().unwrap();
+        if n <= gp.batch { gp.batch } else { n.div_ceil(n.div_ceil(gp.batch * 2 / 3)).next_multiple_of(gp.sub).min(gp.batch) }
+    }
+
+    /// Enqueue GPU1's experts of layer `li` for batch `b` of the pass's `n` rows (`rows` a batch; x is on its way: ship_x_gpu1)
+    /// and return without waiting: moe_tail makes GPU0's side stream wait for each pass of the output. `sel` / `wts` are the
+    /// pass's routing, valid for this batch's rows. GPU1 runs its resident experts, then the arena experts `streams`.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu1_rows(&self, li: usize, n: usize, b: usize, rows: usize, pb_sub: usize, sel: &[i32], wts: &[f32], streams: &[usize]) -> Result<()> {
+        let c = &self.m.cfg;
+        let k = c.top_k;
+        let (g1, gp, s1) = (self.g1.as_ref().unwrap(), self.g1p.as_ref().unwrap(), self.exp1.as_ref().unwrap());
+        let lo = b * rows;
+        let nb = rows.min(n - lo);
+        if b >= 2 {
+            // (the first two went up during the attention passes; this one's slot is batch b - 2's, enqueued by now)
+            self.x_to_gpu1(lo, nb, rows)?;
+        }
+        // grouped by expert, rows ascending: the counts, then each expert's place
+        const NONE: usize = usize::MAX;
+        let sel = &sel[lo * k..(lo + nb) * k];
+        let mut at = vec![NONE; c.n_experts];
+        let order: Vec<usize> = (0..c.n_experts).filter(|&e| s1.has(li, e)).chain(streams.iter().copied()).collect();
+        for (i, &e) in order.iter().enumerate() {
+            at[e] = i;
+        }
+        let mut cnt = vec![0usize; order.len()];
+        for &e in sel {
+            if at[e as usize] != NONE {
+                cnt[at[e as usize]] += 1;
+            }
+        }
+        let mut off: Vec<usize> = cnt.iter().scan(lo * k, |s, &n| Some(std::mem::replace(s, *s + n))).collect();
+        let span = |i: usize| (cnt[i] > 0).then(|| (order[i], off[i], cnt[i]));
+        let nres = order.len() - streams.len();
+        let (spans, stream_spans): (Vec<_>, Vec<_>) = ((0..nres).filter_map(span).collect(), (nres..order.len()).filter_map(span).collect());
+        // rows and weights through pinned memory: no host sync (the previous layer's copies out of this batch's part of
+        // idx_host are done: GPU0's rows of this layer came after its sums of that one)
+        let half = gp.idx_host.bytes / 8;
+        let ih = unsafe { std::slice::from_raw_parts_mut(gp.idx_host.host_ptr() as *mut i32, 2 * half) };
+        for (j, (&e, &w)) in sel.iter().zip(&wts[lo * k..(lo + nb) * k]).enumerate() {
+            let i = at[e as usize];
+            if i != NONE {
+                ih[off[i]] = (j / k) as i32;
+                ih[half + off[i]] = w.to_bits() as i32;
+                off[i] += 1;
+            }
+        }
+        let (i0, total) = (lo * k, cnt.iter().sum::<usize>());
+        g1.bind();
+        if total > 0 {
+            g1.htod(gp.rows.ptr + (i0 * 4) as u64, &ih[i0..i0 + total])?;
+            g1.htod(gp.wrow.ptr + (i0 * 4) as u64, &ih[half + i0..half + i0 + total])?;
+        }
+        self.gpu1_batch(li, lo, nb, (gp.slot.get() + b) % gp.slots, pb_sub, &spans, &stream_spans)?;
+        if lo + nb == n {
+            gp.slot.set((gp.slot.get() + b + 1) % gp.slots);
+            if let Some(e) = &gp.ev {
+                g1.record(e[3], false)?;
+            }
+        }
+        self.g.bind();
+        Ok(())
+    }
+
+    /// GPU1's experts of layer `li` on the chunk rows lo..lo + n, in slot `slot` of gp.x16; their sum to the host
+    #[allow(clippy::too_many_arguments)]
+    fn gpu1_batch(&self, li: usize, lo: usize, n: usize, slot: usize, pb_sub: usize, spans: &[(usize, usize, usize)], stream_spans: &[(usize, usize, usize)]) -> Result<()> {
         let c = &self.m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let (g1, gp, s1) = (self.g1.as_ref().unwrap(), self.g1p.as_ref().unwrap(), self.exp1.as_ref().unwrap());
         let ml = &self.m.layers[li];
-        // rows and weights through pinned memory: no host sync (the previous layer's copies out of idx_host
-        // are done: GPU0 waited for GPU1's output before this layer's routing was downloaded)
-        let nk = all_rows.len();
-        let ih = unsafe { std::slice::from_raw_parts_mut(gp.idx_host.host_ptr() as *mut i32, 2 * nk) };
-        ih[..nk].copy_from_slice(all_rows);
-        for (o, w) in ih[nk..].iter_mut().zip(all_w) {
-            *o = w.to_bits() as i32;
-        }
-        g1.htod(gp.rows.ptr, &ih[..nk])?;
-        g1.htod(gp.wrow.ptr, &ih[nk..])?;
+        let x16 = gp.x16.ptr + (slot * gp.batch * d * 2) as u64;
+        g1.wait(gp.ev_in[slot], false)?;
         g1.memset(gp.out.ptr, n * d * 4)?;
-        if let Some(e) = &gp.ev {
+        if let Some(e) = gp.ev.as_ref().filter(|_| lo == 0) {
             g1.record(e[1], false)?;
         }
         static PF_MOE_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_MOE_FUSE").is_ok_and(|v| v == "0"));
@@ -1349,19 +1621,21 @@ impl GpuModel<'_> {
             let b = i % 2;
             let slot = gp.w16.ptr + b as u64 * 3 * msz;
             g1.wait(gp.ev_wfree[b], true)?;
-            let dq3_ok = pf_moe_sched()
-                && t16g
-                && t16d
-                && (gt >= 2000) == (dt >= 2000)
-                && t16_dequant_kernel(gt)? == "dequant_m1_f16"
-                && t16_dequant_kernel(dt)? == "dequant_m1_f16";
+            let i8e = expert_i8(gt, dt, d, inter);
+            let dq3_ok = i8e
+                || pf_moe_sched()
+                    && t16g
+                    && t16d
+                    && (gt >= 2000) == (dt >= 2000)
+                    && t16_dequant_kernel(gt)? == "dequant_m1_f16"
+                    && t16_dequant_kernel(dt)? == "dequant_m1_f16";
             if dq3_ok {
                 let gx = d.div_ceil(512);
                 let ng = gx * (inter / 16);
                 let dx = inter.div_ceil(512);
                 let blocks = (2 * ng + dx * (d / 16)) as u32;
                 g1.launch_side(
-                    gp.k["dequant_m1_f16_3"],
+                    gp.k[if i8e { "dequant_m1_i8_3" } else { "dequant_m1_f16_3" }],
                     (blocks, 1, 1),
                     512,
                     0,
@@ -1390,11 +1664,17 @@ impl GpuModel<'_> {
                 let ns = gp.sub.min(nt - s0);
                 let rows_p = gp.rows.ptr + ((off + s0) * 4) as u64;
                 let w_p = gp.wrow.ptr + ((off + s0) * 4) as u64;
+                if i8e {
+                    let gu = gp.gu_stream.as_ref().map(|s| (s, gp.ev_gx, gp.ev_gu));
+                    let e = ExpertI8 { g: g1, k: &gp.k, gather: "gather_h_t16_pre2_i8", gu, act: gp.act16.ptr, gg: gp.gg.ptr, gup: gp.gu.ptr, h: gp.h16.ptr, go: gp.go.ptr, sub: gp.sub, d, inter, lim: c.swiglu_limit };
+                    e.pass(x16, rows_p, w_p, gp.out.ptr, [slot, slot + msz, slot + 2 * msz], [wg, wu, wd], (tbg, tbd), ns)?;
+                    continue;
+                }
                 static G1_PF_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_G1_PF_FUSE").is_ok_and(|v| v == "0"));
                 let g1_f16 = g1_pf_fp16_acc() && *G1_PF_FUSE && pf_moe_fuse && t16g && t16d;
                 if *G1_PF_FUSE && pf_moe_fuse && t16g {
                     let act_u = gp.act16.ptr + (gp.sub * d * 2) as u64;
-                    g1.launch(gp.k["gather_h_t16_pre2"], wgrid(d, ns), 128, 0, &[Arg::P(gp.x16.ptr), Arg::P(rows_p), Arg::P(gp.act16.ptr), Arg::P(act_u), Arg::P(wg + tbg), Arg::P(wu + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
+                    g1.launch(gp.k["gather_h_t16_pre2"], wgrid(d, ns), 128, 0, &[Arg::P(x16), Arg::P(rows_p), Arg::P(gp.act16.ptr), Arg::P(act_u), Arg::P(wg + tbg), Arg::P(wu + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
                     if let Some(gs) = gp.gu_stream.as_ref() {
                         g1.record(gp.ev_gx, false)?;
                         g1.wait_bg(gp.ev_gx, gs)?;
@@ -1418,7 +1698,7 @@ impl GpuModel<'_> {
                         g1.gemm_f16(act_u, slot + msz, gp.gu.ptr, ns, d, inter, inter)?;
                     }
                 } else {
-                    g1.launch(gp.k["gather_h"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(gp.x16.ptr), Arg::P(rows_p), Arg::P(gp.gx16.ptr), Arg::I(d as i32)])?;
+                    g1.launch(gp.k["gather_h"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(x16), Arg::P(rows_p), Arg::P(gp.gx16.ptr), Arg::I(d as i32)])?;
                     if t16g {
                         g1.launch(gp.k["t16_pre"], wgrid(d, ns), 128, 0, &[Arg::P(gp.gx16.ptr), Arg::P(gp.act16.ptr), Arg::P(wg + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
                         g1.gemm_f16(gp.act16.ptr, slot, gp.gg.ptr, ns, d, inter, inter)?;
@@ -1473,84 +1753,145 @@ impl GpuModel<'_> {
         let has_ffn_abl = self.ablate.get(li).and_then(|s| s[ABL_FFN].as_ref()).filter(|_| self.ablate_on).is_some();
         let use_g1_bf16 = g1_out_bf16() && pf_tail_dma() && !has_ffn_abl;
         if use_g1_bf16 {
-            g1.launch(gp.k["store_bf16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(gp.out.ptr), Arg::P(gp.x16.ptr), Arg::I((n * d) as i32)])?;
-            let oh = unsafe { std::slice::from_raw_parts_mut(gp.out_host.host_ptr() as *mut u16, n * d) };
+            g1.launch(gp.k["store_bf16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(gp.out.ptr), Arg::P(x16), Arg::I((n * d) as i32)])?;
+            g1.record(gp.ev_sum[slot], false)?;
+            g1.wait_bg(gp.ev_sum[slot], &gp.xout)?;
+            let oh = unsafe { std::slice::from_raw_parts_mut((gp.out_host.host_ptr() as *mut u16).add(lo * d), n * d) };
             for (i, s0) in (0..n).step_by(pb_sub).enumerate() {
                 let nr = pb_sub.min(n - s0) * d;
-                g1.dtoh(&mut oh[s0 * d..s0 * d + nr], gp.x16.ptr + (s0 * d * 2) as u64)?;
-                g1.record(gp.ev_out[i], false)?;
+                g1.dtoh_bg(&gp.xout, &mut oh[s0 * d..s0 * d + nr], x16 + (s0 * d * 2) as u64)?;
+                g1.record_bg(gp.ev_out[lo / pb_sub + i], &gp.xout)?;
             }
+            g1.record_bg(gp.ev_free[slot], &gp.xout)?;
         } else {
-            let oh = unsafe { std::slice::from_raw_parts_mut(gp.out_host.host_ptr() as *mut f32, n * d) };
+            let oh = unsafe { std::slice::from_raw_parts_mut((gp.out_host.host_ptr() as *mut f32).add(lo * d), n * d) };
             for (i, s0) in (0..n).step_by(pb_sub).enumerate() {
                 let nr = pb_sub.min(n - s0) * d;
                 g1.dtoh(&mut oh[s0 * d..s0 * d + nr], gp.out.ptr + (s0 * d * 4) as u64)?;
-                g1.record(gp.ev_out[i], false)?;
+                g1.record(gp.ev_out[lo / pb_sub + i], false)?;
             }
+            g1.record(gp.ev_free[slot], false)?;
         }
-        if let Some(e) = &gp.ev {
-            g1.record(e[3], false)?;
-        }
-        self.g.bind();
         Ok(())
     }
 
-    /// x rows s0..s0 + ns (f32 at `xs`) to GPU1 as f16 for its experts, during the router / shared-expert
-    /// pass: f16 into GPU0's gx16 (free until the routed experts), copied out on the side stream into pinned memory,
-    /// uploaded by GPU1's stream once that copy is done. No host sync; the main stream only waits for the side
-    /// stream's previous copy out of gx16.
-    fn ship_x_gpu1(&self, pb: &PrefillBufs, xs: u64, s0: usize, ns: usize) -> Result<()> {
+    /// The FFN input rows s0..s0 + ns (at `xs`) of a pass of `n` to GPU1 as f16 for its experts, `rows` a batch (`g1_batch`):
+    /// right after the attention pass that wrote them (LUMA_PF_SHIP_OVERLAP), else before the router. f16 into GPU0's gx16
+    /// (free until the routed experts) and copied out to pinned memory on a stream of their own, strictly in order, so
+    /// GPU0's main stream does not wait; the first two batches then go up on GPU1.
+    fn ship_x_gpu1(&self, pb: &PrefillBufs, xs: u64, n: usize, rows: usize, s0: usize, ns: usize) -> Result<()> {
         let d = self.m.cfg.dim;
-        let (g1, gp) = (self.g1.as_ref().unwrap(), self.g1p.as_ref().unwrap());
+        let gp = self.g1p.as_ref().unwrap();
         let xh = unsafe { std::slice::from_raw_parts_mut((gp.x_host.host_ptr() as *mut u16).add(s0 * d), ns * d) };
         let g = &self.g;
-        g.wait(gp.ev_xout, false)?;
-        g.launch(self.k["to_f16"], (((ns * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(pb.gx16.ptr), Arg::I((ns * d) as i32)])?;
         g.record(gp.ev_x16, false)?;
-        g.wait(gp.ev_x16, true)?;
-        g.dtoh_side(xh, pb.gx16.ptr)?;
-        g.record(gp.ev_xout, true)?;
-        g1.bind();
+        g.wait_bg(gp.ev_x16, &gp.ship)?;
         if s0 == 0 {
-            if let Some(e) = &gp.ev {
-                g1.record(e[0], false)?;
+            // GPU1 has read the previous layer's rows out of x_host
+            for ev in &gp.ev_up {
+                g.wait_bg(*ev, &gp.ship)?;
             }
         }
-        g1.wait(gp.ev_xout, false)?;
-        g1.htod(gp.x16.ptr + (s0 * d * 2) as u64, xh)?;
-        g1.record(gp.ev_xin_done, false)?;
+        g.launch_bg(&gp.ship, self.k[pb.xk("to_f16", "to_f16_xb")], (((ns * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(pb.gx16.ptr), Arg::I((ns * d) as i32)])?;
+        g.dtoh_bg(&gp.ship, xh, pb.gx16.ptr)?;
+        g.record_bg(gp.ev_xout, &gp.ship)?;
+        debug_assert!(s0 + ns <= n && s0 / rows == (s0 + ns - 1) / rows);
+        if s0 / rows < 2 {
+            self.x_to_gpu1(s0, ns, rows)?;
+        }
         g.bind();
         Ok(())
     }
 
-    /// [DS-P44] Async side-stream variant of `ship_x_gpu1` invoked right after each attention pass's `attn_tail_fused`:
-    /// runs `to_f16` + `dtoh_side` strictly FIFO on GPU0's side stream (zero stall on GPU0's main stream), then queues
-    /// GPU1's `htod` while attention continues on GPU0. `ev_xin_done` ensures the previous layer's GPU1 `htod` finished
-    /// reading `gp.x_host` before `s0 == 0` overwrites it.
-    fn ship_x_gpu1_async(&self, pb: &PrefillBufs, xs: u64, s0: usize, ns: usize) -> Result<()> {
+    /// GPU1's upload of the shipped rows s0..s0 + ns (of one batch of `rows`) into their batch's slot, once GPU0 has copied
+    /// them out and the slot's last sum is on the host
+    fn x_to_gpu1(&self, s0: usize, ns: usize, rows: usize) -> Result<()> {
         let d = self.m.cfg.dim;
         let (g1, gp) = (self.g1.as_ref().unwrap(), self.g1p.as_ref().unwrap());
-        let xh = unsafe { std::slice::from_raw_parts_mut((gp.x_host.host_ptr() as *mut u16).add(s0 * d), ns * d) };
-        let g = &self.g;
-        g.record(gp.ev_x16, false)?;
-        g.wait(gp.ev_x16, true)?;
-        if s0 == 0 {
-            g.wait(gp.ev_xin_done, true)?;
-        }
-        g.launch_side(self.k["to_f16"], (((ns * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(pb.gx16.ptr), Arg::I((ns * d) as i32)])?;
-        g.dtoh_side(xh, pb.gx16.ptr)?;
-        g.record(gp.ev_xout, true)?;
+        let xh = unsafe { std::slice::from_raw_parts((gp.x_host.host_ptr() as *const u16).add(s0 * d), ns * d) };
+        let b = s0 / rows;
+        let slot = (gp.slot.get() + b) % gp.slots;
         g1.bind();
         if s0 == 0 {
             if let Some(e) = &gp.ev {
-                g1.record(e[0], false)?;
+                g1.record_bg(e[0], &gp.xin)?;
             }
         }
-        g1.wait(gp.ev_xout, false)?;
-        g1.htod(gp.x16.ptr + (s0 * d * 2) as u64, xh)?;
-        g1.record(gp.ev_xin_done, false)?;
-        g.bind();
+        if s0 % rows == 0 {
+            g1.wait_bg(gp.ev_free[slot], &gp.xin)?;
+        }
+        g1.wait_bg(gp.ev_xout, &gp.xin)?;
+        g1.htod_bg(&gp.xin, gp.x16.ptr + ((slot * gp.batch + s0 % rows) * d * 2) as u64, xh)?;
+        g1.record_bg(gp.ev_in[slot], &gp.xin)?;
+        g1.record_bg(gp.ev_up[b], &gp.xin)
+    }
+
+    /// The router over expert rows s0..s0 + ns of layer `li`'s pass (chunk rows from r0 on): picks and weights into pb.sel / wts
+    fn route_rows(&self, pb: &PrefillBufs, li: usize, r0: usize, s0: usize, ns: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (d, l) = (c.dim, &self.layers[li]);
+        let xs = pb.x_row(r0 + s0, d);
+        // inputs are bf16-rounded, so bf16 x bf16 with f32 accumulation is exact
+        let xb = if pb.narrow {
+            xs
+        } else {
+            self.g.launch(self.k["to_bf16"], (((ns * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(pb.act16.ptr), Arg::I((ns * d) as i32)])?;
+            pb.act16.ptr
+        };
+        self.g.gemm_bf16(xb, l.gate_w.buf.ptr, pb.tmp.ptr, ns, d, c.n_experts, c.n_experts)?;
+        let topk = |bias: u64, lg: usize, at: usize, rows: usize| {
+            let (lg, k4) = ((lg * c.n_experts * 4) as u64, (at * c.top_k * 4) as u64);
+            self.g.launch(self.k["router_topk"], (rows as u32, 1, 1), 32, 0, &[Arg::P(pb.tmp.ptr + lg), Arg::P(bias), Arg::P(pb.sel.ptr + k4), Arg::P(pb.wts.ptr + k4), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])
+        };
+        topk(l.gate_bias.ptr, 0, s0, ns)?;
+        // tokens inside an image span select with the vision bias (model.py Gate: bias_vl)
+        if let Some(bvl) = &l.gate_bias_vl {
+            for &(lo, hi) in &self.img_rows {
+                let (a, b) = (lo.max(r0 + s0), hi.min(r0 + s0 + ns));
+                if a < b {
+                    topk(bvl.ptr, a - r0 - s0, a - r0, b - a)?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// The routing's pinned host copy (sel, wts) and its event, kept across layers; grown here to `k` values, only at a
+    /// prompt's first layer, when the buffers' size changes with the prefill buffers
+    fn route_host_for(&mut self, pb: &PrefillBufs, k: usize) -> Result<()> {
+        if self.route_host.as_ref().is_none_or(|r| r.0.bytes < k * 4) {
+            if let Some((_, _, e)) = self.route_host.as_ref() {
+                self.g.sync()?; // nothing copies into or out of the old buffers any more
+                e.destroy();
+                self.route_host = None;
+            }
+            let cap = (k * 4).max(pb.tmax * self.m.cfg.top_k * 4);
+            self.route_host = Some((crate::gpu::HostBuf::new(cap)?, crate::gpu::HostBuf::new(cap)?, self.g.event()?));
+        }
+        Ok(())
+    }
+
+    /// The routing of rows lo..hi copied to its pinned host buffers, `ev` recorded behind it
+    fn route_to_host(&self, pb: &PrefillBufs, lo: usize, hi: usize, ev: crate::gpu::Event) -> Result<()> {
+        let k = self.m.cfg.top_k;
+        let (s, w, _) = self.route_host.as_ref().expect("route_host_for");
+        // SAFETY: at least hi * k values each (route_host_for), written by these copies and read after the event
+        let (sh, wh) = unsafe { (std::slice::from_raw_parts_mut((s.host_ptr() as *mut i32).add(lo * k), (hi - lo) * k), std::slice::from_raw_parts_mut((w.host_ptr() as *mut f32).add(lo * k), (hi - lo) * k)) };
+        let off = (lo * k * 4) as u64;
+        self.g.dtoh(sh, pb.sel.ptr + off)?;
+        self.g.dtoh(wh, pb.wts.ptr + off)?;
+        self.g.record(ev, false)
+    }
+
+    /// LUMA_PF_G1_EARLY: the arena experts GPU1 streams for layer `li`: the hottest of the ranking on neither GPU
+    /// (LUMA_PF_G1_STREAMS), known before the layer is routed, so `prestage` leaves them out
+    fn g1_streams(&self, li: usize) -> Vec<usize> {
+        let (Some(arena), Some(s1)) = (self.arena, self.exp1.as_ref()) else { return vec![] };
+        if !g1_stream_on() || self.g1p.as_ref().is_none_or(|gp| gp.g1_stage.is_none()) {
+            return vec![];
+        }
+        let order = self.pre_order.get(li).map_or(&[][..], |v| &v[..]);
+        order.iter().copied().filter(|&e| !s1.has(li, e) && self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_none() && arena.get(li, e).is_some()).take(pf_g1_streams()).collect()
     }
 
     /// out f16 [rows][cols] (on GPU1's side stream) = a GPU1-resident expert matrix of type `ty`: the IQ
@@ -1680,6 +2021,68 @@ impl GpuModel<'_> {
         let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
         g.launch(self.k[pack_k], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
         self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.act16.ptr, w16, y, ldy, base + tb + 2 * k as u64, n, k, nn, true)
+    }
+
+    /// Dequantize an EXL3 dense matrix (batch entry `idx`) to int8 codes at `dst`
+    fn dequant_dmat_i8(&self, w: &DMat, idx: usize, dst: u64) -> Result<()> {
+        let m1 = w.m1.as_ref().unwrap();
+        let base = w.buf.ptr + (idx * m1.stride()) as u64;
+        let kn = if m1.k2 == 12 { "dequant_m1x_i8_opt" } else { "dequant_m1x_i8" };
+        self.g.launch(self.k[kn], ((m1.k as u32).div_ceil(512), (m1.n / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(dst), Arg::I(m1.n as i32), Arg::I(m1.k as i32)])
+    }
+
+    /// As `dequant_dmat_f16`, or to int8 codes where `dense_i8` runs the matrix in int8
+    fn dequant_dmat(&self, w: &DMat, idx: usize, dst: u64, bit: u8) -> Result<()> {
+        if dense_i8(w, bit) { self.dequant_dmat_i8(w, idx, dst) } else { self.dequant_dmat_f16(w, idx, dst) }
+    }
+
+    /// LUMA_PF_M1_I8: x[n][ldx] times the EXL3 dense matrix `idx` of w's batch on the int8 tensor cores: `w8` its int8 codes
+    /// (dequant_dmat_i8; None: dequantized into pb.w16 here), `pack` the kernel that makes x int8 (its rounding and type).
+    /// The int32 products pass through pb.tmp in slices of rows that stay in L2.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_m1_i8(&self, pb: &PrefillBufs, w: &DMat, idx: usize, w8: Option<u64>, pack: &str, x: u64, ldx: usize, out: DenseOut, n: usize) -> Result<()> {
+        let g = &self.g;
+        let m1 = w.m1.as_ref().unwrap();
+        let (k, nn) = (m1.k, m1.n);
+        let base = w.buf.ptr + (idx * m1.stride()) as u64;
+        let suh = base + crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
+        let svh = suh + 2 * k as u64;
+        let w8 = match w8 {
+            Some(p) => p,
+            None => {
+                self.dequant_dmat_i8(w, idx, pb.w16.ptr)?;
+                pb.w16.ptr
+            }
+        };
+        let (xq, sc) = (pb.act16.ptr, pb.act16.ptr + (pb.sub * k) as u64);
+        let warps = [1, 2, 4].map(|t| (k / 128).div_ceil(t)).into_iter().find(|&w| w <= 20).unwrap();
+        g.launch(self.k[pack], (n as u32, 1, 1), 32 * warps as u32, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(xq), Arg::P(suh), Arg::P(sc), Arg::I(k as i32)])?;
+        const SLICE: usize = 72 << 20;
+        let rows = (SLICE.min(pb.tmp.bytes) / (nn * 4)).max(4);
+        let rows = 1usize << rows.ilog2();
+        for r0 in (0..n).step_by(rows) {
+            let nr = rows.min(n - r0);
+            // (gemm_i8 takes multiples of 4 rows: those past n multiply what act16 holds, and nobody reads them)
+            g.gemm_i8(xq + (r0 * k) as u64, w8, pb.tmp.ptr, nr.next_multiple_of(4), k, nn, nn)?;
+            let grid = (((nn / 128 * nr) as u32).div_ceil(4), 1, 1);
+            let scr = sc + (r0 * 4) as u64;
+            match out {
+                DenseOut::F32 { y, ldy } => {
+                    g.launch(self.k["t16_post_ld_i8_v4"], grid, 128, 0, &[Arg::P(pb.tmp.ptr), Arg::P(scr), Arg::P(y + (r0 * ldy * 4) as u64), Arg::I(ldy as i32), Arg::P(svh), Arg::I(nn as i32), Arg::I(nr as i32)])?;
+                }
+                DenseOut::Q { y, ldy, pos, compressed } => {
+                    let (f, c) = (if compressed { &self.freqs.1 } else { &self.freqs.0 }, &self.m.cfg);
+                    g.launch(
+                        self.k["q_post_rope_i8"],
+                        grid,
+                        128,
+                        0,
+                        &[Arg::P(pb.tmp.ptr), Arg::P(scr), Arg::I(nn as i32), Arg::P(svh), Arg::P(f.ptr), Arg::P(pos + (r0 * 4) as u64), Arg::P(y + (r0 * ldy * 2) as u64), Arg::I(nr as i32), Arg::I(nn as i32), Arg::I(ldy as i32), Arg::I(c.head_dim as i32), Arg::I(c.rope_dim as i32)],
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Dequantize one DMat (or batch entry `idx` of an EXL3 dense batch) to F16 at `dst`.
@@ -1845,10 +2248,10 @@ impl GpuModel<'_> {
         self.dequant_dmat_f16(&l.kv, 0, kv)?;
         if need_full {
             self.dequant_dmat_f16(&l.q_a, 0, q_a)?;
-            self.dequant_dmat_f16(&l.q_b, 0, q_b)?;
-            self.dequant_dmat_f16(&l.o_b, 0, o_b)?;
+            self.dequant_dmat(&l.q_b, 0, q_b, I8_QOB)?;
+            self.dequant_dmat(&l.o_b, 0, o_b, I8_QOB)?;
             for (gi, &p) in o_a.iter().enumerate() {
-                self.dequant_dmat_f16(&l.o_a, gi, p)?;
+                self.dequant_dmat(&l.o_a, gi, p, I8_OSH)?;
             }
         }
         if comp_kv != 0 {
@@ -1944,7 +2347,7 @@ impl GpuModel<'_> {
         } else if *ONE {
             self.g.launch(self.k["hc_dots_t"], (1, n as u32, 1), 256, 0, &args[..5])?;
         } else {
-            self.g.launch(self.k["hc_dots_t12m12"], (2, (n as u32).div_ceil(12), 1), 256, 0, &args)?;
+            self.g.launch(self.hk("hc_dots_t12m12", "hc_dots_t12m12_hb"), (2, (n as u32).div_ceil(12), 1), 256, 0, &args)?;
         }
         self.g.launch(self.k["hc_finish_w"], ((n as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(n as i32)])
     }
@@ -2032,59 +2435,19 @@ impl GpuModel<'_> {
             if let Some(old) = self.chunk_in.as_ref() {
                 g.event_sync(old.ev)?;
                 old.ev.destroy();
+                old.ev_emb.iter().for_each(|e| e.destroy());
                 self.chunk_in = None;
             }
-            self.chunk_in = Some(ChunkIn::new(g, tn.max(pb.tmax), d, w)?);
+            self.chunk_in = Some(ChunkIn::new(g, tn.max(pb.tmax), d)?);
         }
         // the pinned buffers stay the model's (an error below cannot free them under a DMA); this chunk writes them only
         // here, after their previous copies are done
-        let cin = if pinned { self.chunk_in.as_ref().map(|x| (x.pos.host_ptr(), x.widx.host_ptr(), x.emb.host_ptr(), x.pre.host_ptr(), x.ev)) } else { None };
+        let cin = if pinned { self.chunk_in.as_ref().map(|x| (x.emb.host_ptr(), x.emb.bytes, x.ev, x.ev_emb)) } else { None };
         if let Some(x) = cin {
-            g.event_sync(x.4)?;
+            g.event_sync(x.2)?;
         }
-        // the unpinned path's buffers (initialized there only)
-        let (mut own_pos, mut own_widx, mut own_emb, mut own_pre): (Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>);
-        let (posv, widx, ebuf, pre): (&mut [i32], &mut [i32], &mut [f32], &mut [f32]) = match cin {
-            // SAFETY: pinned buffers of at least tn tokens' rows (ChunkIn::new), used by nothing else until the event
-            Some((pp, wp, ep, fp, _)) => unsafe {
-                (
-                    std::slice::from_raw_parts_mut(pp as *mut i32, tn),
-                    std::slice::from_raw_parts_mut(wp as *mut i32, tn * w),
-                    std::slice::from_raw_parts_mut(ep as *mut f32, tn * d),
-                    std::slice::from_raw_parts_mut(fp as *mut f32, tn * 24),
-                )
-            },
-            None => {
-                (own_pos, own_widx, own_emb, own_pre) = (vec![0i32; tn], vec![0i32; tn * w], vec![0f32; tn * d], vec![0f32; tn * 24]);
-                (&mut own_pos[..], &mut own_widx[..], &mut own_emb[..], &mut own_pre[..])
-            }
-        };
-        // ---- per-chunk host tables: positions, window rows (ring slot or W + chunk row)
-        for (t, p) in posv.iter_mut().enumerate() {
-            *p = (p0 + t) as i32;
-        }
-        if pinned {
-            g.htod(pb.pos.ptr, posv)?;
-        } else {
-            g.htod_sync(pb.pos.ptr, posv)?;
-        }
-        widx.fill(-1);
-        for t in 0..tn {
-            let p = p0 + t;
-            for i in 0..w {
-                let q = p as i64 - (w as i64 - 1) + i as i64;
-                if q < 0 {
-                    continue;
-                }
-                let q = q as usize;
-                widx[t * w + i] = if q >= p0 { (w + q - p0) as i32 } else { (q % w) as i32 };
-            }
-        }
-        if pinned {
-            g.htod(pb.winidx.ptr, widx)?;
-        } else {
-            g.htod_sync(pb.winidx.ptr, widx)?;
-        }
+        // ---- the chunk's tables, made on the GPU: positions, window rows (ring slot or W + chunk row), the first hc mix
+        g.launch(self.k["prefill_tables"], (((tn * w.max(24)) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.pos.ptr), Arg::P(pb.winidx.ptr), Arg::P(pb.mix_f.ptr), Arg::I(p0 as i32), Arg::I(tn as i32), Arg::I(w as i32)])?;
         // ---- image rows of this chunk (chunk-local ranges), embedding + engram history
         self.img_rows.clear();
         for (start, rows) in &self.images {
@@ -2131,45 +2494,91 @@ impl GpuModel<'_> {
             }
             *erows = Some(cur);
         }
+        // LUMA_PF_H_BF16: this chunk's h as bf16 (no image in the prompt)
+        self.pf_hb = self.embed_bf16 && self.images.is_empty();
+        anyhow::ensure!(!pb.narrow || (self.pf_hb && self.verify_t == 0), "prefill: bf16 rows need a text prompt and a bf16 embedding table");
+        anyhow::ensure!(tn * hc * d * self.h_elem() <= pb.h.bytes, "prefill: {tn} rows of {}-byte hc streams exceed the buffer", self.h_elem());
+        let g = &self.g;
         // embedding rows ([tn][dim], decoded on threads; image positions take their span row instead) into
         // pb.x (free until layer 0's hc_pre), broadcast to the hc streams of h on the GPU: the same values as building
         // [tn][hc][dim] on the host, without a host buffer hc times the size
-        {
-            let src: Vec<Option<&[f32]>> = (0..tn).map(|t| self.image_row(p0 + t)).collect();
-            let per = tn.div_ceil(16).max(64);
-            // on reader_pool's persistent threads (idle before layer 0), not 16 new ones per chunk
-            let parts: Vec<std::sync::Mutex<&mut [f32]>> = ebuf.chunks_mut(per * d).map(std::sync::Mutex::new).collect();
+        // f32 rows on the GPU: x, or the MoE sums' buffer where x holds bf16 (both free until layer 0)
+        let dst = if pb.narrow { pb.a.ptr } else { pb.x.ptr };
+        let raw = tn * 4 + emb.len() * d * 2; // each token's place among the distinct ones, those tokens' f16 rows
+        if let Some(x) = cin.filter(|x| m.embed.ty == GType::F16 && self.img_rows.is_empty() && raw <= x.1) {
+            // a text prompt's f16 table: each distinct token's row as it is stored, expanded on the GPU to the same values
+            let mut at = vec![0i32; m.embed.rows];
+            emb.iter().enumerate().for_each(|(i, &r)| at[r as usize] = i as i32);
+            // SAFETY: the pinned rows, `raw` bytes of them (above), used by nothing else until the event
+            let (idx, rows) = unsafe { (std::slice::from_raw_parts_mut(x.0 as *mut i32, tn), std::slice::from_raw_parts_mut((x.0 as *mut u8).add(tn * 4), emb.len() * d * 2)) };
+            idx.iter_mut().zip(tokens).for_each(|(i, &t)| *i = at[t as usize]);
+            let per = emb.len().div_ceil(16).max(64);
+            let parts: Vec<std::sync::Mutex<&mut [u8]>> = rows.chunks_mut(per * d * 2).map(std::sync::Mutex::new).collect();
             reader_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
                 for ci in (ctx.id..parts.len()).step_by(ctx.n) {
-                    let mut ch = parts[ci].lock().unwrap();
-                    for (j, e) in ch.chunks_mut(d).enumerate() {
-                        let t = ci * per + j;
-                        match src[t] {
-                            Some(r) => e.copy_from_slice(r),
-                            None => m.embed.dequant(tokens[t] as usize, e),
-                        }
-                    }
+                    parts[ci].lock().unwrap().chunks_mut(d * 2).zip(&emb[ci * per..]).for_each(|(o, &r)| o.copy_from_slice(m.embed.row(r as usize)));
                 }
             });
-            drop(parts);
-            if pinned {
-                g.htod(pb.x.ptr, ebuf)?;
-            } else {
-                g.htod_sync(pb.x.ptr, ebuf)?;
-            }
-            g.launch(self.k["hc_bcast"], ((d as u32).div_ceil(256), tn as u32, 1), 256, 0, &[Arg::P(pb.x.ptr), Arg::P(pb.h.ptr), Arg::I(d as i32), Arg::I(hc as i32)])?;
-        }
-        pre.fill(0.0);
-        for t in 0..tn {
-            pre[t * 24] = 1.0;
-        }
-        if pinned {
-            g.htod(pb.mix_f.ptr, pre)?;
+            g.htod(dst, unsafe { std::slice::from_raw_parts(x.0 as *const u8, raw) })?;
+            g.launch(self.hk("embed_gather", "embed_gather_hb"), ((d as u32).div_ceil(256), tn as u32, 1), 256, 0, &[Arg::P(dst + (tn * 4) as u64), Arg::P(dst), Arg::P(pb.h.ptr), Arg::I(d as i32), Arg::I(hc as i32)])?;
         } else {
-            g.htod_sync(pb.mix_f.ptr, pre)?;
+            let src: Vec<Option<&[f32]>> = (0..tn).map(|t| self.image_row(p0 + t)).collect();
+            let mut own_emb: Vec<f32>;
+            let ebuf: &mut [f32] = match cin {
+                // SAFETY: pinned rows (ChunkIn::new), used by nothing else until the event
+                Some(x) => unsafe { std::slice::from_raw_parts_mut(x.0 as *mut f32, tn.min(EMB_ROWS) * d) },
+                None => {
+                    own_emb = vec![0f32; tn * d];
+                    &mut own_emb[..]
+                }
+            };
+            let fill = |at: usize, buf: &mut [f32]| {
+                let per = (buf.len() / d).div_ceil(16).max(64);
+                // on reader_pool's persistent threads (idle before layer 0), not 16 new ones per chunk
+                let parts: Vec<std::sync::Mutex<&mut [f32]>> = buf.chunks_mut(per * d).map(std::sync::Mutex::new).collect();
+                reader_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
+                    for ci in (ctx.id..parts.len()).step_by(ctx.n) {
+                        let mut ch = parts[ci].lock().unwrap();
+                        for (j, e) in ch.chunks_mut(d).enumerate() {
+                            let t = at + ci * per + j;
+                            match src[t] {
+                                Some(r) => e.copy_from_slice(r),
+                                None => m.embed.dequant(tokens[t] as usize, e),
+                            }
+                        }
+                    }
+                });
+            };
+            match cin {
+                Some(x) if tn > EMB_ROWS => {
+                    // halves of the pinned rows in turn, each refilled once its last copy is done
+                    let half = EMB_ROWS / 2;
+                    let (lo, hi) = ebuf.split_at_mut(half * d);
+                    let halves = [lo, hi];
+                    for (i, t0) in (0..tn).step_by(half).enumerate() {
+                        let n = half.min(tn - t0);
+                        if i >= 2 {
+                            g.event_sync(x.3[i % 2])?;
+                        }
+                        let buf = &mut halves[i % 2][..n * d];
+                        fill(t0, buf);
+                        g.htod(dst + (t0 * d * 4) as u64, buf)?;
+                        g.record(x.3[i % 2], false)?;
+                    }
+                }
+                Some(_) => {
+                    fill(0, ebuf);
+                    g.htod(dst, ebuf)?;
+                }
+                None => {
+                    fill(0, ebuf);
+                    g.htod_sync(dst, ebuf)?;
+                }
+            }
+            g.launch(self.hk("hc_bcast", "hc_bcast_hb"), ((d as u32).div_ceil(256), tn as u32, 1), 256, 0, &[Arg::P(dst), Arg::P(pb.h.ptr), Arg::I(d as i32), Arg::I(hc as i32)])?;
         }
         if let Some(x) = cin {
-            g.record(x.4, false)?;
+            g.record(x.2, false)?;
         }
         if let Some(p) = self.prof.as_mut() {
             *p.entry("prefill setup (engram start, embedding)").or_default() += t_setup.elapsed().as_secs_f64();
@@ -2249,10 +2658,19 @@ impl GpuModel<'_> {
             // GPU1-output H2D copy in GPU0's copy engine queue.
             let tail_done_ev = if let Some(t) = tail.as_mut() {
                 self.moe_tail(pb, t, 0)?;
-                (t.n > 0).then(|| pb.ev_tail[t.n.div_ceil(pb.sub) - 1])
+                (t.lead > 0).then(|| pb.ev_tail[t.lead.div_ceil(pb.sub) - 1])
             } else {
-                None
+                // the chunk's inputs first: layer 0 waits for their last small copy, which queued behind the pre-staged experts
+                cin.filter(|_| li == 0).map(|x| x.2)
             };
+            // GPU1's batches of this layer's expert rows; LUMA_PF_G1_EARLY: with several, the router runs behind each
+            // attention pass and its picks go to the host batch by batch (prefill_moe starts GPU1 on them)
+            let fuse_hc = pf_attn_fuse() && d <= 6144;
+            let fuse_ffn_in = fuse_hc && tn > kv_end && (kv_end == r0 || (kv_end > r0 && (kv_end - r0) % pb.sub == 0));
+            let ship_in_attn = pf_ship_overlap() && fuse_ffn_in && self.g1p.is_some() && self.verify_t == 0;
+            let g1_rows = if self.g1p.is_some() && tn > kv_end { self.g1_batch(tn - kv_end) } else { 0 };
+            let routed = ship_in_attn && pf_g1_early() && route_early() && g1_rows < tn - kv_end;
+            self.g1_pick = if routed { self.g1_streams(li) } else { vec![] };
             // LUMA_PREFILL_PRESTAGE / LUMA_PF_PRESTAGE_SLAB: copy top arena experts during attention
             if tn > kv_end {
                 self.prestage(pb, li, tn, tn - kv_end, p0, tail_done_ev)?;
@@ -2261,9 +2679,10 @@ impl GpuModel<'_> {
             // window rows (pb.wins) and the compressed caches, which every pass appends to in row order
             let tq = std::time::Instant::now();
             let attn_w16 = if tn - r0 > pb.sub { self.build_attn_w16(pb, li, kv_end, tn)? } else { None };
-            let fuse_hc = pf_attn_fuse() && d <= 6144;
-            let fuse_ffn_in = fuse_hc && tn > kv_end && (kv_end == r0 || (kv_end > r0 && (kv_end - r0) % pb.sub == 0));
-            let ship_in_attn = pf_ship_overlap() && fuse_ffn_in && self.g1p.is_some() && self.verify_t == 0;
+            if routed {
+                self.route_host_for(pb, (tn - kv_end) * c.top_k)?;
+            }
+            anyhow::ensure!(!pb.narrow || fuse_ffn_in || tn == kv_end, "prefill: bf16 rows need the fused attention tail");
             for a0 in (r0..tn).step_by(pb.sub) {
                 let na = pb.sub.min(tn - a0);
                 if let Some(t) = tail.as_mut() {
@@ -2273,18 +2692,18 @@ impl GpuModel<'_> {
                 let l = &self.layers[li];
                 let kv_only = a0 + na <= kv_end;
                 if !kv_only {
-                    self.hc_mixes_rows(&l.hc_attn, arow(pb.h.ptr, hc * d), arow(pb.mix_a.ptr, 24), na)?;
+                    self.hc_mixes_rows(&l.hc_attn, self.h_row(pb, a0), arow(pb.mix_a.ptr, 24), na)?;
                 }
                 if fuse_hc {
                     self.g.launch(
-                        self.k["hc_pre_rms_rows"],
+                        self.hk("hc_pre_rms_rows", "hc_pre_rms_rows_hb"),
                         (na as u32, 1, 1),
                         1024,
                         0,
-                        &[Arg::P(arow(pb.h.ptr, hc * d)), Arg::P(arow(pb.mix_f.ptr, 24)), Arg::P(l.attn_norm.ptr), Arg::P(arow(pb.x.ptr, d)), Arg::I(d as i32), Arg::F(c.eps)],
+                        &[Arg::P(self.h_row(pb, a0)), Arg::P(arow(pb.mix_f.ptr, 24)), Arg::P(l.attn_norm.ptr), Arg::P(pb.attn_x(a0, d)), Arg::I(d as i32), Arg::F(c.eps)],
                     )?;
                 } else {
-                    self.g.launch(self.k["hc_pre"], (na as u32, 1, 1), 256, 0, &[Arg::P(arow(pb.h.ptr, hc * d)), Arg::P(arow(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(arow(pb.x.ptr, d)), Arg::I(d as i32)])?;
+                    self.g.launch(self.hk("hc_pre", "hc_pre_hb"), (na as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, a0)), Arg::P(arow(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(arow(pb.x.ptr, d)), Arg::I(d as i32)])?;
                     self.rms_rows(arow(pb.x.ptr, d), &l.attn_norm, arow(pb.x.ptr, d), d, na, true)?;
                 }
                 self.prefill_attention(pb, li, a0, na, tn, p0, a0 == r0, kv_only, attn_w16.as_ref())?;
@@ -2293,27 +2712,35 @@ impl GpuModel<'_> {
                         let abl_ptr = self.ablate.get(li).and_then(|s| s[ABL_ATTN].as_ref()).filter(|_| self.ablate_on).map_or(0u64, |v| v.ptr);
                         let l = &self.layers[li];
                         self.g.launch(
-                            self.k["attn_tail_fused"],
+                            self.hk("attn_tail_fused", pb.xk("attn_tail_fused_hb", "attn_tail_fused_xb")),
                             (na as u32, 1, 1),
                             1024,
                             0,
                             &[
-                                Arg::P(arow(pb.h.ptr, hc * d)),
+                                Arg::P(self.h_row(pb, a0)),
                                 Arg::P(arow(pb.a.ptr, d)),
                                 Arg::P(arow(pb.mix_a.ptr, 24)),
                                 Arg::P(abl_ptr),
                                 Arg::P(l.ffn_norm.ptr),
-                                Arg::P(arow(pb.x.ptr, d)),
+                                Arg::P(pb.x_row(a0, d)),
                                 Arg::I(d as i32),
                                 Arg::F(c.eps),
                             ],
                         )?;
+                        let (s0, n) = (a0 - kv_end, tn - kv_end);
                         if ship_in_attn {
-                            self.ship_x_gpu1_async(pb, arow(pb.x.ptr, d), a0 - kv_end, na)?;
+                            self.ship_x_gpu1(pb, pb.x_row(a0, d), n, g1_rows, s0, na)?;
+                        }
+                        if routed {
+                            self.route_rows(pb, li, kv_end, s0, na)?;
+                            // (the last batch's picks end the pass: prefill_moe copies them)
+                            if (s0 + na) % g1_rows == 0 && s0 + na < n {
+                                self.route_to_host(pb, s0 + na - g1_rows, s0 + na, self.g1p.as_ref().unwrap().ev_route[s0 / g1_rows])?;
+                            }
                         }
                     } else {
                         self.ablate_rows(li, ABL_ATTN, arow(pb.a.ptr, d), na, d, false, false)?;
-                        self.g.launch(self.k["hc_post"], (na as u32, 1, 1), 256, 0, &[Arg::P(arow(pb.h.ptr, hc * d)), Arg::P(arow(pb.a.ptr, d)), Arg::P(arow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
+                        self.g.launch(self.hk("hc_post", "hc_post_hb"), (na as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, a0)), Arg::P(arow(pb.a.ptr, d)), Arg::P(arow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
                     }
                 }
             }
@@ -2333,16 +2760,16 @@ impl GpuModel<'_> {
             let hrow = |base: u64, width: usize| base + (r0 * width * 4) as u64;
             let l = &self.layers[li];
             if !fuse_ffn_in {
-                self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
+                self.g.launch(self.hk("hc_pre", "hc_pre_hb"), (n as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, r0)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
             }
-            self.hc_mixes_rows(&l.hc_ffn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_f.ptr, 24), n)?;
+            self.hc_mixes_rows(&l.hc_ffn, self.h_row(pb, r0), hrow(pb.mix_f.ptr, 24), n)?;
             if !fuse_ffn_in {
                 self.rms_rows(hrow(pb.x.ptr, d), &l.ffn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             }
             let tq = std::time::Instant::now();
             let tail_n = if last { lend_prefill_tail() } else { 0 };
             let tail_from = if tail_n > 0 { Some(n.saturating_sub(tail_n)) } else { None };
-            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn, tail_from)?);
+            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn, routed.then_some(g1_rows), tail_from)?);
             let dt = tq.elapsed();
             self.ptimes.moe_total += dt;
             if dt > self.ptimes.moe_max {
@@ -2371,10 +2798,10 @@ impl GpuModel<'_> {
         let rows: Vec<usize> = if all_logits { (0..tn).collect() } else { vec![tn - 1] };
         let mut out = vec![];
         for t in rows {
-            let off = |base: u64, width: usize| base + (t * width * 4) as u64;
-            self.g.launch(self.k["hc_pre"], (1, 1, 1), 256, 0, &[Arg::P(off(pb.h.ptr, hc * d)), Arg::P(off(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(off(pb.x.ptr, d)), Arg::I(d as i32)])?;
-            self.rms_rows(off(pb.x.ptr, d), &self.out_norm, off(pb.x.ptr, d), d, 1, false)?;
-            self.gemv(&self.head, off(pb.x.ptr, d), pb.logits.ptr)?;
+            let (mix, x) = (pb.mix_f.ptr + (t * 24 * 4) as u64, pb.attn_x(t, d));
+            self.g.launch(self.hk("hc_pre", "hc_pre_hb"), (1, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, t)), Arg::P(mix), Arg::I(0), Arg::P(x), Arg::I(d as i32)])?;
+            self.rms_rows(x, &self.out_norm, x, d, 1, false)?;
+            self.gemv(&self.head, x, pb.logits.ptr)?;
             out.push(self.g.download(pb.logits.ptr, c.vocab)?);
         }
         Ok(Some(out))
@@ -2404,9 +2831,9 @@ impl GpuModel<'_> {
             } else {
                 s.gemm8(pb, I8_ENG, kvw, 0, kvw.rows, kvw.cols, pb.o.ptr, kvw.cols, pb.tmp.ptr, kvw.rows, ns)?;
             }
-            let hs = pb.h.ptr + (s0 * c.hc * c.dim * 4) as u64;
+            let hs = s.h_row(pb, s0);
             s.ablate_rows(li, ABL_ENGRAM, pb.tmp.ptr + (c.hc * c.dim * 4) as u64, ns, kvw.rows, false, false)?;
-            s.g.launch(s.k["engram_gate_t"], (c.hc as u32, ns as u32, 1), 1024, 0, &[Arg::P(hs), Arg::P(pb.tmp.ptr), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
+            s.g.launch(s.hk("engram_gate_t", "engram_gate_t_hb"), (c.hc as u32, ns as u32, 1), 1024, 0, &[Arg::P(hs), Arg::P(pb.tmp.ptr), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
         };
         // Helper to borrow a 2-slot pinned ring of `need_bytes` from `self.pin.buf` or idle `hybrid.x`.
         let borrow_ring = |s: &Self, need_bytes: usize| -> Result<Option<*mut u8>> {
@@ -2469,23 +2896,32 @@ impl GpuModel<'_> {
                 let max_ns = pb.sub.min(tn);
                 let slot_stride = (max_ns * w).div_ceil(128) * 128; // 256-byte aligned slot stride in u16s
                 let need_bytes = 2 * slot_stride * 2;
-                // When eng_cached: H2D bf16 -> pb.o, convert bf16 -> f16 directly into pb.act16 via dequant16(BF16).
-                // Else (e.g. use_i8 / single-pass / act_fp8 / m1): H2D bf16 -> pb.q (idle during engram), widen bf16 -> f32 into pb.o.
+                let ring = borrow_ring(self, need_bytes)?;
+                // When eng_cached: the distinct rows and `idx` go up whole into pb.a (free until the attention writes it:
+                // the previous layer's sums are in h), and the GPU puts each pass's rows in place as f16 in pb.act16.
+                let on_gpu = ring.is_some() && eng_cached && hd % 8 == 0 && ubuf.len() * 2 + idx.len() * 4 <= pb.a.bytes;
+                // Else H2D bf16 -> pb.o, bf16 -> f16 into pb.act16 via dequant16(BF16), or (use_i8 / single-pass / act_fp8 / m1)
+                // H2D bf16 -> pb.q (idle during engram), widen bf16 -> f32 into pb.o.
                 let htod_dst = if eng_cached { pb.o.ptr } else { pb.q.ptr };
                 let run_pass_bf16 = |s: &Self, s0: usize, ns: usize| -> Result<()> {
                     if eng_cached {
                         let l = &s.layers[li];
                         let kvw = l.engram_kv.as_ref().unwrap();
-                        s.dequant16(GType::BF16 as u32 as i32, pb.o.ptr, 0, pb.act16.ptr, ns, w)?;
-                        let hs = pb.h.ptr + (s0 * c.hc * c.dim * 4) as u64;
+                        if on_gpu {
+                            let at = pb.a.ptr + (ubuf.len() * 2 + s0 * per * 4) as u64;
+                            s.g.launch(s.k["engram_gather"], (((w / 8) as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.a.ptr), Arg::P(at), Arg::P(pb.act16.ptr), Arg::I(per as i32), Arg::I(hd as i32)])?;
+                        } else {
+                            s.dequant16(GType::BF16 as u32 as i32, pb.o.ptr, 0, pb.act16.ptr, ns, w)?;
+                        }
+                        let hs = s.h_row(pb, s0);
                         let has_eng_abl = s.ablate.get(li).and_then(|v| v[ABL_ENGRAM].as_ref()).filter(|_| s.ablate_on).is_some();
                         if pf_engram_fp16_acc() && !has_eng_abl && ns * kvw.rows * 2 <= pb.tmp.bytes {
                             s.g.gemm_f16h_c16(pb.act16.ptr, pb.w16.ptr, pb.tmp.ptr, ns, kvw.cols, kvw.rows, kvw.rows)?;
-                            s.g.launch(s.k["engram_gate_t_f16"], (c.hc as u32, ns as u32, 1), 1024, 0, &[Arg::P(hs), Arg::P(pb.tmp.ptr), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
+                            s.g.launch(s.hk("engram_gate_t_f16", "engram_gate_t_f16_hb"), (c.hc as u32, ns as u32, 1), 1024, 0, &[Arg::P(hs), Arg::P(pb.tmp.ptr), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
                         } else {
                             s.g.gemm_f16(pb.act16.ptr, pb.w16.ptr, pb.tmp.ptr, ns, kvw.cols, kvw.rows, kvw.rows)?;
                             s.ablate_rows(li, ABL_ENGRAM, pb.tmp.ptr + (c.hc * c.dim * 4) as u64, ns, kvw.rows, false, false)?;
-                            s.g.launch(s.k["engram_gate_t"], (c.hc as u32, ns as u32, 1), 1024, 0, &[Arg::P(hs), Arg::P(pb.tmp.ptr), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
+                            s.g.launch(s.hk("engram_gate_t", "engram_gate_t_hb"), (c.hc as u32, ns as u32, 1), 1024, 0, &[Arg::P(hs), Arg::P(pb.tmp.ptr), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
                         }
                     } else {
                         let nv = ns * w;
@@ -2493,7 +2929,37 @@ impl GpuModel<'_> {
                         run_pass(s, s0, ns)
                     }
                 };
-                if let Some(base) = borrow_ring(self, need_bytes)?.map(|p| p as *mut u16) {
+                if let Some(ring) = ring.filter(|_| on_gpu) {
+                    // SAFETY: plain values as bytes
+                    let bytes = unsafe { [std::slice::from_raw_parts(ubuf.as_ptr() as *const u8, ubuf.len() * 2), std::slice::from_raw_parts(idx.as_ptr() as *const u8, idx.len() * 4)] };
+                    let (stride, mut dst, mut i) = (slot_stride * 2, pb.a.ptr, 0);
+                    for part in bytes.iter().flat_map(|b| b.chunks(stride)) {
+                        if i >= 2 {
+                            self.g.event_sync(pb.ev_eng[i & 1])?;
+                        }
+                        // SAFETY: a slot of the pinned ring (`stride` bytes each), whose last copy is done
+                        let slot = unsafe { std::slice::from_raw_parts_mut(ring.add((i & 1) * stride), part.len()) };
+                        let per_thr = part.len().div_ceil(pin_threads()).next_multiple_of(4096);
+                        let parts: Vec<std::sync::Mutex<(&mut [u8], &[u8])>> = slot.chunks_mut(per_thr).zip(part.chunks(per_thr)).map(std::sync::Mutex::new).collect();
+                        reader_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
+                            for ci in (ctx.id..parts.len()).step_by(ctx.n) {
+                                let mut g = parts[ci].lock().unwrap();
+                                let (o, s) = &mut *g;
+                                o.copy_from_slice(s);
+                            }
+                        });
+                        self.g.htod(dst, slot)?;
+                        self.g.record(pb.ev_eng[i & 1], false)?;
+                        (dst, i) = (dst + part.len() as u64, i + 1);
+                    }
+                    for s0 in (0..tn).step_by(pb.sub) {
+                        run_pass_bf16(self, s0, pb.sub.min(tn - s0))?;
+                    }
+                    // (the ring goes back to its owner)
+                    for ev in &pb.ev_eng[..i.min(2)] {
+                        self.g.event_sync(*ev)?;
+                    }
+                } else if let Some(base) = ring.map(|p| p as *mut u16) {
                     let mut last_slot = None;
                     for (pi, s0) in (0..tn).step_by(pb.sub).enumerate() {
                         let ns = pb.sub.min(tn - s0);
@@ -2539,7 +3005,7 @@ impl GpuModel<'_> {
         let ratio = m.layers[li].ratio;
         let compressed = ratio > 0;
         let rowp = |base: u64, width: usize, bytes: usize| base + (r0 * width * bytes) as u64;
-        let x = rowp(pb.x.ptr, d, 4);
+        let x = pb.attn_x(r0, d);
         let posr = rowp(pb.pos.ptr, 1, 4);
         let l = &self.layers[li];
         // LUMA_PF_Q_BF16: q_b output stays bf16 when the fast attention kernel (single bf16 q) will read it.
@@ -2569,7 +3035,14 @@ impl GpuModel<'_> {
                 self.gemm(pb, &l.q_a, x, pb.qr.ptr, n)?;
             }
             self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
-            if q_bf16 {
+            if dense_i8(&l.q_b, I8_QOB) {
+                let (y, ldy) = (pb.q.ptr, l.q_b.rows);
+                let out = if q_bf16 { DenseOut::Q { y, ldy, pos: posr, compressed } } else { DenseOut::F32 { y, ldy } };
+                self.gemm_m1_i8(pb, &l.q_b, 0, aw.map(|a| a.q_b), "pack_t16_pre_i8", pb.qr.ptr, l.q_b.cols, out, n)?;
+                if !q_bf16 {
+                    self.rope_rows(y, nh, hd, compressed, posr, n, false)?;
+                }
+            } else if q_bf16 {
                 let m1 = l.q_b.m1.as_ref().unwrap();
                 if let Some(wc) = aw {
                     self.gemm_w16_q_bf16(pb, &l.q_b, m1, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n, posr, compressed)?;
@@ -2709,7 +3182,10 @@ impl GpuModel<'_> {
         // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
         for gi in 0..c.o_groups {
             let (xin, yout) = (pb.o.ptr + (gi * gsz * 4) as u64, pb.r.ptr + (gi * c.o_lora * 4) as u64);
-            if fuse_oa_fp8 {
+            if dense_i8(&l.o_a, I8_OSH) {
+                let pack = if fuse_oa_fp8 { "pack_t16_pre_fp8_i8" } else { "pack_t16_pre_i8" };
+                self.gemm_m1_i8(pb, &l.o_a, gi, aw.map(|a| a.o_a[gi]), pack, xin, nh * hd, DenseOut::F32 { y: yout, ldy: c.o_groups * c.o_lora }, n)?;
+            } else if fuse_oa_fp8 {
                 let m1 = l.o_a.m1.as_ref().unwrap();
                 if let Some(wc) = aw {
                     self.gemm_w16_m1_pack(pb, &l.o_a, m1, gi, wc.o_a[gi], xin, nh * hd, yout, c.o_groups * c.o_lora, n, "pack_t16_pre_fp8")?;
@@ -2724,7 +3200,9 @@ impl GpuModel<'_> {
             }
         }
         let fuse_ob_bf16 = pf_attn_fuse() && pf_t16_fuse() && l.o_b.m1.as_ref().is_some_and(|m1| m1.k % 128 == 0);
-        if fuse_ob_bf16 {
+        if dense_i8(&l.o_b, I8_QOB) {
+            self.gemm_m1_i8(pb, &l.o_b, 0, aw.map(|a| a.o_b), "pack_t16_pre_bf16_i8", pb.r.ptr, l.o_b.cols, DenseOut::F32 { y: rowp(pb.a.ptr, d, 4), ldy: l.o_b.rows }, n)
+        } else if fuse_ob_bf16 {
             let m1 = l.o_b.m1.as_ref().unwrap();
             if let Some(wc) = aw {
                 self.gemm_w16_m1_pack(pb, &l.o_b, m1, 0, wc.o_b, pb.r.ptr, l.o_b.cols, rowp(pb.a.ptr, d, 4), l.o_b.rows, n, "pack_t16_pre_bf16")
@@ -2814,7 +3292,7 @@ impl GpuModel<'_> {
         let (id, nhh, d) = (c.idx_dim, c.idx_heads, c.dim);
         self.prefill_index_keys(pb, li, new_lat, lat_lin, lat_pos, aw)?;
         let l = &self.layers[li];
-        let x = pb.x.ptr + (r0 * d * 4) as u64;
+        let x = pb.attn_x(r0, d);
         let iqb = l.idx_q_b.as_ref().unwrap();
         if let Some(wc) = aw {
             self.gemm_w16(pb, iqb, 0, wc.idx_q_b, pb.qr.ptr, iqb.cols, pb.iq.ptr, iqb.rows, n)?;
@@ -2824,6 +3302,14 @@ impl GpuModel<'_> {
         self.rope_rows(pb.iq.ptr, nhh, id, true, pb.pos.ptr + (r0 * 4) as u64, n, false)?;
         self.fake_fp4(pb.iq.ptr, n * nhh * id, 32, false)?;
         self.idx_codes_q(pb.iq.ptr, n, pb.iq_codes.0.ptr, pb.iq_codes.1.ptr)?;
+        // LUMA_PF_IDX_FP4: before the candidate layer (every key scored for every query: nearly all of the indexer's time) the
+        // queries packed as FP4 over their f32 values, 64 bytes a head, then a word of scales a head
+        let fp4 = self.idx_fp4.filter(|_| li < c.cand_layer);
+        let (q4, qs) = (pb.iq.ptr, pb.iq.ptr + (n * nhh * id / 2) as u64);
+        if let Some((pack, _)) = fp4 {
+            let q = n * nhh;
+            self.g.launch(pack, ((q as u32).div_ceil(16), 1, 1), 256, 0, &[Arg::P(pb.iq_codes.0.ptr), Arg::P(pb.iq_codes.1.ptr), Arg::P(q4), Arg::P(qs), Arg::I(q as i32)])?;
+        }
         let l = &self.layers[li];
         let ip = l.idx_proj.as_ref().unwrap();
         if let Some(wc) = aw {
@@ -2833,7 +3319,7 @@ impl GpuModel<'_> {
         }
         let wscale = (id as f32).powf(-0.5) * (nhh as f32).powf(-0.5);
         self.g.launch(self.k["scale_bf16"], (((n * nhh) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.iw.ptr), Arg::I((n * nhh) as i32), Arg::F(wscale)])?;
-        let nbmax = self.max_ctx / c.cand_block + 1;
+        let nbmax = pb.nbmax;
         let cone = (c.n_layers - 1 - c.cand_layer) * c.window; // decoder queries whose candidate masks layer 20 keeps
         let keep0 = tn.saturating_sub(cone); // chunk row of keep_tail row 0 (tn = chunk length; this pass may end earlier)
         let tail_start = if li == c.cand_layer { keep0 } else { usize::MAX };
@@ -2898,7 +3384,20 @@ impl GpuModel<'_> {
                 }
                 self.topk.topk(&self.g, &rr, c.idx_topk, mask, nbmax, c.cand_block, out, c.idx_topk, pb.topk_scratch.ptr)?;
             } else {
-                self.idx_score_i8(qc, qu, self.idxk_src, iw, pb.score.ptr, pb.ns.ptr, n_max, rows)?;
+                if let Some((_, score)) = fp4 {
+                    const QN: usize = 16; // queries a block scores over the keys it staged
+                    let (kc, ku) = self.layers[self.idxk_src].idx_codes.as_ref().unwrap();
+                    let (q4, qs) = (q4 + (s0 * nhh * id / 2) as u64, qs + (s0 * nhh * 4) as u64);
+                    self.g.launch(
+                        score,
+                        ((n_max as u32).div_ceil(64), rows.div_ceil(QN) as u32, 1),
+                        256,
+                        0,
+                        &[Arg::P(q4), Arg::P(qs), Arg::P(kc.ptr), Arg::P(ku.ptr), Arg::P(iw), Arg::P(pb.score.ptr), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(rows as i32), Arg::I(QN as i32)],
+                    )?;
+                } else {
+                    self.idx_score_i8(qc, qu, self.idxk_src, iw, pb.score.ptr, pb.ns.ptr, n_max, rows)?;
+                }
                 self.topk.topk(&self.g, &rr, c.idx_topk, 0, nbmax, c.cand_block, out, c.idx_topk, pb.topk_scratch.ptr)?;
             }
         }
@@ -2982,10 +3481,10 @@ impl GpuModel<'_> {
                 regions.push((base, (lim - base) as usize));
             }
         }
-        if tn < pb.tmax {
-            let row = c.hc * c.dim * 4;
-            let base = (pb.h.ptr + (tn * row) as u64).next_multiple_of(256);
-            let end = pb.h.ptr + (pb.tmax * row) as u64;
+        let h_used = tn * c.hc * c.dim * self.h_elem();
+        if h_used < pb.h.bytes {
+            let base = (pb.h.ptr + h_used as u64).next_multiple_of(256);
+            let end = pb.h.ptr + pb.h.bytes as u64;
             if end > base + (16 << 20) {
                 regions.push((base, (end - base) as usize));
             }
@@ -3009,7 +3508,8 @@ impl GpuModel<'_> {
         let mut cand: Vec<(usize, [&[u8]; 3])> = Vec::new();
         if slab_mode && li < self.pre_order.len() && !self.pre_order[li].is_empty() {
             for &e in &self.pre_order[li] {
-                if self.exp0.as_ref().and_then(|s0| s0.slot_ptrs_live(li, e)).is_none()
+                if !self.g1_pick.contains(&e)
+                    && self.exp0.as_ref().and_then(|s0| s0.slot_ptrs_live(li, e)).is_none()
                     && !self.exp1.as_ref().is_some_and(|s1| s1.has(li, e))
                     && let Some(x) = arena.get(li, e)
                 {
@@ -3070,20 +3570,25 @@ impl GpuModel<'_> {
     }
 
     /// `untrimmed`: the layer's row count before layer 20's cone trim, which decides the hybrid (as it did untrimmed)
+    /// `shipped_g1`: x is on its way to GPU1; `routed`: the router has run (LUMA_PF_G1_EARLY), the picks of all but the last
+    /// batch of so many rows are on their way to the host
     #[allow(clippy::too_many_arguments)]
-    fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, untrimmed: usize, hybrid: Option<&mut Hybrid>, shipped_g1: bool, tail_from: Option<usize>) -> Result<MoeTail> {
+    fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, untrimmed: usize, hybrid: Option<&mut Hybrid>, shipped_g1: bool, routed: Option<usize>, tail_from: Option<usize>) -> Result<MoeTail> {
         let m = self.m;
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
-        let x = pb.x.ptr + (r0 * d * 4) as u64;
+        let (x, xe) = (pb.x_row(r0, d), if pb.narrow { 2 } else { 4 });
         if self.verify_t > 0 {
             // a verify pass (<= 8 tokens): experts through the decode handoff (GPU0 / GPU1 / CPU), no weight streaming
             let a = pb.a.ptr + (r0 * d * 4) as u64;
             self.moe_fast_t(li, x, a, n)?;
-            return Ok(MoeTail { li, r0, n, g1: false, round: false, queued: false, done: 0 });
+            return Ok(MoeTail { li, r0, n, g1: false, round: false, queued: false, done: 0, lead: n });
         }
         if pin_on() && self.pin.is_none() {
             self.pin_alloc()?;
+        }
+        if route_early() && routed.is_none() {
+            self.route_host_for(pb, n * c.top_k)?;
         }
         let t_moe = std::time::Instant::now();
         let l = &self.layers[li];
@@ -3102,6 +3607,7 @@ impl GpuModel<'_> {
         let hyb_ok = self.arena.is_some() && hybrid.as_deref().is_some_and(|h| untrimmed <= h.max_n);
         let compact = hyb_ok && hybrid.as_deref().is_some_and(|h| h.compact) && pb.score.bytes >= d * 4;
         let hx = hyb_ok && !compact;
+        anyhow::ensure!(!hx || (!pb.narrow && hybrid.as_deref().is_some_and(|h| n <= h.cap)), "prefill: LUMA_HYBRID_ROWS=0 holds every row of the pass on the host");
         if hx {
             let xh = unsafe { std::slice::from_raw_parts_mut(hybrid.as_deref().unwrap().x.host_ptr() as *mut f32, n * d) };
             self.g.record(pb.ev_moe, false)?;
@@ -3114,33 +3620,22 @@ impl GpuModel<'_> {
         // experts below while the GPU runs the shared expert. The same kernels on the same inputs (the router reads x
         // and writes sel / wts, the shared expert reads x and writes a; the scratch they share is used in stream order).
         let early = route_early();
-        let route_pass = |s: &Self, s0: usize, ns: usize| -> Result<()> {
-            let xs = x + (s0 * d * 4) as u64;
-            if s.g1p.is_some() && !shipped_g1 {
-                s.ship_x_gpu1(pb, xs, s0, ns)?;
-            }
-            // inputs are bf16-rounded, so bf16 x bf16 with f32 accumulation is exact
-            s.g.launch(s.k["to_bf16"], (((ns * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(pb.act16.ptr), Arg::I((ns * d) as i32)])?;
-            s.g.gemm_bf16(pb.act16.ptr, l.gate_w.buf.ptr, pb.tmp.ptr, ns, d, c.n_experts, c.n_experts)?;
-            let ko = (s0 * c.top_k * 4) as u64;
-            s.g.launch(s.k["router_topk"], (ns as u32, 1, 1), 32, 0, &[Arg::P(pb.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(sel_buf + ko), Arg::P(wts_buf + ko), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(s.bonus_ptr(li))])?;
-            // tokens inside an image span select with the vision bias (model.py Gate: bias_vl)
-            if let Some(bvl) = &l.gate_bias_vl {
-                for &(lo, hi) in &s.img_rows {
-                    let (a, b) = (lo.max(r0 + s0), hi.min(r0 + s0 + ns));
-                    if a >= b {
-                        continue;
-                    }
-                    let (lg, k4) = (((a - r0 - s0) * c.n_experts * 4) as u64, ((a - r0) * c.top_k * 4) as u64);
-                    s.g.launch(s.k["router_topk"], ((b - a) as u32, 1, 1), 32, 0, &[Arg::P(pb.tmp.ptr + lg), Arg::P(bvl.ptr), Arg::P(sel_buf + k4), Arg::P(wts_buf + k4), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(s.bonus_ptr(li))])?;
-                }
-            }
-            Ok(())
-        };
         let sh_msz = (inter * d * 2).div_ceil(256) * 256;
         let sh_cached = pf_once_dq() && early && n > sub && 3 * sh_msz <= pb.w16.bytes;
         let shared_pass = |s: &Self, s0: usize, ns: usize, cached: bool| -> Result<()> {
-            let (xs, as_) = (x + (s0 * d * 4) as u64, a + (s0 * d * 4) as u64);
+            let (mut xs, as_) = (x + (s0 * d * xe) as u64, a + (s0 * d * 4) as u64);
+            if let Some(xp) = pb.xp.as_ref() {
+                let nv = ns * d;
+                s.g.launch(s.k["qwp_bf16_f32"], ((nv as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(xp.ptr), Arg::P(nv as u64)])?;
+                xs = xp.ptr;
+            }
+            if dense_i8(&l.sh_gate, I8_OSH) && dense_i8(&l.sh_up, I8_OSH) && dense_i8(sd, I8_OSH) {
+                let w = |i: usize| cached.then_some(pb.w16.ptr + (i * sh_msz) as u64);
+                s.gemm_m1_i8(pb, &l.sh_gate, 0, w(0), "pack_t16_pre_i8", xs, d, DenseOut::F32 { y: pb.gg.ptr, ldy: inter }, ns)?;
+                s.gemm_m1_i8(pb, &l.sh_up, 0, w(1), "pack_t16_pre_i8", xs, d, DenseOut::F32 { y: pb.gu.ptr, ldy: inter }, ns)?;
+                s.g.launch(s.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                return s.gemm_m1_i8(pb, sd, 0, w(2), "pack_h_t16_pre_i8", pb.h16.ptr, inter, DenseOut::F32 { y: as_, ldy: d }, ns);
+            }
             if cached {
                 let (wg, wu, wd) = (pb.w16.ptr, pb.w16.ptr + sh_msz as u64, pb.w16.ptr + (2 * sh_msz) as u64);
                 s.gemm_w16(pb, &l.sh_gate, 0, wg, xs, d, pb.gg.ptr, inter, ns)?;
@@ -3176,27 +3671,24 @@ impl GpuModel<'_> {
             }
             Ok(())
         };
-        // the routing's pinned host copy (sel, wts) and its event, kept across layers (made or grown here; grown only at a
-        // prompt's first layer, when the buffers' size changes with the prefill buffers)
         let k = n * c.top_k;
-        if early && self.route_host.as_ref().is_none_or(|r| r.0.bytes < k * 4) {
-            if let Some((_, _, e)) = self.route_host.as_ref() {
-                self.g.sync()?; // nothing copies into or out of the old buffers any more
-                e.destroy();
-                self.route_host = None;
-            }
-            let cap = (k * 4).max(pb.tmax * c.top_k * 4);
-            self.route_host = Some((crate::gpu::HostBuf::new(cap)?, crate::gpu::HostBuf::new(cap)?, self.g.event()?));
-        }
+        let g1_rows = if self.g1p.is_some() { self.g1_batch(n) } else { 0 };
         // the buffers stay the model's (an error below cannot free them under a copy)
         let rh = if early { self.route_host.as_ref().map(|r| (r.0.host_ptr() as *mut i32, r.1.host_ptr() as *mut f32, r.2)) } else { None };
         for s0 in (0..n).step_by(sub) {
             let ns = sub.min(n - s0);
-            route_pass(self, s0, ns)?;
+            if self.g1p.is_some() && !shipped_g1 {
+                self.ship_x_gpu1(pb, x + (s0 * d * xe) as u64, n, g1_rows, s0, ns)?;
+            }
+            if routed.is_none() {
+                self.route_rows(pb, li, r0, s0, ns)?;
+            }
             if !early {
                 shared_pass(self, s0, ns, false)?;
             }
         }
+        // GPU1's arena experts under LUMA_PF_G1_EARLY, and the batches it has been given
+        let (mut g1_early_streams, mut g1_done): (Vec<usize>, usize) = (std::mem::take(&mut self.g1_pick), 0);
         // the hybrid's full x copy on the host: once the routing is downloaded (the main stream waits for it), or with
         // LUMA_ROUTE_EARLY before the CPU's experts start (the host waits for it below: the routing's copy and the shared
         // expert do not)
@@ -3208,13 +3700,13 @@ impl GpuModel<'_> {
                 // SAFETY: pinned buffers of at least k values (above), written by these copies and read after the event;
                 // the routed rows go back through them below, after this layer's last read
                 let (sh, wh) = unsafe { (std::slice::from_raw_parts_mut(sp, k), std::slice::from_raw_parts_mut(wp, k)) };
-                self.g.dtoh(sh, sel_buf)?;
-                self.g.dtoh(wh, wts_buf)?;
-                self.g.record(ev, false)?;
+                // (under `routed` the batches before the last are on their way already)
+                self.route_to_host(pb, routed.map_or(0, |b| (n - 1) / b * b), n, ev)?;
                 if sh_cached {
-                    self.dequant_dmat_f16(&l.sh_gate, 0, pb.w16.ptr)?;
-                    self.dequant_dmat_f16(&l.sh_up, 0, pb.w16.ptr + sh_msz as u64)?;
-                    self.dequant_dmat_f16(sd, 0, pb.w16.ptr + (2 * sh_msz) as u64)?;
+                    let bit = if dense_i8(&l.sh_gate, I8_OSH) && dense_i8(&l.sh_up, I8_OSH) && dense_i8(sd, I8_OSH) { I8_OSH } else { 0 };
+                    self.dequant_dmat(&l.sh_gate, 0, pb.w16.ptr, bit)?;
+                    self.dequant_dmat(&l.sh_up, 0, pb.w16.ptr + sh_msz as u64, bit)?;
+                    self.dequant_dmat(sd, 0, pb.w16.ptr + (2 * sh_msz) as u64, bit)?;
                 }
                 for s0 in (0..n).step_by(sub) {
                     shared_pass(self, s0, sub.min(n - s0), sh_cached)?;
@@ -3222,6 +3714,14 @@ impl GpuModel<'_> {
                 // the routed experts after the hybrid's full x copy, as before (it reads the rows later layers overwrite)
                 if hx {
                     self.g.wait(pb.ev_moe, false)?;
+                }
+                // GPU0 has the layer's attention and shared expert queued: GPU1 starts on each batch as its picks arrive
+                if let Some(rows) = routed {
+                    for b in 0..(n - 1) / rows {
+                        self.g.event_sync(self.g1p.as_ref().unwrap().ev_route[b])?;
+                        self.gpu1_rows(li, n, b, rows, sub, sh, wh, &g1_early_streams)?;
+                        g1_done = b + 1;
+                    }
                 }
                 self.g.event_sync(ev)?;
                 (sh.to_vec(), wh.to_vec())
@@ -3234,7 +3734,7 @@ impl GpuModel<'_> {
         }
         if self.skip_experts {
             // profiling only: shared expert alone
-            return Ok(MoeTail { li, r0, n, g1: false, round: false, queued: false, done: 0 });
+            return Ok(MoeTail { li, r0, n, g1: false, round: false, queued: false, done: 0, lead: n });
         }
         // routed experts grouped by expert
         let sched = pf_moe_sched();
@@ -3349,10 +3849,7 @@ impl GpuModel<'_> {
         // GPU1's resident experts: run them concurrently (x was shipped during the router passes), add their sum at the end
         let g1_spans: Vec<(usize, usize, usize)> =
             spans.iter().cloned().filter(|&(e, _, _)| self.exp1.as_ref().is_some_and(|s1| s1.has(li, e))).collect();
-        let use_g1 = !g1_spans.is_empty() && self.g1p.is_some();
-        if use_g1 && !sched && !g1_stream_on() {
-            self.prefill_moe_gpu1(li, n, pb.sub, &g1_spans, &[], &all_rows, &all_w)?;
-        }
+        let use_g1 = (!g1_spans.is_empty() || routed.is_some()) && self.g1p.is_some();
         if let Some(gp) = self.g1p.as_ref() {
             self.g.wait(gp.ev_xout, false)?; // gx16's last copy out to GPU1 is done before the experts reuse it
         }
@@ -3378,7 +3875,7 @@ impl GpuModel<'_> {
             tp = std::time::Instant::now();
         }
         let spans: Vec<(usize, usize, usize)> = if use_g1 {
-            spans.into_iter().filter(|&(e, _, _)| !self.exp1.as_ref().unwrap().has(li, e)).collect()
+            spans.into_iter().filter(|&(e, _, _)| !self.exp1.as_ref().unwrap().has(li, e) && !g1_early_streams.contains(&e)).collect()
         } else {
             spans
         };
@@ -3423,9 +3920,14 @@ impl GpuModel<'_> {
                     let g1_io_s = (n as f64 * d as f64 * (if g1_out_bf16() { 4.0 } else { 6.0 })) / g1_bps;
                     let g1_res_s = g1_io_s + g1_spans.len() as f64 * g1_res_s_per_exp();
                     let g1_ts = g1_tok_s();
+                    // several batches: GPU1 streams an expert again for each
+                    let g1_runs = n.div_ceil(g1_rows.max(1)) as f64;
+                    // the CPU's distinct rows, at most what its pinned buffers hold
+                    let (cap, mut mine, mut nmine) = (hybrid.as_deref().map_or(0, |h| h.cap), vec![false; n], 0usize);
+                    // (GPU1's share is settled under LUMA_PF_G1_EARLY: the CPU balances GPU0 alone)
                     let t_gpu_comb = |rb: f64| -> f64 {
                         let t0 = rb / gpu_bps;
-                        if t0 <= g1_res_s { t0 } else { g1_res_s + (rb - g1_res_s * gpu_bps) / (gpu_bps + g1_bps) }
+                        if t0 <= g1_res_s || routed.is_some() { t0 } else { g1_res_s + (rb - g1_res_s * gpu_bps) / (gpu_bps + g1_bps) }
                     };
                     let (cpu_bps, tok_s) = hybrid.as_deref().map_or((50.0e9, 20.0e-6), |h| (h.cpu_bps, h.tok_s));
                     let mut idx = 0usize;
@@ -3438,6 +3940,15 @@ impl GpuModel<'_> {
                             if cpu_s + cc > t_gpu_comb((rem_bytes - b).max(0.0)) {
                                 break;
                             }
+                            if n > cap {
+                                let new = |mine: &[bool]| all_rows[s.1..s.1 + s.2].iter().filter(|&&r| !mine[r as usize]).count();
+                                let add = new(&mine);
+                                if nmine + add > cap {
+                                    break;
+                                }
+                                nmine += add;
+                                all_rows[s.1..s.1 + s.2].iter().for_each(|&r| mine[r as usize] = true);
+                            }
                             cpu_s += cc;
                             rem_bytes -= b;
                             cpu_part.push(s);
@@ -3446,10 +3957,10 @@ impl GpuModel<'_> {
                     }
                     let mut g1_s = g1_res_s;
                     let mut gpu0_s = rem_bytes / gpu_bps;
-                    while idx < cand.len() {
+                    while idx < cand.len() && routed.is_none() {
                         let s = cand[idx];
                         let b = bytes(s.0);
-                        let g1c = (b / g1_bps).max(s.2 as f64 * g1_ts);
+                        let g1c = (g1_runs * b / g1_bps).max(s.2 as f64 * g1_ts);
                         let gc = b / gpu_bps;
                         if g1_s + g1c > gpu0_s - gc {
                             break;
@@ -3468,6 +3979,7 @@ impl GpuModel<'_> {
                     }
                     est = (cpu_s, gpu0_s);
                 } else if let Some(h) = hybrid.as_deref() {
+                    anyhow::ensure!(n <= h.cap, "prefill: a {n}-row pass needs LUMA_G1_STREAM=1 past {} rows of hybrid prefill", h.cap);
                     let mut gpu_s = rem_bytes / gpu_bps;
                     for s in cand {
                         let reads = s.2.div_ceil(crate::cpu::moe::MAX_TOKENS) as f64;
@@ -3523,7 +4035,7 @@ impl GpuModel<'_> {
                 let xh_all = unsafe { std::slice::from_raw_parts_mut(h.x.host_ptr() as *mut f32, cpu_rows * d) };
                 for c0 in (0..cpu_rows).step_by(chunk_r) {
                     let cn = chunk_r.min(cpu_rows - c0);
-                    self.g.launch_side(self.k["gather_rows"], (cn as u32, (d as u32).div_ceil(256), 1), 256, 0, &[Arg::P(x), Arg::P(h.rows_dev + (c0 * 4) as u64), Arg::I(d as i32), Arg::P(pb.score.ptr)])?;
+                    self.g.launch_side(self.k[pb.xk("gather_rows", "gather_rows_xb")], (cn as u32, (d as u32).div_ceil(256), 1), 256, 0, &[Arg::P(x), Arg::P(h.rows_dev + (c0 * 4) as u64), Arg::I(d as i32), Arg::P(pb.score.ptr)])?;
                     self.g.dtoh_side(&mut xh_all[c0 * d..(c0 + cn) * d], pb.score.ptr)?;
                 }
                 self.g.record(pb.ev_moe, true)?;
@@ -3729,9 +4241,12 @@ impl GpuModel<'_> {
         let readers = (nthr > 0).then(reader_pool);
         let caller = has_cpu.then(caller_pool);
         let mut body = || -> Result<()> {
-        // [DS-P36 / DS-P38] LUMA_PF_MOE_SCHED / LUMA_G1_STREAM: enqueue GPU1 after CPU MoE + GPU0 rows/compact gather are in flight
-        if use_g1 && (sched || g1_stream_on()) {
-            self.prefill_moe_gpu1(li, n, pb.sub, &g1_spans, &g1_stream_spans, &all_rows, &all_w)?;
+        // [DS-P36 / DS-P38] enqueue GPU1 (its last batch under LUMA_PF_G1_EARLY) after CPU MoE + GPU0 rows/compact gather are in flight
+        if use_g1 {
+            let streams: Vec<usize> = if routed.is_some() { std::mem::take(&mut g1_early_streams) } else { g1_stream_spans.iter().map(|s| s.0).collect() };
+            for b in g1_done..n.div_ceil(g1_rows) {
+                self.gpu1_rows(li, n, b, g1_rows, pb.sub, &sel, &wts, &streams)?;
+            }
         }
         // the copy threads give up waiting once this scope's body returns (an error before their last job)
         struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
@@ -3823,20 +4338,23 @@ impl GpuModel<'_> {
         // of a mixed expert takes the f16 path's dequant16 and plain GEMM.
         let t16 = |gt: i32, dt: i32| is_t16(gt) || is_t16(dt);
         // the three matrices' W_inner^T as f16 at w, w + wsz, w + 2 wsz, on the current launch stream
+        let act2 = pb.act16.bytes >= 2 * sub * d * 2; // act16 holds two transformed inputs
         let dq3 = |gp: u64, up: u64, dp: u64, gt: i32, dt: i32, w: u64| -> Result<()> {
-            if sched
-                && is_t16(gt)
-                && is_t16(dt)
-                && (gt >= 2000) == (dt >= 2000)
-                && t16_dequant_kernel(gt)? == "dequant_m1_f16"
-                && t16_dequant_kernel(dt)? == "dequant_m1_f16"
+            let i8e = act2 && expert_i8(gt, dt, d, inter);
+            if i8e
+                || sched
+                    && is_t16(gt)
+                    && is_t16(dt)
+                    && (gt >= 2000) == (dt >= 2000)
+                    && t16_dequant_kernel(gt)? == "dequant_m1_f16"
+                    && t16_dequant_kernel(dt)? == "dequant_m1_f16"
             {
                 let gx = d.div_ceil(512);
                 let ng = gx * (inter / 16);
                 let dx = inter.div_ceil(512);
                 let blocks = (2 * ng + dx * (d / 16)) as u32;
                 return self.g.launch(
-                    self.k["dequant_m1_f16_3"],
+                    self.k[if i8e { "dequant_m1_i8_3" } else { "dequant_m1_f16_3" }],
                     (blocks, 1, 1),
                     512,
                     0,
@@ -3866,7 +4384,7 @@ impl GpuModel<'_> {
             dq(dt, dp, w + 2 * wsz, d, inter)
         };
         // LUMA_PREFILL_GU_PAR (below), when act16 holds two transformed inputs
-        let gu_par = self.gu_stream.as_ref().filter(|_| pb.act16.bytes >= 2 * sub * d * 2);
+        let gu_par = self.gu_stream.as_ref().filter(|_| act2);
         // an expert's tokens, pb.sub rows per pass, on the main stream, its weights dequantized at w
         #[allow(clippy::too_many_arguments)]
         let passes = |gp: u64, up: u64, dp: u64, gt: i32, dt: i32, w: u64, off: usize, nt: usize| -> Result<()> {
@@ -3883,13 +4401,21 @@ impl GpuModel<'_> {
             let f16_e = ds_pf_fp16_acc() >= 1 && (2 * sub * inter * 2) <= pb.tmp.bytes;
             let f16_direct = pf_f16_direct() && pf_moe_fuse && t16g && t16d && ds_pf_fp16_acc() >= 1;
             let (tmp_g, tmp_u) = (pb.tmp.ptr, pb.tmp.ptr + (sub * inter * 2) as u64);
+            let i8e = (act2 && expert_i8(gt, dt, d, inter)).then(|| {
+                let gu = gu_par.map(|s| (s, pb.ev_gx, pb.ev_gu));
+                ExpertI8 { g: &self.g, k: &self.k, gather: pb.xk("gather_t16_pre2_i8", "gather_t16_pre2_xb_i8"), gu, act: tx16, gg: pb.gg.ptr, gup: pb.gu.ptr, h: pb.h16.ptr, go: pb.go.ptr, sub, d, inter, lim: c.swiglu_limit }
+            });
             for s0 in (0..nt).step_by(sub) {
                 let ns = sub.min(nt - s0);
                 let rows_p = pb.rows.ptr + ((off + s0) * 4) as u64;
                 let w_p = pb.wrow.ptr + ((off + s0) * 4) as u64;
+                if let Some(e) = &i8e {
+                    e.pass(x, rows_p, w_p, a, [wg16, wu16, wd16], [gp, up, dp], (tbg, tbd), ns)?;
+                    continue;
+                }
                 if can_fuse_g {
                     let tx16u = tx16 + (sub * d * 2) as u64;
-                    self.g.launch(self.k["gather_t16_pre2"], wgrid(d, ns), 128, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(tx16), Arg::P(tx16u), Arg::P(gp + tbg), Arg::P(up + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
+                    self.g.launch(self.k[pb.xk("gather_t16_pre2", "gather_t16_pre2_xb")], wgrid(d, ns), 128, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(tx16), Arg::P(tx16u), Arg::P(gp + tbg), Arg::P(up + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
                     if let Some(gs) = gu_par {
                         self.g.record(pb.ev_gx, false)?;
                         self.g.wait_bg(pb.ev_gx, gs)?;
@@ -3913,7 +4439,7 @@ impl GpuModel<'_> {
                         self.gemm_pf_f16(pb, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                     }
                 } else {
-                    self.g.launch(self.k["gather_f16"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(pb.gx16.ptr), Arg::I(d as i32)])?;
+                    self.g.launch(self.k[pb.xk("gather_f16", "gather_f16_xb")], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(pb.gx16.ptr), Arg::I(d as i32)])?;
                     // LUMA_PREFILL_GU_PAR=1: the up matrix's input transform and GEMM on a stream of their own
                     // (its own cuBLAS handle, its own transformed input past the gate's in act16), beside the gate's on the
                     // main stream, which waits for them before the swiglu: two small-M GEMMs at once on the SMs one leaves
@@ -4086,7 +4612,7 @@ impl GpuModel<'_> {
                 let ns = sub.min(nt - s0);
                 let rows_p = pb.rows.ptr + ((off + s0) * 4) as u64;
                 let w_p = pb.wrow.ptr + ((off + s0) * 4) as u64;
-                self.g.launch(self.k["gather_f16"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(pb.gx16.ptr), Arg::I(d as i32)])?;
+                self.g.launch(self.k[pb.xk("gather_f16", "gather_f16_xb")], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(pb.gx16.ptr), Arg::I(d as i32)])?;
                 self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.gx16.ptr, wg16, pb.gg.ptr, ns, d, inter, inter)?;
                 self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.gx16.ptr, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                 self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(w_p), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
@@ -4205,15 +4731,9 @@ impl GpuModel<'_> {
                 }
             }
             self.g.bind();
-        } else if !use_g1 {
-            if let (Some(g1), Some(gp)) = (self.g1.as_ref(), self.g1p.as_ref()) {
-                // no GPU1 experts in this pass: GPU0's stream still waits for GPU1's upload of x before x_host is reused
-                g1.record(gp.ev_out[0], false)?;
-                self.g.wait(gp.ev_out[0], false)?;
-            }
         }
         // GPU1's sum, the bf16 rounding and hc_post follow in moe_tail, pass by pass
-        Ok(MoeTail { li, r0, n, g1: use_g1, round: true, queued: false, done: 0 })
+        Ok(MoeTail { li, r0, n, g1: use_g1, round: true, queued: false, done: 0, lead: routed.map_or(n, |rows| (n - 1) / rows * rows) })
     }
 
     /// Finish a layer's MoE rows (GPU1's sum, a = bf16(a), hc_post) up to row `end`. The first call enqueues
@@ -4223,7 +4743,7 @@ impl GpuModel<'_> {
     /// their own, so GPU1's copies and the tail run beside that attention. Row-wise kernels on the same rows, so the same
     /// values as one call over all rows.
     fn moe_tail(&self, pb: &PrefillBufs, t: &mut MoeTail, end: usize) -> Result<()> {
-        let (d, hc, g) = (self.m.cfg.dim, self.m.cfg.hc, &self.g);
+        let (d, g) = (self.m.cfg.dim, &self.g);
         if !t.queued {
             let tail_dma = pf_tail_dma();
             let has_ffn_abl = self.ablate.get(t.li).and_then(|s| s[ABL_FFN].as_ref()).filter(|_| self.ablate_on).is_some();
@@ -4249,13 +4769,13 @@ impl GpuModel<'_> {
                         0u64
                     };
                     if !has_ffn_abl {
-                        let tk = if g1_bf16 && g1_ptr != 0 { "moe_tail_fused_bf16" } else { "moe_tail_fused" };
+                        let tk = if g1_bf16 && g1_ptr != 0 { self.hk("moe_tail_fused_bf16", "moe_tail_fused_bf16_hb") } else { self.hk("moe_tail_fused", "moe_tail_fused_hb") };
                         g.launch_side(
-                            self.k[tk],
+                            tk,
                             (nr as u32, 1, 1),
                             256,
                             0,
-                            &[Arg::P(pb.h.ptr + (row * hc * d * 4) as u64), Arg::P(a), Arg::P(g1_ptr), Arg::P(pb.mix_f.ptr + (row * 24 * 4) as u64), Arg::I(d as i32), Arg::I(t.round as i32)],
+                            &[Arg::P(self.h_row(pb, row)), Arg::P(a), Arg::P(g1_ptr), Arg::P(pb.mix_f.ptr + (row * 24 * 4) as u64), Arg::I(d as i32), Arg::I(t.round as i32)],
                         )?;
                     } else {
                         if g1_ptr != 0 {
@@ -4265,7 +4785,7 @@ impl GpuModel<'_> {
                         if t.round {
                             g.launch_side(self.k["round_bf16"], (((nr * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::I((nr * d) as i32)])?;
                         }
-                        g.launch_side(self.k["hc_post"], (nr as u32, 1, 1), 256, 0, &[Arg::P(pb.h.ptr + (row * hc * d * 4) as u64), Arg::P(a), Arg::P(pb.mix_f.ptr + (row * 24 * 4) as u64), Arg::I(d as i32)])?;
+                        g.launch_side(self.hk("hc_post", "hc_post_hb"), (nr as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, row)), Arg::P(a), Arg::P(pb.mix_f.ptr + (row * 24 * 4) as u64), Arg::I(d as i32)])?;
                     }
                 } else {
                     if t.g1 {
@@ -4278,7 +4798,7 @@ impl GpuModel<'_> {
                     if t.round {
                         g.launch_side(self.k["round_bf16"], (((nr * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::I((nr * d) as i32)])?;
                     }
-                    g.launch_side(self.k["hc_post"], (nr as u32, 1, 1), 256, 0, &[Arg::P(pb.h.ptr + (row * hc * d * 4) as u64), Arg::P(a), Arg::P(pb.mix_f.ptr + (row * 24 * 4) as u64), Arg::I(d as i32)])?;
+                    g.launch_side(self.hk("hc_post", "hc_post_hb"), (nr as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, row)), Arg::P(a), Arg::P(pb.mix_f.ptr + (row * 24 * 4) as u64), Arg::I(d as i32)])?;
                 }
                 g.record(pb.ev_tail[i], true)?;
             }
@@ -4303,6 +4823,8 @@ pub(crate) struct MoeTail {
     round: bool,
     queued: bool,
     done: usize,
+    /// rows whose sums are due before the next layer's attention begins: all but GPU1's last batch under LUMA_PF_G1_EARLY
+    lead: usize,
 }
 
 /// LUMA_LEND_PREFILL (read once; default 1): prefill passes add their tokens per expert to the lent tail's

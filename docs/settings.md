@@ -352,21 +352,27 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_HYBRID_ROWS` | on | The CPU works on its own rows only (gathered after routing, sums added back) instead of every row both ways over PCIe |
 | `LUMA_HYBRID_LOG` | off | *Set (any value).* Print per-layer timings of the hybrid split |
 | `LUMA_ROUTE_EARLY` | on | The router runs before the shared expert and its routing comes back through pinned memory while the shared expert runs, so the host plans the experts meanwhile |
-| `LUMA_EMBED_PIN` | on | A chunk's inputs (positions, window rows, embedding rows) go up through pinned buffers kept across chunks, with no stream syncs |
+| `LUMA_EMBED_PIN` | on | A chunk's embedding rows go up through pinned buffers kept across chunks, with no stream syncs |
 | `LUMA_WARM` | on | The first prompt's one-time costs (pinned staging, chunk inputs, the GEMM library's kernels for every shape) are paid at load, without running the model on any token; `0` pays them at the first prompt |
 | `LUMA_SLOW_LAYER_MS` | `1000` | A layer waiting longer than this for its file-tier experts logs a warning with the readers' timings |
 | `LUMA_PF_MOE_FUSE` | on | Fused routed-expert prologues and epilogues |
 | `LUMA_PF_ONCE_DQ` | on | Dense attention, shared expert and Engram matrices dequantized once per layer when a layer runs several passes |
 | `LUMA_PF_MOE_SCHED` | on | Fused three-matrix EXL3 dequantization, allocation-free counting sort, and the CPU share started before GPU1's work is enqueued |
+| `LUMA_PF_M1_I8` | `0` | *Experimental.* Prefill multiplies EXL3 matrices on the int8 tensor cores (about twice the f16 rate): weights as int8 codes, inputs as int8 with one scale a row, exact int32 sums. A sum of `1` (the routed experts, on both GPUs), `2` (`q_b` and `o_b`) and `4` (`o_a` and the shared expert). Changes outputs |
 | `LUMA_PF_ATTN_FUSE` | on | Fused norm, ablation and packing kernels around attention |
 | `LUMA_PF_ATTN_FAST` | off | *Experimental.* `1`: the tensor-core attention rounds q and p to one bf16 instead of two (about 1.6x faster attention kernel). Changes outputs |
+| `LUMA_PF_G1_EARLY` | on | When a chunk takes the second GPU several batches of rows (`LUMA_PF_G1_ROWS`), each batch starts as soon as its rows are routed, beside the first GPU's attention over the later rows. Changes outputs at the level of a different split. `0`: all of them after the whole chunk's attention |
+| `LUMA_PF_G1_ROWS` | `18432` | With `LUMA_PF_CHUNK_ADAPT`: most chunk rows the second GPU takes at once (at most three quarters of the largest chunk). A longer chunk goes through in batches of up to two thirds of that, without more of that GPU's VRAM |
+| `LUMA_PF_G1_STREAMS` | `16` | With `LUMA_PF_G1_EARLY`: how many RAM experts a layer the second GPU streams beside its resident ones, the hottest of the ranking. Its PCIe link bounds the useful number |
+| `LUMA_PF_H_BF16` | on | Store a prefill chunk's hyper-connection streams as bf16, the precision every kernel already rounds them to (bit-exact, half the VRAM and traffic); used for prompts without images when the embedding table holds bf16 values. `0` keeps f32 |
 | `LUMA_PF_Q_BF16` | on | Fuse q_b's prefill epilogue (f16 output, t16 post, forward RoPE, bf16 packing) into bf16 q for the fast tensor-core attention kernel; `0` restores the separate f32 passes |
 | `LUMA_PF_ATTN_H64` | on | On `sm_120+` with `LUMA_PF_ATTN_FAST=1`, `LUMA_PF_Q_BF16=1`, and 64 attention heads, run all 64 heads of a query token in one 512-thread block over a shared KV tile (`sparse_attn_tc_fast_qbf16_h64`, bit-exact); `0` uses two 32-head blocks |
 | `LUMA_PF_F16_DIRECT` | on | Feed FP16-accumulated prefill GEMM outputs (`LUMA_DS_PF_FP16_ACC`) directly into fused EXL3 post-Hadamard epilogues without an intermediate `qwp_f16_f32` conversion pass (bit-exact); `0` restores `qwp_f16_f32` |
 | `LUMA_PF_T16_FUSE` | on | Fused packing and pre-Hadamard, vectorized post-processing on EXL3 dense prefill GEMMs |
 | `LUMA_PF_TAIL_DMA` | on | GPU1 and CPU partial sums copied into GPU memory by the copy engine and added in one fused tail kernel, instead of zero-copy adds over PCIe |
 | `LUMA_PF_IDX_CLEAN` | on | GPU-filled indexer positions, fused candidate block-max and masked decoder scoring |
-| `LUMA_PF_ENGRAM_RING` | on | Engram rows expanded pass by pass into a two-slot pinned ring that reuses the staging memory |
+| `LUMA_PF_IDX_FP4` | on | On a GPU of compute capability 12.0 (sm_120a), prefill's indexer scores run on the block-scaled FP4 tensor cores, with the int8 kernel's results (a head's sum too wide for f32 may round differently). `tree` sums the heads in another order (faster, other last bits). `0` keeps the int8 kernel |
+| `LUMA_PF_ENGRAM_RING` | on | Engram rows go up through a two-slot pinned ring that reuses the staging memory: the distinct rows, put in place by the GPU, in a chunk of several passes; else expanded pass by pass |
 | `LUMA_PF_ENGRAM_BF16` | on | Engram rows kept and sent as BF16 bits (exact for these values): half the RAM and PCIe traffic |
 | `LUMA_PF_ENGRAM_SMT` | on | The Engram gather threads run on `LUMA_ENGRAM_CPUS` instead of `LUMA_ALL_CPUS`, so they do not preempt the CPU expert pool |
 | `LUMA_PF_ENGRAM_SCALE_WARM` | on | The first Engram layer's FP8 scale tensor is read into the page cache at load |
@@ -378,7 +384,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_SHIP_OVERLAP` | on | Rows for GPU1 are shipped on GPU0's side stream right after each attention pass, behind the remaining passes |
 | `LUMA_PF_CPU_BATCH` | `12` | Parallel output zeroing, sparse row lists and L3-resident expert batching in the CPU share; `0` = off |
 | `LUMA_DS_PF_FP16_ACC` | `0` | *Experimental.* cuBLAS GEMMs with FP16 accumulation: `1` GPU0's routed experts, `2` also dense attention and the shared expert. Changes outputs |
-| `LUMA_PF_CHUNK_ADAPT` | `0` | *Experimental.* When set above `--chunk` and a prompt exceeds `--chunk` tokens, dynamically carve larger prefill buffers (up to this many tokens) inside the existing elastic-KV prefill slab using a prompt-sized indexer score buffer, keeping all static GPU0 experts intact and falling back to `--chunk` automatically when the slab cannot fit. Changes outputs |
+| `LUMA_PF_CHUNK_ADAPT` | `0` | *Experimental.* When set above `--chunk` and a prompt exceeds `--chunk` tokens, carve larger prefill buffers inside the existing elastic-KV prefill slab: the multiple of 8,192 tokens (at most this many) that cuts the prompt into the fewest chunks and fits, else `--chunk`. The first chunk takes the remainder. A text prompt's chunk takes about half the VRAM per token (`LUMA_PF_H_BF16`). Static GPU0 experts stay in place. Changes outputs |
 
 #### Second GPU in prefill
 

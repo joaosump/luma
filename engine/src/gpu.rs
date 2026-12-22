@@ -19,6 +19,8 @@ pub fn check(r: cu::CUresult, what: &str) -> Result<()> {
 }
 
 const KERNEL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/luma.fatbin"));
+/// `sm120a.cu`, for compute capability 12.0 only (empty when CUDA_ARCHS leaves 120 out)
+const KERNEL_IMAGE_120A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sm120a.fatbin"));
 
 /// [qwen4exp] One physical granule of device memory (CUDA's virtual memory management: `Gpu::vm_granule` bytes), mapped
 /// into a `VmRange` or waiting for one; released on drop.
@@ -163,6 +165,8 @@ pub struct Gpu {
     /// where `launch` goes: the main stream, or the aux stream between `set_aux(true)` and `set_aux(false)`
     cur: Cell<cu::CUstream>,
     module: cu::CUmodule,
+    /// KERNEL_IMAGE_120A on a GPU of compute capability 12.0, else null
+    module_120a: cu::CUmodule,
     blas: Cell<cb::cublasHandle_t>,
     /// a second cuBLAS handle and the stream it is bound to (`gemm_f16_bg`)
     blas_bg: Cell<(cb::cublasHandle_t, cu::CUstream)>,
@@ -245,18 +249,25 @@ impl Gpu {
             check(cu::cuCtxGetStreamPriorityRange(&mut lo, &mut hi), "cuCtxGetStreamPriorityRange")?;
             let mut aux = std::ptr::null_mut();
             check(cu::cuStreamCreateWithPriority(&mut aux, cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32, hi), "cuStreamCreateWithPriority")?;
-            let image = {
-                let mut v = vec![0u64; KERNEL_IMAGE.len().div_ceil(8)];
-                std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, KERNEL_IMAGE.len()).copy_from_slice(KERNEL_IMAGE);
+            // (8-byte aligned)
+            let aligned = |image: &[u8]| {
+                let mut v = vec![0u64; image.len().div_ceil(8)];
+                std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, image.len()).copy_from_slice(image);
                 v
             };
+            let image = aligned(KERNEL_IMAGE);
             let mut module = std::ptr::null_mut();
             // CUDA_ARCHS as build.rs read it (its default when unset): SASS only, so the device's arch must be listed
             let archs = option_env!("CUDA_ARCHS").unwrap_or("86,120");
             check(cu::cuModuleLoadData(&mut module, image.as_ptr() as *const c_void), "cuModuleLoadData").map_err(|e| {
                 anyhow::anyhow!("{e} ({name}: compute capability {major}.{minor}; kernels built for CUDA_ARCHS={archs}, which must list {major}{minor})")
             })?;
-            Ok(Gpu { ordinal, name, sms, l2, arch: (major * 10 + minor) as u32, ctx, stream, side, aux, cur: Cell::new(stream), module, blas: Cell::new(std::ptr::null_mut()), blas_bg: Cell::new((std::ptr::null_mut(), std::ptr::null_mut())), carve: Cell::new((0, 0)) })
+            let mut module_120a = std::ptr::null_mut();
+            if (major, minor) == (12, 0) && !KERNEL_IMAGE_120A.is_empty() {
+                let image = aligned(KERNEL_IMAGE_120A);
+                check(cu::cuModuleLoadData(&mut module_120a, image.as_ptr() as *const c_void), "cuModuleLoadData (sm_120a)")?;
+            }
+            Ok(Gpu { ordinal, name, sms, l2, arch: (major * 10 + minor) as u32, ctx, stream, side, aux, cur: Cell::new(stream), module, module_120a, blas: Cell::new(std::ptr::null_mut()), blas_bg: Cell::new((std::ptr::null_mut(), std::ptr::null_mut())), carve: Cell::new((0, 0)) })
         }
     }
 
@@ -434,7 +445,17 @@ impl Gpu {
     /// y[rows][ldy] (i32) = x[rows][inp] (i8) . w[out][inp]^T (i8), exact i32 accumulation (IMMA tensor
     /// cores); rows, inp, out and ldy multiples of 4
     pub fn gemm_i8(&self, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldy: usize) -> Result<()> {
-        let h = self.blas()?;
+        self.gemm_i8_h(self.blas()?, x, w, y, rows, inp, out, ldy)
+    }
+
+    /// `gemm_i8` on `s` through the second handle
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_i8_bg(&self, s: &BgStream, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldy: usize) -> Result<()> {
+        self.gemm_i8_h(self.blas_bg(s)?, x, w, y, rows, inp, out, ldy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_i8_h(&self, h: cb::cublasHandle_t, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldy: usize) -> Result<()> {
         self.bind();
         let (alpha, beta) = (1i32, 0i32);
         let st = unsafe {
@@ -582,6 +603,17 @@ impl Gpu {
         let mut f = std::ptr::null_mut();
         unsafe { check(cu::cuModuleGetFunction(&mut f, self.module, c.as_ptr()), name)? };
         Ok(Kernel(f))
+    }
+
+    /// A kernel of `sm120a.cu`; None on a GPU of another compute capability than 12.0
+    pub fn kernel_120a(&self, name: &str) -> Result<Option<Kernel>> {
+        if self.module_120a.is_null() {
+            return Ok(None);
+        }
+        let c = CString::new(name)?;
+        let mut f = std::ptr::null_mut();
+        unsafe { check(cu::cuModuleGetFunction(&mut f, self.module_120a, c.as_ptr()), name)? };
+        Ok(Some(Kernel(f)))
     }
 
     pub fn set_smem(&self, k: Kernel, bytes: usize) -> Result<()> {

@@ -16,8 +16,8 @@ change must pass. How to contribute is in [CONTRIBUTING](../CONTRIBUTING.md); th
 
 ## Build
 
-Luma is Rust + CUDA (cudarc driver API, one nvcc fatbin for the architectures in `CUDA_ARCHS`). It began as a fork of
-[dsx](https://github.com/lxe/dsx). Requirements are in the [README](../README.md).
+Luma is Rust + CUDA (cudarc driver API, one nvcc fatbin for the architectures in `CUDA_ARCHS` and a small one for
+`sm_120a`). It began as a fork of [dsx](https://github.com/lxe/dsx). Requirements are in the [README](../README.md).
 
 ```bash
 cd engine
@@ -26,6 +26,8 @@ cargo build --release --features cuda          # CUDA_ARCHS=86 or 86,120 (defaul
 
 - **GPU architectures.** `CUDA_ARCHS` (`build.rs`) lists the compute capabilities compiled, as SASS only (no PTX): the
   default `86,120` runs on 8.6-8.9 and 12.x GPUs; add others to the list (e.g. `CUDA_ARCHS=86,90,120` for an H100).
+  With 120 in it, `src/kernels/sm120a.cu` is compiled as well, for the tensor-core features only compute capability 12.0
+  has; `Gpu::kernel_120a` gives nothing on any other GPU, whose callers keep the `luma.cu` form.
 - **nvcc.** The build finds `nvcc` in `/usr/local/cuda-13/bin`, `/opt/cuda/bin`, `/usr/local/cuda/bin`, then `PATH`;
   `NVCC=/path/to/nvcc` overrides that.
 - **CPU target.** `.cargo/config.toml` builds with `-C target-cpu=native`: the binaries target the build host's CPU

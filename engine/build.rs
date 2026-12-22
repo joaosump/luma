@@ -25,16 +25,18 @@ fn commit() {
     println!("cargo:rustc-env=LUMA_COMMIT={}", commit.as_deref().unwrap_or("unknown"));
 }
 
-/// The CUDA kernels (`src/kernels/luma.cu` and its headers) as one fatbin for the architectures in `CUDA_ARCHS`. A build
-/// script rerun that leaves the kernels, the architectures and nvcc (its path and `--version`) as they were (a new
-/// commit) keeps the fatbin.
+/// The CUDA kernels (`src/kernels/luma.cu` and its headers) as one fatbin for the architectures in `CUDA_ARCHS`, and with
+/// 120 among them `sm120a.cu` as a second one for sm_120a (empty without). A build script rerun that leaves the kernels,
+/// the architectures and nvcc (its path and `--version`) as they were (a new commit) keeps the fatbins.
 fn kernels() {
     println!("cargo:rerun-if-changed=src/kernels");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("luma.fatbin");
+    let out_120a = out.with_file_name("sm120a.fatbin");
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         fs::write(&out, []).unwrap();
+        fs::write(&out_120a, []).unwrap();
         return;
     }
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {
@@ -67,16 +69,24 @@ fn kernels() {
         }
         format!("{:016x}", h.finish())
     };
-    if out.metadata().is_ok_and(|m| m.len() > 0) && fs::read_to_string(&stamp).is_ok_and(|s| s == key) {
+    if out.metadata().is_ok_and(|m| m.len() > 0) && out_120a.exists() && fs::read_to_string(&stamp).is_ok_and(|s| s == key) {
         return;
     }
-    let mut cmd = Command::new(nvcc);
-    cmd.args(flags);
-    for a in &archs {
-        cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+    let compile = |archs: &[&str], src: &str, out: &PathBuf| {
+        let mut cmd = Command::new(&nvcc);
+        cmd.args(flags);
+        for a in archs {
+            cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+        }
+        cmd.args([src, "-o"]).arg(out);
+        let st = cmd.status().expect("nvcc is required for the cuda feature");
+        assert!(st.success(), "kernel compilation failed: {src}");
+    };
+    compile(&archs, "src/kernels/luma.cu", &out);
+    if archs.contains(&"120") {
+        compile(&["120a"], "src/kernels/sm120a.cu", &out_120a);
+    } else {
+        fs::write(&out_120a, []).unwrap();
     }
-    cmd.args(["src/kernels/luma.cu", "-o"]).arg(&out);
-    let st = cmd.status().expect("nvcc is required for the cuda feature");
-    assert!(st.success(), "kernel compilation failed");
     fs::write(&stamp, key).unwrap();
 }

@@ -186,8 +186,9 @@ extern "C" __global__ void t16_post_gu(const float *gate, const float *up, const
 
 // [DS-P23c] Fused routed-expert prefill prologues/epilogues (LUMA_PF_MOE_FUSE, default on; 0: legacy separate kernels).
 // Bit-exact to gather_f16 + 2x t16_pre, t16_post_gu + t16_pre, and t16_post + scatter_add (explicit f16 rounding).
-extern "C" __global__ void gather_t16_pre2(const float *x, const int *rows, __half *dst_g, __half *dst_u,
-                                           const __half *suh_g, const __half *suh_u, int cols, int n_rows) {
+template <class X>
+__device__ __forceinline__ void gather_t16_pre2_body(const X *x, const int *rows, __half *dst_g, __half *dst_u,
+                                                     const __half *suh_g, const __half *suh_u, int cols, int n_rows) {
   pdl_entry();
   const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = cols >> 7, lane = threadIdx.x & 31;
   if (group >= n_rows * groups) return;
@@ -197,7 +198,7 @@ extern "C" __global__ void gather_t16_pre2(const float *x, const int *rows, __ha
   float vg[4], vu[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const float xv = __half2float(__float2half(x[si + j * 32]));
+    const float xv = __half2float(__float2half(hv(x[si + j * 32])));
     vg[j] = __fmul_rn(xv, __half2float(suh_g[c + j * 32]));
     vu[j] = __fmul_rn(xv, __half2float(suh_u[c + j * 32]));
   }
@@ -208,6 +209,14 @@ extern "C" __global__ void gather_t16_pre2(const float *x, const int *rows, __ha
     dst_g[di + j * 32] = __float2half(vg[j] * 0.08838834764831845f);
     dst_u[di + j * 32] = __float2half(vu[j] * 0.08838834764831845f);
   }
+}
+extern "C" __global__ void gather_t16_pre2(const float *x, const int *rows, __half *dst_g, __half *dst_u,
+                                           const __half *suh_g, const __half *suh_u, int cols, int n_rows) {
+  gather_t16_pre2_body(x, rows, dst_g, dst_u, suh_g, suh_u, cols, n_rows);
+}
+extern "C" __global__ void gather_t16_pre2_xb(const __nv_bfloat16 *x, const int *rows, __half *dst_g, __half *dst_u,
+                                              const __half *suh_g, const __half *suh_u, int cols, int n_rows) {
+  gather_t16_pre2_body(x, rows, dst_g, dst_u, suh_g, suh_u, cols, n_rows);
 }
 
 // Fused gather_h + 2x t16_pre from f16 input (GPU1 prefill: gp.x16 is already f16). Bit-exact to gather_h + 2x t16_pre.
@@ -801,6 +810,27 @@ __device__ __forceinline__ __half m1_value(uint32_t st) {
   const uint32_t s = __dp4a(st * 0x83DCD12Du, 0x01010101u, 0x6400u);
   return __hfma(__ushort_as_half((unsigned short)s), __ushort_as_half((unsigned short)0x1eee), __ushort_as_half((unsigned short)0xc931));
 }
+// a weight as the dequant kernels store it: its f16 value, or (unsigned char) pf_m1_i8.cuh's int8 code, (A - 510 + 1) >> 2
+template <class O>
+__device__ __forceinline__ unsigned short m1_elem(uint32_t st) {
+  if constexpr (sizeof(O) == 1) return (unsigned short)((__dp4a(st * 0x83DCD12Du, 0x01010101u, 3u) >> 2) ^ 0x80u);
+  else return __half_as_ushort(m1_value(st));
+}
+// 16 consecutive weights of a row
+__device__ __forceinline__ void m1_store16(__half *out, const unsigned short (&v)[16]) {
+  uint32_t h[8];
+#pragma unroll
+  for (int r = 0; r < 8; r++) h[r] = (uint32_t)v[2 * r] | (uint32_t)v[2 * r + 1] << 16;
+  uint4 *o = (uint4 *)out;
+  o[0] = make_uint4(h[0], h[1], h[2], h[3]);
+  o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+}
+__device__ __forceinline__ void m1_store16(unsigned char *out, const unsigned short (&v)[16]) {
+  uint32_t h[4];
+#pragma unroll
+  for (int r = 0; r < 4; r++) h[r] = (uint32_t)v[4 * r] | (uint32_t)v[4 * r + 1] << 8 | (uint32_t)v[4 * r + 2] << 16 | (uint32_t)v[4 * r + 3] << 24;
+  *(uint4 *)out = make_uint4(h[0], h[1], h[2], h[3]);
+}
 
 // stream bits s0 .. s0 + 127 - sh of a tile (w: its nw MSB-first u32 words; word i0 holds bit s0 at offset sh from its
 // top): hi = bits 0 .. 63, lo = bits 64 .. 127 (its last sh bits zero; sh <= 31, so bit 96 is always there)
@@ -828,8 +858,8 @@ __device__ __forceinline__ int m1_s0(int K2, int c) { return t16_bit_end(K2, 32 
 // the 16 warps reading its column's four words of each tile (repacked K 1.5 / 2 / 2.5 32.3 / 33.4 / 33.6 -> 31.2 / 31.8
 // / 33.7 us on 5120 x 2304, T16 32.1 / 32.8 / 33.5; stored tiles are contiguous and stay direct, 30.3 / 31.1 / 31.9
 // vs T16 30.9 / 31.4 / 32.2; gpu_exl3 dequant_speed on the RTX 3090).
-template <int K2, bool repacked>
-__device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *out, int n, int k, int bx, int by, uint32_t *sw) {
+template <int K2, bool repacked, class O>
+__device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, O *out, int n, int k, int bx, int by, uint32_t *sw) {
   const int kt = k >> 4, nt = n >> 4;
   const int lane = threadIdx.x & 31, ti0 = bx * 32, ti = ti0 + lane, c = threadIdx.x >> 5, tj = by;
   constexpr int nw = 4 * K2, stride = nw + 1;
@@ -856,13 +886,8 @@ __device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *o
 #pragma unroll
     for (int g = 0; g < 4; g++)
 #pragma unroll
-      for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = __half_as_ushort(m1_value(win.at(m1_rel(K2, g, i))));
-    uint32_t h[8];
-#pragma unroll
-    for (int r = 0; r < 8; r++) h[r] = (uint32_t)v[2 * r] | (uint32_t)v[2 * r + 1] << 16;
-    uint4 *o = (uint4 *)(out + (size_t)(tj * 16 + c) * k + ti * 16);
-    o[0] = make_uint4(h[0], h[1], h[2], h[3]);
-    o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+      for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = m1_elem<O>(win.at(m1_rel(K2, g, i)));
+    m1_store16(out + (size_t)(tj * 16 + c) * k + ti * 16, v);
   } else {
     // High-bit integer EXL3 mul1 (K = 4, 5, 6 -> K2 = 8, 10, 12): each g = 0..3 spans 16 + 3*K <= 34 bits with
     // sh_g + 16 + 3*K <= 64, so 2 words (one u64) hold all 4 windows of group g with zero extra registers.
@@ -880,7 +905,7 @@ __device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *o
         const int b0 = s0 + 8 * g * K, wi = (b0 >> 5) % nw, wi1 = wi + 1 == nw ? 0 : wi + 1, sh = b0 & 31;
         const uint64_t v64 = ((uint64_t)sw[lane * stride + wi] << 32) | (uint64_t)sw[lane * stride + wi1];
 #pragma unroll
-        for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = __half_as_ushort(m1_value((uint32_t)(v64 >> (48 - sh - i * K)) & 0xFFFFu));
+        for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = m1_elem<O>((uint32_t)(v64 >> (48 - sh - i * K)) & 0xFFFFu);
       }
     } else {
       if (ti >= kt) return;
@@ -891,19 +916,15 @@ __device__ __forceinline__ void m1_dequant_f16(const unsigned char *w, __half *o
         const uint32_t w0 = __byte_perm(tw[wi], 0, 0x0123), w1 = __byte_perm(tw[wi1], 0, 0x0123);
         const uint64_t v64 = ((uint64_t)w0 << 32) | (uint64_t)w1;
 #pragma unroll
-        for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = __half_as_ushort(m1_value((uint32_t)(v64 >> (48 - sh - i * K)) & 0xFFFFu));
+        for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = m1_elem<O>((uint32_t)(v64 >> (48 - sh - i * K)) & 0xFFFFu);
       }
     }
-    uint32_t h[8];
-#pragma unroll
-    for (int r = 0; r < 8; r++) h[r] = (uint32_t)v[2 * r] | (uint32_t)v[2 * r + 1] << 16;
-    uint4 *o = (uint4 *)(out + (size_t)(tj * 16 + c) * k + ti * 16);
-    o[0] = make_uint4(h[0], h[1], h[2], h[3]);
-    o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    m1_store16(out + (size_t)(tj * 16 + c) * k + ti * 16, v);
   }
 }
 // dequant_m1_f16's per-block work for block (bx, by) of its grid
-__device__ __forceinline__ void m1_dequant_f16_at(int k2, const unsigned char *w, __half *out, int n, int k, int repacked, int bx, int by, uint32_t *sw) {
+template <class O>
+__device__ __forceinline__ void m1_dequant_f16_at(int k2, const unsigned char *w, O *out, int n, int k, int repacked, int bx, int by, uint32_t *sw) {
   if (repacked) {
     if (k2 == 3) m1_dequant_f16<3, true>(w, out, n, k, bx, by, sw);
     else if (k2 == 4) m1_dequant_f16<4, true>(w, out, n, k, bx, by, sw);
@@ -2407,8 +2428,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) m1f_gemv_10_ef(const unsign
 
 // W_inner^T as f16 [n][k] (row = output) for cuBLAS, exllamav3's fp16 values (m1_value), from the dense layout above:
 // grid (ceil(k / 512), n / 16), block 512 (tile row ti = lane of 32 consecutive tiles, output c = warp).
-template <int K2>
-__device__ __forceinline__ void m1x_dequant_k(const unsigned char *w, __half *out, int n, int k) {
+template <int K2, class O>
+__device__ __forceinline__ void m1x_dequant_k(const unsigned char *w, O *out, int n, int k) {
   constexpr int WT = 4 * K2, NU = (m1_rel(K2, 3, 3) + 31) / 32;
   const int kt = k >> 4, nt = n >> 4;
   const int lane = threadIdx.x & 31, ti = blockIdx.x * 32 + lane, c = threadIdx.x >> 5, tj = blockIdx.y;
@@ -2424,13 +2445,8 @@ __device__ __forceinline__ void m1x_dequant_k(const unsigned char *w, __half *ou
 #pragma unroll
   for (int g = 0; g < 4; g++)
 #pragma unroll
-    for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = __half_as_ushort(m1_value(m1x_at<NU>(u, m1_rel(K2, g, i))));
-  uint32_t h[8];
-#pragma unroll
-  for (int r = 0; r < 8; r++) h[r] = (uint32_t)v[2 * r] | (uint32_t)v[2 * r + 1] << 16;
-  uint4 *o = (uint4 *)(out + (size_t)(tj * 16 + c) * k + ti * 16);
-  o[0] = make_uint4(h[0], h[1], h[2], h[3]);
-  o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = m1_elem<O>(m1x_at<NU>(u, m1_rel(K2, g, i)));
+  m1_store16(out + (size_t)(tj * 16 + c) * k + ti * 16, v);
 }
 extern "C" __global__ void dequant_m1x_f16(int k2, const unsigned char *w, __half *out, int n, int k) {
   pdl_entry();
@@ -2441,8 +2457,8 @@ extern "C" __global__ void dequant_m1x_f16(int k2, const unsigned char *w, __hal
 // [DS-P23a] LUMA_PF_ONCE_DQ: coalesced shared-memory dequant_m1x_f16 for K2 = 12 (6-bit EXL3 dense).
 // Collaboratively loads 32 tiles (384 uint4s = 6144 B) into sw[32][49] (bank-conflict-free) with 12-thread coalesced
 // bursts instead of 16 warps x 7 redundant uncoalesced scalar reads per tile. Bit-exact to dequant_m1x_f16.
-extern "C" __global__ void __launch_bounds__(512) dequant_m1x_f16_opt(int k2, const unsigned char *w, __half *out,
-                                                                      int n, int k) {
+template <class O>
+__device__ __forceinline__ void m1x_dequant_opt(int k2, const unsigned char *w, O *out, int n, int k) {
   pdl_entry();
   if (k2 != 12) return;
   constexpr int K2 = 12, WT = 4 * K2, NU = (m1_rel(K2, 3, 3) + 31) / 32, W4 = WT / 4;
@@ -2475,14 +2491,10 @@ extern "C" __global__ void __launch_bounds__(512) dequant_m1x_f16_opt(int k2, co
 #pragma unroll
   for (int g = 0; g < 4; g++)
 #pragma unroll
-    for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = __half_as_ushort(m1_value(m1x_at<NU>(u, m1_rel(K2, g, i))));
-  uint32_t h[8];
-#pragma unroll
-  for (int r = 0; r < 8; r++) h[r] = (uint32_t)v[2 * r] | (uint32_t)v[2 * r + 1] << 16;
-  uint4 *o = (uint4 *)(out + (size_t)(tj * 16 + c) * k + ti * 16);
-  o[0] = make_uint4(h[0], h[1], h[2], h[3]);
-  o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    for (int i = 0; i < 4; i++) v[2 * g + (i & 1) + 8 * (i >> 1)] = m1_elem<O>(m1x_at<NU>(u, m1_rel(K2, g, i)));
+  m1_store16(out + (size_t)(tj * 16 + c) * k + ti * 16, v);
 }
+extern "C" __global__ void __launch_bounds__(512) dequant_m1x_f16_opt(int k2, const unsigned char *w, __half *out, int n, int k) { m1x_dequant_opt(k2, w, out, n, k); }
 
 // t16_post with a row stride: y [rows][ldy] (cols 0..cols) = had128(y) * svh, a warp per 128 values of a row
 extern "C" __global__ void t16_post_ld(float *y, int ldy, const __half *svh, int cols, int rows) {
@@ -2559,17 +2571,16 @@ extern "C" __global__ void t16_post_ld_f16_v4(const __half *src, float *y, int l
 // __fmul_rn), forward RoPE on the last rd dims of each head (rope_pos, same arithmetic), then the bf16 rounding
 // sparse_attn_tc_fast applies to q (pack_bf16: __floats2bfloat162_rn). q is [rows][ldq] bf16 (cols = heads * hd).
 // Bit-exact to qwp_f16_f32 + t16_post_ld_v4 + rope_pos + sparse_attn_tc_fast's q pack. grid ceil(rows * cols/128/4), block 128.
-extern "C" __global__ void q_post_rope_bf16(const __half *s, int lds, const __half *svh, const float *freqs,
-                                            const int *pos, __nv_bfloat16 *q, int rows, int cols, int ldq, int hd, int rd) {
+// `load(r, i, v)`: the four products of row r at index i.
+template <class L>
+__device__ __forceinline__ void q_post_rope_body(L load, int lds, const __half *svh, const float *freqs, const int *pos, __nv_bfloat16 *q, int rows, int cols,
+                                                 int ldq, int hd, int rd) {
   pdl_entry();
   const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = cols >> 7, lane = threadIdx.x & 31;
   if (group >= rows * groups) return;
   const int r = group / groups, c = (group % groups) * 128 + 4 * lane;
-  const uint2 rs = *(const uint2 *)(s + (size_t)r * lds + c);
-  const __half2 s01 = *reinterpret_cast<const __half2 *>(&rs.x);
-  const __half2 s23 = *reinterpret_cast<const __half2 *>(&rs.y);
-  float v[4] = {__half2float(__low2half(s01)), __half2float(__high2half(s01)),
-                __half2float(__low2half(s23)), __half2float(__high2half(s23))};
+  float v[4];
+  load(r, (size_t)r * lds + c, v);
   t16_had128_warp(v, lane);
   const uint2 sv = *(const uint2 *)(svh + c);
   const __half2 h01 = *reinterpret_cast<const __half2 *>(&sv.x);
@@ -2599,6 +2610,14 @@ extern "C" __global__ void q_post_rope_bf16(const __half *s, int lds, const __ha
   }
   const __nv_bfloat162 p01 = __floats2bfloat162_rn(v[0], v[1]), p23 = __floats2bfloat162_rn(v[2], v[3]);
   *(uint2 *)(q + (size_t)r * ldq + c) = make_uint2(*(const uint32_t *)&p01, *(const uint32_t *)&p23);
+}
+extern "C" __global__ void q_post_rope_bf16(const __half *s, int lds, const __half *svh, const float *freqs,
+                                            const int *pos, __nv_bfloat16 *q, int rows, int cols, int ldq, int hd, int rd) {
+  q_post_rope_body([&](int, size_t i, float(&v)[4]) {
+    const uint2 rs = *(const uint2 *)(s + i);
+    const __half2 s01 = *reinterpret_cast<const __half2 *>(&rs.x), s23 = *reinterpret_cast<const __half2 *>(&rs.y);
+    v[0] = __half2float(__low2half(s01)), v[1] = __half2float(__high2half(s01)), v[2] = __half2float(__low2half(s23)), v[3] = __half2float(__high2half(s23));
+  }, lds, svh, freqs, pos, q, rows, cols, ldq, hd, rd);
 }
 
 // [DS-P34] LUMA_PF_T16_FUSE: fused pack_f16 (strided f32 -> f16) + t16_pre (* suh, had128, -> f16) in one launch.

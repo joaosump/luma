@@ -251,9 +251,15 @@ keeps those of q_b, o_b and the Engram projection (any of them) in f16, which ch
   them after the routing and their sum is added back to them, instead of every row both ways over PCIe.
 - Host stalls are kept off the GPU's path, with the same outputs: the router runs before the shared expert and its
   routing comes back through pinned memory while the shared expert runs, so the host plans the experts meanwhile
-  (`LUMA_ROUTE_EARLY`, default on); a chunk's inputs (positions, window rows, embedding rows) go up through pinned
-  buffers with no stream syncs (`LUMA_EMBED_PIN`, default on, chunks of at least 1,024 tokens). The hc mixes' dots
+  (`LUMA_ROUTE_EARLY`, default on); a chunk's position and window tables are made on the GPU, and its embedding rows (each
+  distinct token's once, as stored, for a text prompt and an f16 table) go up through pinned buffers with no stream syncs
+  (`LUMA_EMBED_PIN`, default on, chunks of at least 1,024 tokens). The hc mixes' dots
   run 12 tokens x 12 mixes per block (`hc_dots_t12m12`; `LUMA_HC_DOTS_T=1` one token per block, as before).
+- Longer chunks (`LUMA_PF_CHUNK_ADAPT`, off by default) amortize the streamed experts over more tokens. They fit in the same
+  VRAM because a text chunk's streams are kept as bf16 (`LUMA_PF_H_BF16`) and the second GPU takes the chunk in batches of
+  rows (`LUMA_PF_G1_ROWS`), each started once the router has seen it, beside the first GPU's attention over later rows
+  (`LUMA_PF_G1_EARLY`). GPU0's arithmetic is then the limit rather than PCIe, which is what `LUMA_PF_M1_I8` addresses:
+  EXL3 products on the int8 tensor cores (`kernels/pf_m1_i8.cuh`).
 - The first prompt's one-time costs are paid at load (`LUMA_WARM`, default on; 0 at first use, as before), without
   running the model on any token, so no state, pick count or statistic moves: the pinned staging and the pinned chunk
   inputs (at the full chunk's size) are made, and the GEMM library's handles and kernels are loaded by a product of

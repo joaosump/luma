@@ -343,6 +343,13 @@ pub struct GpuModel<'m> {
     pub images: Vec<(usize, Vec<f32>)>,
     /// image rows of the chunk being prefilled, chunk-local [lo, hi)
     img_rows: Vec<(usize, usize)>,
+    /// LUMA_PF_H_BF16: the current prefill pass keeps `pb.h` as bf16; and whether it is on and the embedding table allows it
+    pf_hb: bool,
+    embed_bf16: bool,
+    /// LUMA_PF_G1_EARLY: the arena experts GPU1 streams for the prefill layer under way
+    g1_pick: Vec<usize>,
+    /// LUMA_PF_IDX_FP4 on a GPU of compute capability 12.0: mxfp4_pack and the prefill indexer's kernel (sm120a.cu)
+    idx_fp4: Option<(crate::gpu::Kernel, crate::gpu::Kernel)>,
     skip_experts: bool,
     prof_host: bool,
     /// a non-finite logit was reported once (step)
@@ -460,6 +467,18 @@ pub(crate) fn pf_chunk_adapt() -> usize {
         std::env::var("LUMA_PF_CHUNK_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
     });
     *V
+}
+
+/// the chunk sizes LUMA_PF_CHUNK_ADAPT=`adapt` may take past `--chunk` (`base`), ascending: every multiple of 8,192 rows
+/// between them, then `adapt` itself
+fn chunk_ladder(base: usize, adapt: usize) -> impl Iterator<Item = usize> {
+    (base / 8192 + 1..adapt.div_ceil(8192)).map(|i| i * 8192).chain([adapt])
+}
+/// GPU1's prefill batches (Gpu1Prefill::batch, slots) for chunks of up to `tmax` rows: the whole chunk of `--chunk` rows
+/// (`base`) in one slot; with LUMA_PF_CHUNK_ADAPT's longer ones at most LUMA_PF_G1_ROWS, and three quarters of a chunk (two
+/// slots of f16 rows and one of f32 sums: as much VRAM as a whole chunk's rows and sums)
+fn g1_batch_rows(tmax: usize, base: usize, sub: usize) -> (usize, usize) {
+    if tmax <= base { (tmax, 1) } else { ((tmax * 3 / 4).min(prefill::pf_g1_rows()).next_multiple_of(sub), 2) }
 }
 
 struct Lend {
@@ -961,7 +980,7 @@ pub const KERNELS: &[&str] = &[
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "store_fp4_e4m3", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "engram_gate_t_f16", "dequant_f16", "to_f16", "qwp_f16_f32", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "gemv_q6p_sk", "gemv_q6g", "dequant_i8_rows", "gather_q8", "swiglu_q8", "scatter_add_q8", "quant_rows_i8", "dequant_q6p_i8_rows", "scale_i32_rows", "dequant_i8_ptq1_rows", "dequant_i8_q2_rows", "dequant_i8_q3k_rows", "dequant_q6p_f16",
     "mxfp4_codes_f32", "indexer_score_i8", "publish_pred", "dequant_f16_x8", "hc_dots_t", "hc_dots_t12m12", "dequant_q2_0_x8", "dequant_ptq1_0_x8",
-    "dequant_i8_iq_rows", "hc_bcast", "hc_post_pre_mb", "kv_finish", "rope_fp8", "l2_prefetch", "l2_prefetch_ld", "gemv_q6p1", "gemv_q6p_sk1", "gemv_f16_1",
+    "dequant_i8_iq_rows", "hc_bcast", "embed_gather", "embed_gather_hb", "prefill_tables", "engram_gather", "hc_post_pre_mb", "kv_finish", "rope_fp8", "l2_prefetch", "l2_prefetch_ld", "gemv_q6p1", "gemv_q6p_sk1", "gemv_f16_1",
     "gemv_f16_sk1", "gemv_bf16_sk1", "router_publish", "combine_defer", "gemv_fp8b32_o", "gemv_fp8b32_o1", "ablate_rows",
     "gemv_bf16_pair",
     // LUMA_ROUTER_PAR (luma.cu router_topk_block)
@@ -978,6 +997,9 @@ pub const KERNELS: &[&str] = &[
     // T16 / EXL3 mul1 experts in prefill (t16.cuh)
     "dequant_t16_f16", "dequant_m1_f16", "dequant_m1_f16_3", "t16_pre", "t16_post", "t16_post_gu",
     "gather_t16_pre2", "t16_post_gu_pre", "t16_post_scatter_add", "t16_post_gu_pre_f16", "t16_post_scatter_add_f16",
+    // their int8 forms (LUMA_PF_M1_I8, pf_m1_i8.cuh)
+    "gather_t16_pre2_i8", "gather_t16_pre2_xb_i8", "t16_post_gu_pre_i8", "t16_post_scatter_add_i8", "dequant_m1_i8_3",
+    "pack_t16_pre_i8", "pack_t16_pre_fp8_i8", "pack_t16_pre_bf16_i8", "pack_h_t16_pre_i8", "t16_post_ld_i8_v4", "q_post_rope_i8", "dequant_m1x_i8", "dequant_m1x_i8_opt",
     // dual-K second run accumulates into out in t16d_post_down_p_*_add
     "t16d_post_down_p_add", "t16d_post_down_p_pf_add",
     // EXL3 mul1 dense matrices (LUMA_DENSE_EXL3, t16.cuh)
@@ -985,6 +1007,9 @@ pub const KERNELS: &[&str] = &[
     "t16_post_ld_v4", "t16_post_ld_f16", "t16_post_ld_f16_v4", "pack_t16_pre", "pack_t16_pre_fp8", "pack_t16_pre_bf16", "q_post_rope_bf16",
     // [DS-P33 / DS-P37 / DS-P39 / DS-P43] LUMA_PF_TAIL_DMA + LUMA_PF_ATTN_FUSE + LUMA_G1_OUT_BF16 + LUMA_PF_ENGRAM_BF16
     "moe_tail_fused", "moe_tail_fused_bf16", "hc_pre_rms_rows", "attn_tail_fused", "qwp_bf16_f32",
+    // LUMA_PF_H_BF16: the prefill kernels over bf16 hc streams
+    "hc_bcast_hb", "hc_dots_t12m12_hb", "hc_pre_hb", "hc_post_hb", "hc_pre_rms_rows_hb", "attn_tail_fused_hb", "moe_tail_fused_hb", "moe_tail_fused_bf16_hb",
+    "engram_gate_t_hb", "engram_gate_t_f16_hb", "attn_tail_fused_xb", "to_f16_xb", "gather_rows_xb", "gather_f16_xb", "gather_t16_pre2_xb",
     "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias",
     // the hybrid prefill's CPU rows, compact (LUMA_HYBRID_ROWS): x gathered for the host, the CPU's sum added back
     "add_rows", "gather_rows",
@@ -1113,6 +1138,12 @@ impl<'m> GpuModel<'m> {
             st.prefetch();
         }
         let g = Gpu::new(ordinal)?;
+        let embed_bf16 = prefill::pf_h_bf16() && prefill::embed_is_bf16(&m.embed);
+        // LUMA_PF_IDX_FP4 (default on): 0 int8 (indexer_score_i8), tree the heads summed as a tree (other last bits, faster)
+        let idx_fp4 = match std::env::var("LUMA_PF_IDX_FP4").as_deref() {
+            Ok("0") => None,
+            v => g.kernel_120a("mxfp4_pack")?.zip(g.kernel_120a(if v == Ok("tree") { "indexer_score_mxfp4_tree" } else { "indexer_score_mxfp4" })?),
+        };
         let mut k = HashMap::new();
         for &n in KERNELS {
             k.insert(n, g.kernel(n)?);
@@ -1375,6 +1406,10 @@ impl<'m> GpuModel<'m> {
             g1p: None,
             images: Vec::new(),
             img_rows: Vec::new(),
+            pf_hb: false,
+            embed_bf16,
+            g1_pick: vec![],
+            idx_fp4,
             xch_dev: (0, 0),
             seq_base: 0,
             layers,
@@ -1442,7 +1477,7 @@ impl<'m> GpuModel<'m> {
         // prefill buffers before the experts take the rest of VRAM (the device memory they take: LUMA_LEND's
         // budget for the tail)
         let free_pre = gm.g.mem_info()?.0;
-        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx)?);
+        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?);
         let pb_vram = free_pre.saturating_sub(gm.g.mem_info()?.0);
         // LUMA_LEND (LUMA_LEND_SLAB=0: the old free / allocate per prompt): the same buffers carved from one
         // slab of that size, which the tail then borrows; LUMA_LEND_EXTRA_MB=N makes the slab N MB larger (taken from
@@ -1465,7 +1500,7 @@ impl<'m> GpuModel<'m> {
                 }
                 let slab_bytes = pb_vm.mapped() * gran;
                 let pb = gm.g.with_carve(pb_vm.ptr, pb_base_bytes, || {
-                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx)?;
+                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?;
                     p.slab_end = gm.g.alloc(1).map(|b| b.ptr).unwrap_or(pb_vm.ptr + pb_base_bytes as u64);
                     Ok(p)
                 })?;
@@ -1477,7 +1512,7 @@ impl<'m> GpuModel<'m> {
             } else {
                 let slab = gm.g.alloc(pb_vram + extra)?;
                 gm.pb = Some(gm.g.with_carve(slab.ptr, slab.bytes, || {
-                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx)?;
+                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?;
                     p.slab_end = gm.g.alloc(1).map(|b| b.ptr).unwrap_or(slab.ptr + slab.bytes as u64);
                     Ok(p)
                 })?);
@@ -1535,7 +1570,8 @@ impl<'m> GpuModel<'m> {
             let g1_chunk = pl.prefill_chunk.max(pf_chunk_adapt());
             let pre1 = if pl.prefill_chunk > 0 {
                 let sub = std::env::var("LUMA_PREFILL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).clamp(1, g1_chunk);
-                g1_chunk * (c.dim * 6 + 64) + sub * (c.dim * 10 + c.inter * 10) + 6 * c.inter * c.dim * 2 + (192 << 20)
+                let (batch, slots) = g1_batch_rows(g1_chunk, pl.prefill_chunk, sub);
+                batch * c.dim * (4 + 2 * slots) + g1_chunk * 64 + sub * (c.dim * 10 + c.inter * 10) + 6 * c.inter * c.dim * 2 + (192 << 20)
             } else {
                 0
             };
@@ -1623,15 +1659,16 @@ impl<'m> GpuModel<'m> {
                 };
                 gm.exp1 = Some(crate::experts::GpuExperts::new(&g1, m, &b)?);
                 if pl.prefill_chunk > 0 {
-                    let g1_chunk = pl.prefill_chunk.max(pf_chunk_adapt());
+                    let g1_tmax = pl.prefill_chunk.max(pf_chunk_adapt());
+                    let g1_batch = g1_batch_rows(g1_tmax, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub);
                     let has_any_ffn_abl = gm.ablate.iter().any(|s| s[ABL_FFN].is_some());
                     let g1_free_pre = g1.mem_info()?.0;
-                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl)?;
+                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl)?;
                     let g1p_vram = g1_free_pre.saturating_sub(g1.mem_info()?.0);
                     if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 && g1p_vram > (64 << 20) {
                         drop(g1p);
                         let slab = g1.alloc(g1p_vram)?;
-                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_chunk, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl))?);
+                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl))?);
                         g1_slab_init = Some(slab);
                     } else {
                         gm.g1p = Some(g1p);
@@ -2056,7 +2093,7 @@ impl<'m> GpuModel<'m> {
         }
         let pb = match ld.parked.take() {
             Some(pb) => pb,
-            None => PrefillBufs::new(&self.g, self.m, ld.tmax, self.max_ctx, self.max_ctx)?,
+            None => PrefillBufs::new(&self.g, self.m, ld.tmax, self.max_ctx, self.max_ctx, false)?,
         };
         if std::env::var_os("LUMA_VRAM_LOG").is_some() {
             let (free, _) = self.g.mem_info()?;
@@ -2253,18 +2290,30 @@ impl<'m> GpuModel<'m> {
                 let slab = self.pb_slab.as_ref().unwrap();
                 let (slab_ptr, slab_bytes) = (slab.ptr, slab.bytes);
                 let score_ctx = (self.pos + n).next_multiple_of(1 << 16).min(self.max_ctx).max(1 << 16);
+                // a text prompt's bf16 rows fit about twice the chunk
+                let narrow = prefill::pf_narrow() && self.images.is_empty() && self.embed_bf16;
                 const DRY: u64 = 1 << 44;
-                let need = self.g.with_carve(DRY, 1 << 40, || {
-                    let probe = PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx)?;
-                    let end = self.g.alloc(1)?.ptr;
-                    drop(probe);
-                    Ok((end - DRY) as usize + 4096)
-                })?;
-                if need <= slab_bytes {
+                // the chunk that cuts the prompt into the fewest, the smallest such (its slack holds prestaged experts)
+                let mut fit: Option<(usize, usize)> = None;
+                for t in chunk_ladder(pb.tmax, adapt) {
+                    let need = self.g.with_carve(DRY, 1 << 40, || {
+                        let probe = PrefillBufs::new(&self.g, self.m, t, self.max_ctx, score_ctx, narrow)?;
+                        let end = self.g.alloc(1)?.ptr;
+                        drop(probe);
+                        Ok((end - DRY) as usize + 4096)
+                    })?;
+                    if need > slab_bytes {
+                        break;
+                    }
+                    if fit.is_none_or(|(f, _)| n.div_ceil(t) < n.div_ceil(f)) {
+                        fit = Some((t, need));
+                    }
+                }
+                if let Some((adapt, need)) = fit {
                     self.g.sync_all()?;
                     self.lend.as_mut().unwrap().adapt_saved = Some(pb);
                     let apb = self.g.with_carve(slab_ptr, slab_bytes, || {
-                        let mut p = PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx)?;
+                        let mut p = PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx, narrow)?;
                         p.slab_end = self.g.alloc(1).map(|b| b.ptr).unwrap_or(slab_ptr + slab_bytes as u64);
                         Ok(p)
                     })?;
@@ -2283,7 +2332,7 @@ impl<'m> GpuModel<'m> {
         // the buffers' extent: the same allocations carved at an address nothing reads
         const DRY: u64 = 1 << 44;
         let need = self.g.with_carve(DRY, 1 << 40, || {
-            let pb = PrefillBufs::new(&self.g, self.m, tmax, self.max_ctx, ctx)?;
+            let pb = PrefillBufs::new(&self.g, self.m, tmax, self.max_ctx, ctx, false)?;
             let end = self.g.alloc(1)?.ptr;
             drop(pb);
             Ok((end - DRY) as usize + 4096)
@@ -2314,7 +2363,7 @@ impl<'m> GpuModel<'m> {
         }
         ld.flag.on.store(true, std::sync::atomic::Ordering::SeqCst);
         let region = (lo, (hi - lo) as usize);
-        let pb = self.g.with_carve(region.0, region.1, || PrefillBufs::new(&self.g, self.m, tmax, self.max_ctx, ctx))?;
+        let pb = self.g.with_carve(region.0, region.1, || PrefillBufs::new(&self.g, self.m, tmax, self.max_ctx, ctx, false))?;
         let ld = self.lend.as_mut().expect("lend");
         ld.kept = Some(region);
         if log {
@@ -5281,25 +5330,31 @@ impl GpuModel<'_> {
         logits.ok_or_else(|| anyhow::anyhow!("empty prompt"))
     }
 
+    /// Where the chunk from `s0` of a `total`-token `prefill(pb, ..)` ends: `pb.tmax` further, the last chunk holding the
+    /// decoder cone or the whole prompt
+    pub fn chunk_end(&self, pb: &PrefillBufs, s0: usize, total: usize) -> usize {
+        let c = &self.m.cfg;
+        let cone = (c.n_layers - 1 - c.cand_layer) * c.window;
+        // LUMA_PF_CHUNK_ADAPT's longer chunks: the first takes the remainder (up to a whole `--chunk`), not the last. It is
+        // the one that waits for its Engram rows to be read; the later chunks' are read meanwhile
+        let len = match self.lend.as_ref().filter(|l| s0 == 0 && l.adapt_saved.is_some()) {
+            Some(l) => (total - (total.div_ceil(pb.tmax).max(1) - 1) * pb.tmax).next_multiple_of(l.tmax).min(pb.tmax),
+            None => pb.tmax,
+        };
+        let e = (s0 + len).min(total);
+        if e < total && total - e < cone { total.saturating_sub(cone).max(s0 + 1) } else { e }
+    }
+
     /// One chunk of `prefill(pb, tokens)`, from `s0` (0 = the call's start): where it ended, and the last
     /// token's logits after the final chunk. The server runs other slots' decode steps between chunks.
     pub fn prefill_step(&mut self, pb: &PrefillBufs, tokens: &[u32], s0: usize) -> Result<(usize, Option<Vec<f32>>)> {
-        let c = &self.m.cfg;
-        let cone = (c.n_layers - 1 - c.cand_layer) * c.window;
         let total = tokens.len();
-        let end = |s0: usize| {
-            let mut e = (s0 + pb.tmax).min(total);
-            if e < total && total - e < cone {
-                e = total.saturating_sub(cone).max(s0 + 1);
-            }
-            e
-        };
         if s0 == 0 {
             self.engram_job_discard();
         }
-        let e = end(s0);
+        let e = self.chunk_end(pb, s0, total);
         if e < total {
-            self.engram_lookahead = tokens[e..end(e)].to_vec();
+            self.engram_lookahead = tokens[e..self.chunk_end(pb, e, total)].to_vec();
         }
         // (prefill_pass reports the dashboard's progress layer by layer)
         let logits = self.prefill_chunk(pb, &tokens[s0..e], e == total)?;

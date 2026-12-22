@@ -17,6 +17,27 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.6.0 - 2026-12-22
+
+On an RTX 5090 + RTX 3090 machine with a 1M context, the opt-in settings below together take a 70K-token DeepSeek
+prefill from 9.23 to 7.36 s, 237K from 30.3 to 23.1 s and a full 1M context from 180 to 140 s. Decode is unchanged.
+
+- DeepSeek prefill (same outputs, on by default):
+  - A chunk's hyper-connection streams and activations are stored as bf16, the precision every kernel already rounds them
+    to (`LUMA_PF_H_BF16`), in about half the VRAM per token, when `LUMA_PF_CHUNK_ADAPT` is set.
+  - On a GPU of compute capability 12.0, the indexer scores run on the block-scaled FP4 tensor cores
+    (`LUMA_PF_IDX_FP4`; 5% off a 1M prefill). `tree` sums in another order: faster, other last bits.
+  - A chunk's position and window tables are made on the GPU, its embedding rows are sent once per distinct token, and
+    the GPU puts its Engram rows in place. Pre-staged experts no longer queue ahead of a chunk's own inputs.
+- DeepSeek prefill (opt-in, changes outputs):
+  - `LUMA_PF_CHUNK_ADAPT` up to 49152: the second GPU takes a longer chunk in batches of rows (`LUMA_PF_G1_ROWS`), so its
+    buffers do not grow, and starts each beside the first GPU's attention (`LUMA_PF_G1_EARLY`,
+    `LUMA_PF_G1_STREAMS`). The first chunk now takes the remainder. With this setting, outputs differ from v1.5.0's for
+    prompts longer than `--chunk`.
+  - `LUMA_PF_M1_I8`: EXL3 matrices multiplied on the int8 tensor cores. `1`, the routed experts on both GPUs, showed no
+    quality loss in our tests. `2` and `4` add the dense matrices; all of them together raised the loss on long prose.
+- The build compiles a second, small kernel image for `sm_120a` when `CUDA_ARCHS` lists 120.
+
 ## v1.5.0 - 2026-12-21
 
 - DeepSeek prefill (bit-exact):

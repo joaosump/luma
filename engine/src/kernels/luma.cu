@@ -8,16 +8,7 @@
 
 #define MAXT 8
 
-// Programmatic dependent launch (gpu.rs sets the launch attribute on sm_90+): the first statement of every
-// kernel. It waits until the stream's previous grids have completed and their writes are visible, then lets the next
-// kernel's blocks be scheduled, so a launch overlaps the kernel before it instead of starting after its completion.
-// No-op on sm_86 and for launches without the attribute.
-__device__ __forceinline__ void pdl_entry() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
-}
+#include "pdl.cuh"
 
 // [qwen4-35b] Bytes [p, p + bytes) requested into L2 by the block's threads, one 128-byte line each in turn: called
 // before pdl_entry with data the previous kernels do not write (weights), it overlaps the next kernel's fetch with the
@@ -40,6 +31,17 @@ __device__ __forceinline__ float warp_max(float v) {
   return v;
 }
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(x)); }
+// LUMA_PF_H_BF16: prefill's hc streams h stored as f32 or as bf16. Every kernel that writes them rounds to bf16 first, so
+// the narrow store loses nothing. hv: a stored value; hset: store an already rounded one; h4: four at a 4-aligned index
+__device__ __forceinline__ float hv(float v) { return v; }
+__device__ __forceinline__ float hv(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ void hset(float &d, float v) { d = v; }
+__device__ __forceinline__ void hset(__nv_bfloat16 &d, float v) { d = __float2bfloat16(v); }
+__device__ __forceinline__ float4 h4(const float *p) { return *(const float4 *)p; }
+__device__ __forceinline__ float4 h4(const __nv_bfloat16 *p) {
+  const uint2 u = *(const uint2 *)p;
+  return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+}
 __device__ __forceinline__ float ld_h(const uint8_t *p) {
   return __half2float(__ushort_as_half((uint16_t)p[0] | ((uint16_t)p[1] << 8)));
 }
@@ -371,28 +373,34 @@ extern "C" __global__ void hc_mixes(const float *fn, const float *h, const float
 }
 
 // y[t] = bf16(sum_k mix[t][moff + k] * h[t][k]); grid T, block 256
-extern "C" __global__ void hc_pre(const float *h, const float *mixes, int moff, float *y, int d) {
+template <class H>
+__device__ __forceinline__ void hc_pre_body(const H *h, const float *mixes, int moff, float *y, int d) {
   pdl_entry();
   int t = blockIdx.x;
   const float *m = mixes + t * 24 + moff;
-  const float *ht = h + (size_t)t * 4 * d;
+  const H *ht = h + (size_t)t * 4 * d;
   for (int i = threadIdx.x; i < d; i += blockDim.x)
-    y[(size_t)t * d + i] = bf16r(m[0] * ht[i] + m[1] * ht[d + i] + m[2] * ht[2 * d + i] + m[3] * ht[3 * d + i]);
+    y[(size_t)t * d + i] = bf16r(m[0] * hv(ht[i]) + m[1] * hv(ht[d + i]) + m[2] * hv(ht[2 * d + i]) + m[3] * hv(ht[3 * d + i]));
 }
+extern "C" __global__ void hc_pre(const float *h, const float *mixes, int moff, float *y, int d) { hc_pre_body(h, mixes, moff, y, d); }
+extern "C" __global__ void hc_pre_hb(const __nv_bfloat16 *h, const float *mixes, int moff, float *y, int d) { hc_pre_body(h, mixes, moff, y, d); }
 
 // h[t][k] = bf16(post[k] x[t] + sum_j comb[j][k] res[t][j]); in place on h (h holds res). grid T, block 256
-extern "C" __global__ void hc_post(float *h, const float *x, const float *mixes, int d) {
+template <class H>
+__device__ __forceinline__ void hc_post_body(H *h, const float *x, const float *mixes, int d) {
   pdl_entry();
   int t = blockIdx.x;
   const float *m = mixes + t * 24;
-  float *ht = h + (size_t)t * 4 * d;
+  H *ht = h + (size_t)t * 4 * d;
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i], xv = x[(size_t)t * d + i];
+    float r0 = hv(ht[i]), r1 = hv(ht[d + i]), r2 = hv(ht[2 * d + i]), r3 = hv(ht[3 * d + i]), xv = x[(size_t)t * d + i];
 #pragma unroll
     for (int k = 0; k < 4; k++)
-      ht[k * d + i] = bf16r(m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
+      hset(ht[k * d + i], bf16r(m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3));
   }
 }
+extern "C" __global__ void hc_post(float *h, const float *x, const float *mixes, int d) { hc_post_body(h, x, mixes, d); }
+extern "C" __global__ void hc_post_hb(__nv_bfloat16 *h, const float *x, const float *mixes, int d) { hc_post_body(h, x, mixes, d); }
 
 // h[t] = 4 copies of embedding row; emb f16 [vocab][d]; grid T
 extern "C" __global__ void embed_hc(const __half *emb, const int *tok, float *h, int d) {
@@ -1336,49 +1344,46 @@ extern "C" __global__ void add_inplace(float *y, const float *x, int n) {
 
 // [DS-P33] LUMA_PF_TAIL_DMA: fused add_inplace(a, g1) + round_bf16 + hc_post in one pass over VRAM (`a` is dead after
 // hc_post so not written back). Bit-exact to add_inplace + round_bf16 + hc_post (`__fadd_rn` prevents FMA). grid T, block 256.
-extern "C" __global__ void moe_tail_fused(float *h, const float *a, const float *g1, const float *mixes, int d, int round) {
+template <class H, class G>
+__device__ __forceinline__ void moe_tail_body(H *h, const float *a, const G *g1, const float *mixes, int d, int round) {
   pdl_entry();
   const int t = blockIdx.x;
   const float *m = mixes + (size_t)t * 24;
-  float *ht = h + (size_t)t * 4 * d;
+  H *ht = h + (size_t)t * 4 * d;
   const float *at = a + (size_t)t * d;
-  const float *gt = g1 ? g1 + (size_t)t * d : nullptr;
+  const G *gt = g1 ? g1 + (size_t)t * d : nullptr;
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float xv = gt ? __fadd_rn(at[i], gt[i]) : at[i];
+    float xv = gt ? __fadd_rn(at[i], hv(gt[i])) : at[i];
     if (round) xv = bf16r(xv);
-    float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i];
+    float r0 = hv(ht[i]), r1 = hv(ht[d + i]), r2 = hv(ht[2 * d + i]), r3 = hv(ht[3 * d + i]);
 #pragma unroll
     for (int k = 0; k < 4; k++)
-      ht[k * d + i] = bf16r(m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
+      hset(ht[k * d + i], bf16r(m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3));
   }
 }
-
+extern "C" __global__ void moe_tail_fused(float *h, const float *a, const float *g1, const float *mixes, int d, int round) {
+  moe_tail_body(h, a, g1, mixes, d, round);
+}
+extern "C" __global__ void moe_tail_fused_hb(__nv_bfloat16 *h, const float *a, const float *g1, const float *mixes, int d, int round) {
+  moe_tail_body(h, a, g1, mixes, d, round);
+}
 // [DS-P39] LUMA_G1_OUT_BF16 (Class A): moe_tail_fused reading GPU1's partial sum as bf16 (halves GPU1 D2H and GPU0 H2D).
 extern "C" __global__ void moe_tail_fused_bf16(float *h, const float *a, const __nv_bfloat16 *g1, const float *mixes, int d, int round) {
-  pdl_entry();
-  const int t = blockIdx.x;
-  const float *m = mixes + (size_t)t * 24;
-  float *ht = h + (size_t)t * 4 * d;
-  const float *at = a + (size_t)t * d;
-  const __nv_bfloat16 *gt = g1 ? g1 + (size_t)t * d : nullptr;
-  for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float xv = gt ? __fadd_rn(at[i], __bfloat162float(gt[i])) : at[i];
-    if (round) xv = bf16r(xv);
-    float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i];
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-      ht[k * d + i] = bf16r(m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
-  }
+  moe_tail_body(h, a, g1, mixes, d, round);
+}
+extern "C" __global__ void moe_tail_fused_bf16_hb(__nv_bfloat16 *h, const float *a, const __nv_bfloat16 *g1, const float *mixes, int d, int round) {
+  moe_tail_body(h, a, g1, mixes, d, round);
 }
 
 // [DS-P37] LUMA_PF_ATTN_FUSE: fused hc_pre(h, mixes, moff=0 -> x) + rmsnorm(x, w -> out, round=1) in one pass (d <= 6144).
 // Bit-exact to hc_pre + rmsnorm (same 32-warp block_sum tree at block=1024, static unrolled register array).
-extern "C" __global__ void hc_pre_rms_rows(const float *h, const float *mixes, const float *w, float *out, int d, float eps) {
+template <class H>
+__device__ __forceinline__ void hc_pre_rms_body(const H *h, const float *mixes, const float *w, float *out, int d, float eps) {
   pdl_entry();
   __shared__ float sh[32];
   const int t = blockIdx.x;
   const float *m = mixes + (size_t)t * 24;
-  const float *ht = h + (size_t)t * 4 * d;
+  const H *ht = h + (size_t)t * 4 * d;
   float *o = out + (size_t)t * d;
   float xv[6];
   float s = 0.f;
@@ -1386,7 +1391,7 @@ extern "C" __global__ void hc_pre_rms_rows(const float *h, const float *mixes, c
   for (int e = 0; e < 6; e++) {
     const int i = threadIdx.x + e * 1024;
     if (i < d) {
-      const float v = bf16r(m[0] * ht[i] + m[1] * ht[d + i] + m[2] * ht[2 * d + i] + m[3] * ht[3 * d + i]);
+      const float v = bf16r(m[0] * hv(ht[i]) + m[1] * hv(ht[d + i]) + m[2] * hv(ht[2 * d + i]) + m[3] * hv(ht[3 * d + i]));
       xv[e] = v;
       s += v * v;
     }
@@ -1399,19 +1404,26 @@ extern "C" __global__ void hc_pre_rms_rows(const float *h, const float *mixes, c
     if (i < d) o[i] = bf16r(w[i] * (xv[e] * r));
   }
 }
+extern "C" __global__ void hc_pre_rms_rows(const float *h, const float *mixes, const float *w, float *out, int d, float eps) {
+  hc_pre_rms_body(h, mixes, w, out, d, eps);
+}
+extern "C" __global__ void hc_pre_rms_rows_hb(const __nv_bfloat16 *h, const float *mixes, const float *w, float *out, int d, float eps) {
+  hc_pre_rms_body(h, mixes, w, out, d, eps);
+}
 
 // [DS-P37] LUMA_PF_ATTN_FUSE: fused ablate_rows(ABL_ATTN, round=0) + hc_post(h, a, mix_a) + hc_pre(h, mix_a -> x) +
 // rmsnorm(x, ffn_norm -> x_out, round=1) in one pass (d <= 6144). `a` is dead after hc_post so not written back.
 // Bit-exact to the four separate launches (same block=1024 block_sum trees, static unrolled register arrays).
-extern "C" __global__ void attn_tail_fused(float *h, const float *a, const float *mixes, const float *abl_v,
-                                           const float *ffn_norm, float *x_out, int d, float eps) {
+template <class H, class X>
+__device__ __forceinline__ void attn_tail_body(H *h, const float *a, const float *mixes, const float *abl_v,
+                                               const float *ffn_norm, X *x_out, int d, float eps) {
   pdl_entry();
   __shared__ float sh[32];
   const int t = blockIdx.x;
   const float *m = mixes + (size_t)t * 24;
-  float *ht = h + (size_t)t * 4 * d;
+  H *ht = h + (size_t)t * 4 * d;
   const float *at = a + (size_t)t * d;
-  float *xt = x_out + (size_t)t * d;
+  X *xt = x_out + (size_t)t * d;
   float av[6];
   if (abl_v) {
     float s = 0.f;
@@ -1443,13 +1455,13 @@ extern "C" __global__ void attn_tail_fused(float *h, const float *a, const float
   for (int e = 0; e < 6; e++) {
     const int i = threadIdx.x + e * 1024;
     if (i < d) {
-      const float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i];
+      const float r0 = hv(ht[i]), r1 = hv(ht[d + i]), r2 = hv(ht[2 * d + i]), r3 = hv(ht[3 * d + i]);
       const float a_i = av[e];
       float hn[4];
 #pragma unroll
       for (int k = 0; k < 4; k++) {
         hn[k] = bf16r(m[4 + k] * a_i + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
-        ht[k * d + i] = hn[k];
+        hset(ht[k * d + i], hn[k]);
       }
       const float x_i = bf16r(m[0] * hn[0] + m[1] * hn[1] + m[2] * hn[2] + m[3] * hn[3]);
       xv[e] = x_i;
@@ -1461,8 +1473,21 @@ extern "C" __global__ void attn_tail_fused(float *h, const float *a, const float
 #pragma unroll
   for (int e = 0; e < 6; e++) {
     const int i = threadIdx.x + e * 1024;
-    if (i < d) xt[i] = bf16r(ffn_norm[i] * (xv[e] * inv));
+    if (i < d) hset(xt[i], bf16r(ffn_norm[i] * (xv[e] * inv)));
   }
+}
+extern "C" __global__ void attn_tail_fused(float *h, const float *a, const float *mixes, const float *abl_v,
+                                           const float *ffn_norm, float *x_out, int d, float eps) {
+  attn_tail_body(h, a, mixes, abl_v, ffn_norm, x_out, d, eps);
+}
+extern "C" __global__ void attn_tail_fused_hb(__nv_bfloat16 *h, const float *a, const float *mixes, const float *abl_v,
+                                              const float *ffn_norm, float *x_out, int d, float eps) {
+  attn_tail_body(h, a, mixes, abl_v, ffn_norm, x_out, d, eps);
+}
+// both h and the FFN's input x as bf16 (PrefillBufs::narrow)
+extern "C" __global__ void attn_tail_fused_xb(__nv_bfloat16 *h, const float *a, const float *mixes, const float *abl_v,
+                                              const float *ffn_norm, __nv_bfloat16 *x_out, int d, float eps) {
+  attn_tail_body(h, a, mixes, abl_v, ffn_norm, x_out, d, eps);
 }
 
 // y[rows[i]] += x[i] for the listed rows (the hybrid prefill's compact CPU sum into the pass's rows: the other rows'
@@ -1481,6 +1506,13 @@ extern "C" __global__ void gather_rows(const float *x, const unsigned *rows, int
   const size_t i = blockIdx.x, r = rows[i];
   const int j = blockIdx.y * blockDim.x + threadIdx.x;
   if (j < d) dst[i * d + j] = x[r * d + j];
+}
+// the same from bf16 rows
+extern "C" __global__ void gather_rows_xb(const __nv_bfloat16 *x, const unsigned *rows, int d, float *dst) {
+  pdl_entry();
+  const size_t i = blockIdx.x, r = rows[i];
+  const int j = blockIdx.y * blockDim.x + threadIdx.x;
+  if (j < d) dst[i * d + j] = hv(x[r * d + j]);
 }
 
 // LUMA_ABLATE: directional ablation of a residual writer's output, y[t] -= (v . y[t]) v, v = sqrt(s) r
@@ -1859,6 +1891,7 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 #include "moe.cuh"
 #include "expert_fast.cuh"
 #include "t16.cuh"  // dsx's T16 experts: decode GEMVs, prefill dequant / Hadamards, repack
+#include "pf_m1_i8.cuh"  // LUMA_PF_M1_I8: prefill's EXL3 products on the int8 tensor cores
 #include "qwen_attn.cuh"  // [qwen4exp] full-attention layers + QSA indexer
 #include "qwen_gdn.cuh"  // [qwen4exp] gated delta net layers: conv, decode step, prefill scans, gated norm
 #include "qwen_mtp.cuh"  // the qwen4exp MTP draft layer (qwen_mtp.rs)
@@ -2368,6 +2401,20 @@ extern "C" __global__ void dequant_f16_x8(int t, const uint8_t *w, const uint8_t
   *(uint4 *)(out + (size_t)r * k + c0) = *(const uint4 *)v;
 }
 
+// Engram rows [rows][per * hd] as f16, piece p of row t being the distinct row u[idx[t][p]] ([hd] bf16): dequant_f16_x8's
+// values of the same rows in place. Eight values a thread; hd % 8 == 0. Grid ((per * hd / 8 + 255) / 256, rows), block 256.
+extern "C" __global__ void engram_gather(const __nv_bfloat16 *u, const uint32_t *idx, __half *out, int per, int hd) {
+  pdl_entry();
+  const int t = blockIdx.y, c = (blockIdx.x * 256 + threadIdx.x) * 8, k = per * hd;
+  if (c >= k) return;
+  __align__(16) __nv_bfloat16 s[8];
+  *(uint4 *)s = *(const uint4 *)(u + (size_t)idx[(size_t)t * per + c / hd] * hd + c % hd);
+  __align__(16) __half v[8];
+#pragma unroll
+  for (int j = 0; j < 8; j++) v[j] = __float2half(__bfloat162float(s[j]));
+  *(uint4 *)(out + (size_t)t * k + c) = *(const uint4 *)v;
+}
+
 // dequant_f16_x8 specialised for the two common expert types: the block header is read once per 8 values and the
 // quants come from contiguous bytes; the per-element arithmetic is dequant_f16's, so the values are identical.
 // Q2_0: 64 weights / 18 B (f16 d, 2-bit codes - 1). grid ((k / 8 + 255) / 256, rows), block 256; k % 64 == 0.
@@ -2418,14 +2465,46 @@ extern "C" __global__ void to_f16(const float *x, __half *y, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] = __float2half(x[i]);
 }
+extern "C" __global__ void to_f16_xb(const __nv_bfloat16 *x, __half *y, int n) {
+  pdl_entry();
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = __float2half(hv(x[i]));
+}
 
 // prefill embedding: h[t][k][:] = x[t][:] for the hc streams k; grid (ceil(d/256), tokens)
-extern "C" __global__ void hc_bcast(const float *x, float *h, int d, int hc) {
+template <class H>
+__device__ __forceinline__ void hc_bcast_body(const float *x, H *h, int d, int hc) {
   pdl_entry();
   int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= d) return;
   float v = x[(size_t)t * d + c];
-  for (int k = 0; k < hc; k++) h[((size_t)t * hc + k) * d + c] = v;
+  for (int k = 0; k < hc; k++) hset(h[((size_t)t * hc + k) * d + c], v);
+}
+extern "C" __global__ void hc_bcast(const float *x, float *h, int d, int hc) { hc_bcast_body(x, h, d, hc); }
+extern "C" __global__ void hc_bcast_hb(const float *x, __nv_bfloat16 *h, int d, int hc) { hc_bcast_body(x, h, d, hc); }
+// the same from the distinct tokens' f16 rows u: token t's row is u[idx[t]]
+template <class H>
+__device__ __forceinline__ void embed_gather_body(const __half *u, const int *idx, H *h, int d, int hc) {
+  pdl_entry();
+  const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= d) return;
+  const float v = __half2float(u[(size_t)idx[t] * d + c]);
+  for (int k = 0; k < hc; k++) hset(h[((size_t)t * hc + k) * d + c], v);
+}
+extern "C" __global__ void embed_gather(const __half *u, const int *idx, float *h, int d, int hc) { embed_gather_body(u, idx, h, d, hc); }
+extern "C" __global__ void embed_gather_hb(const __half *u, const int *idx, __nv_bfloat16 *h, int d, int hc) { embed_gather_body(u, idx, h, d, hc); }
+// a prefill chunk's tables, for tokens p0 .. p0 + tn: positions [tn], window rows [tn][w] (the w tokens up to each: w + the
+// chunk row, or the ring slot of one before the chunk, -1 before token 0), the first hc mix [tn][24] (stream 0 alone).
+// Grid ceil(tn * max(w, 24) / 256), block 256
+extern "C" __global__ void prefill_tables(int *pos, int *widx, float *mix, int p0, int tn, int w) {
+  pdl_entry();
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < tn) pos[i] = p0 + i;
+  if (i < tn * w) {
+    const int q = p0 + i / w - (w - 1) + i % w;
+    widx[i] = q < 0 ? -1 : q >= p0 ? w + q - p0 : q % w;
+  }
+  if (i < tn * 24) mix[i] = i % 24 == 0 ? 1.f : 0.f;
 }
 
 // ---------------------------------------------------------------- prefill helpers
@@ -2467,6 +2546,11 @@ extern "C" __global__ void gather_f16(const float *x, const int *rows, __half *y
   pdl_entry();
   int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c < k) y[(size_t)r * k + c] = __float2half(x[(size_t)rows[r] * k + c]);
+}
+extern "C" __global__ void gather_f16_xb(const __nv_bfloat16 *x, const int *rows, __half *y, int k) {
+  pdl_entry();
+  int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c < k) y[(size_t)r * k + c] = __float2half(hv(x[(size_t)rows[r] * k + c]));
 }
 
 // ---------------------------------------------------------------- int8 prefill for routed experts
@@ -2988,38 +3072,42 @@ extern "C" __global__ void scatter_add(const float *o, const int *rows, float *o
 }
 
 // engram gate for T tokens: h [T][hc][d], kv [T][(hc+1)d]; grid (hc, T), block 1024
-extern "C" __global__ void engram_gate_t(float *h, const float *kv, const float *qk, int d, float eps) {
+template <class H>
+__device__ __forceinline__ void engram_gate_t_body(H *h, const float *kv, const float *qk, int d, float eps) {
   pdl_entry();
   __shared__ float sh[32];
   int k = blockIdx.x, t = blockIdx.y;
-  float *hk = h + ((size_t)t * 4 + k) * d;
+  H *hk = h + ((size_t)t * 4 + k) * d;
   const float *kt = kv + (size_t)t * 5 * d;
   const float *key = kt + (size_t)k * d, *val = kt + (size_t)4 * d;
   float sh2 = 0.f, sk2 = 0.f, sd = 0.f;
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    sh2 += hk[i] * hk[i];
+    sh2 += hv(hk[i]) * hv(hk[i]);
     sk2 += key[i] * key[i];
-    sd += hk[i] * qk[k * d + i] * key[i];
+    sd += hv(hk[i]) * qk[k * d + i] * key[i];
   }
   sh2 = block_sum(sh2, sh);
   sk2 = block_sum(sk2, sh);
   sd = block_sum(sd, sh);
   float dt = sd * rsqrtf(sh2 / d + eps) * rsqrtf(sk2 / d + eps) * rsqrtf((float)d);
   float gt = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(dt), 1e-6f)), dt)));
-  for (int i = threadIdx.x; i < d; i += blockDim.x) hk[i] = bf16r(hk[i] + gt * val[i]);
+  for (int i = threadIdx.x; i < d; i += blockDim.x) hset(hk[i], bf16r(hv(hk[i]) + gt * val[i]));
 }
+extern "C" __global__ void engram_gate_t(float *h, const float *kv, const float *qk, int d, float eps) { engram_gate_t_body(h, kv, qk, d, eps); }
+extern "C" __global__ void engram_gate_t_hb(__nv_bfloat16 *h, const float *kv, const float *qk, int d, float eps) { engram_gate_t_body(h, kv, qk, d, eps); }
 
 // engram_gate_t reading fp16 kv directly from a CUBLAS_COMPUTE_16F projection (LUMA_PF_ENGRAM_FP16_ACC)
-extern "C" __global__ void engram_gate_t_f16(float *h, const __half *kv, const float *qk, int d, float eps) {
+template <class H>
+__device__ __forceinline__ void engram_gate_t_f16_body(H *h, const __half *kv, const float *qk, int d, float eps) {
   pdl_entry();
   __shared__ float sh[32];
   int k = blockIdx.x, t = blockIdx.y;
-  float *hk = h + ((size_t)t * 4 + k) * d;
+  H *hk = h + ((size_t)t * 4 + k) * d;
   const __half *kt = kv + (size_t)t * 5 * d;
   const __half *key = kt + (size_t)k * d, *val = kt + (size_t)4 * d;
   float sh2 = 0.f, sk2 = 0.f, sd = 0.f;
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float hi = hk[i], ki = __half2float(key[i]);
+    float hi = hv(hk[i]), ki = __half2float(key[i]);
     sh2 += hi * hi;
     sk2 += ki * ki;
     sd += hi * qk[k * d + i] * ki;
@@ -3029,8 +3117,10 @@ extern "C" __global__ void engram_gate_t_f16(float *h, const __half *kv, const f
   sd = block_sum(sd, sh);
   float dt = sd * rsqrtf(sh2 / d + eps) * rsqrtf(sk2 / d + eps) * rsqrtf((float)d);
   float gt = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(dt), 1e-6f)), dt)));
-  for (int i = threadIdx.x; i < d; i += blockDim.x) hk[i] = bf16r(hk[i] + gt * __half2float(val[i]));
+  for (int i = threadIdx.x; i < d; i += blockDim.x) hset(hk[i], bf16r(hv(hk[i]) + gt * __half2float(val[i])));
 }
+extern "C" __global__ void engram_gate_t_f16(float *h, const __half *kv, const float *qk, int d, float eps) { engram_gate_t_f16_body(h, kv, qk, d, eps); }
+extern "C" __global__ void engram_gate_t_f16_hb(__nv_bfloat16 *h, const __half *kv, const float *qk, int d, float eps) { engram_gate_t_f16_body(h, kv, qk, d, eps); }
 
 // y = bf16(y) elementwise over n, plus add (y += x) variants are add_inplace / round_bf16
 
@@ -3227,8 +3317,8 @@ __device__ __forceinline__ float hc_dot4(float4 a, float4 b) {
 // (M+1)*T values at once: every warp's warp_sum of a value lands in sh[value][warp], then one warp sums lanes l < nw
 // (others 0) of that value with warp_sum, exactly as block_sum's warp 0 does, so the dots are bit-identical
 // (tests/gpu_hc_dots.rs). Tokens past n (last token block) load nothing and store nothing.
-template <int T, int M>
-__device__ __forceinline__ void hc_dots_tok(const float *fn, const float *h, float *dots, int hcd, float eps, int n) {
+template <int T, int M, class H>
+__device__ __forceinline__ void hc_dots_tok(const float *fn, const H *h, float *dots, int hcd, float eps, int n) {
   pdl_entry();
   constexpr int NV = (M + 1) * T;  // M*T accs, then T ss
   __shared__ float sh[NV * 32];
@@ -3249,7 +3339,7 @@ __device__ __forceinline__ void hc_dots_tok(const float *fn, const float *h, flo
       for (int i = 0; i < M; i++) wv[i] = *(const float4 *)(fn + (size_t)(i0 + i) * hcd + j);
 #pragma unroll
       for (int t = 0; t < T; t++) {
-        float4 xv = t < nt ? *(const float4 *)(h + (size_t)(t0 + t) * hcd + j) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 xv = t < nt ? h4(h + (size_t)(t0 + t) * hcd + j) : make_float4(0.f, 0.f, 0.f, 0.f);
         ss[t] = __fadd_rn(ss[t], hc_dot4(xv, xv));
 #pragma unroll
         for (int i = 0; i < M; i++) acc[t][i] = __fadd_rn(acc[t][i], hc_dot4(wv[i], xv));
@@ -3258,7 +3348,7 @@ __device__ __forceinline__ void hc_dots_tok(const float *fn, const float *h, flo
       float4 xv[T];
 #pragma unroll
       for (int t = 0; t < T; t++) {
-        xv[t] = t < nt ? *(const float4 *)(h + (size_t)(t0 + t) * hcd + j) : make_float4(0.f, 0.f, 0.f, 0.f);
+        xv[t] = t < nt ? h4(h + (size_t)(t0 + t) * hcd + j) : make_float4(0.f, 0.f, 0.f, 0.f);
         ss[t] = __fadd_rn(ss[t], hc_dot4(xv[t], xv[t]));
       }
 #pragma unroll
@@ -3296,6 +3386,10 @@ __device__ __forceinline__ void hc_dots_tok(const float *fn, const float *h, flo
 #define HC_DOTS_TOK(T, M)                                                                                              \
   extern "C" __global__ void __launch_bounds__(256)                                                                    \
       hc_dots_t##T##m##M(const float *fn, const float *h, float *dots, int hcd, float eps, int n) {                   \
+    hc_dots_tok<T, M>(fn, h, dots, hcd, eps, n);                                                                       \
+  }                                                                                                                    \
+  extern "C" __global__ void __launch_bounds__(256)                                                                    \
+      hc_dots_t##T##m##M##_hb(const float *fn, const __nv_bfloat16 *h, float *dots, int hcd, float eps, int n) {      \
     hc_dots_tok<T, M>(fn, h, dots, hcd, eps, n);                                                                       \
   }
 // T x M tuned on the 3090 (tests/gpu_hc_dots.rs, n = 2048 / 16384, hc_dots_t 0.583 / 4.138 ms): 12x12 0.359 / 2.690 ms,
