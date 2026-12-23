@@ -17,6 +17,16 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.7.0 - 2026-12-23
+
+- DeepSeek: the first Engram layer's scales are held in RAM at 2 bits per value (`LUMA_ENGRAM_SCALE_PACK`, on by
+  default): 0.77 GB of locked memory for V4.1 Flash instead of 3.07 GB of page cache, the same values, so outputs do not
+  change. A long prompt's row reads used to push them out of the page cache, and every decode step then waited for the
+  storage: on the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5), replies after a
+  45K-token conversation go from 83.8 to 86.7 tokens/s and after a 138K-token one from 81.0 to 84.3, and their speed
+  varies less from one start to the next. Needs an FP8 Engram table and `LUMA_ENGRAM_WARM_MARGIN_GB` of RAM left at
+  load; otherwise the scales are warmed in the page cache as before.
+
 ## v1.6.1 - 2026-12-22
 
 - DeepSeek prompt cache:

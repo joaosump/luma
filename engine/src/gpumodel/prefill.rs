@@ -492,6 +492,13 @@ fn pf_engram_smt() -> bool {
     *ON
 }
 
+/// LUMA_ENGRAM_SCALE_PACK=N (default 1; 0 off): the first N Engram layers' FP8 scales in RAM (engram_scales.rs). Decode's
+/// first Engram layer waits for its rows, and a scale that has left the page cache is one more read of the storage.
+fn engram_scale_pack() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_ENGRAM_SCALE_PACK").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+    *N
+}
+
 /// [DS-P40] LUMA_PF_ENGRAM_SCALE_WARM (default on; =0 off): warm engram_layers[0]'s FP8 scale tensor into OS page cache at load.
 fn pf_engram_scale_warm() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_ENGRAM_SCALE_WARM").is_ok_and(|v| v == "0"));
@@ -818,26 +825,28 @@ impl GpuModel<'_> {
             self.chunk_in = Some(ChunkIn::new(&self.g, tmax.max(pf_chunk_adapt()), c.dim)?);
         }
         let t_in = t1.elapsed();
-        let (shapes, t_gemm, eng_warm) = std::thread::scope(|s| -> Result<_> {
-            let eng_h = if pf_engram_scale_warm() {
-                self.m.engram.as_ref().map(|tabs| s.spawn(move || tabs.warm_scale(0)))
-            } else {
-                None
-            };
+        let (shapes, t_gemm, eng_note) = std::thread::scope(|s| -> Result<_> {
+            let eng_h = self.m.engram.as_ref().map(|tabs| {
+                s.spawn(move || -> Result<String> {
+                    let mut note = String::new();
+                    for li in 0..engram_scale_pack() {
+                        if let Some((bytes, odd, secs)) = tabs.pack_scales(li)? {
+                            note += &format!(", engram L{li} scales packed {secs:.2} s ({:.2} GB in RAM, {odd} rows whole)", bytes as f64 / 1e9);
+                        }
+                    }
+                    if tabs.packed_scales(0).is_none() && pf_engram_scale_warm() && let Some((bytes, secs)) = tabs.warm_scale(0)? {
+                        note += &format!(", engram L0 scales {secs:.2} s ({:.2} GB)", bytes as f64 / 1e9);
+                    }
+                    Ok(note)
+                })
+            });
             let t2 = std::time::Instant::now();
             let shapes = self.warm_gemm()?;
             let t_gemm = t2.elapsed();
-            let eng_warm = match eng_h {
-                Some(h) => h.join().expect("engram warm_scale thread")?,
-                None => None,
-            };
-            Ok((shapes, t_gemm, eng_warm))
+            let eng_note = eng_h.map_or(Ok(String::new()), |h| h.join().expect("engram scales thread"))?;
+            Ok((shapes, t_gemm, eng_note))
         })?;
         let s = |d: std::time::Duration| d.as_secs_f64();
-        let eng_note = match eng_warm {
-            Some((bytes, secs)) => format!(", engram L0 scales {:.2} s ({:.2} GB)", secs, bytes as f64 / 1e9),
-            None => String::new(),
-        };
         eprintln!(
             "warm-up at load: {:.2} s (pinned staging {:.2} s, chunk inputs {:.2} s, GEMM library {:.2} s over {shapes} products{eng_note}; LUMA_WARM=0: at first use)",
             s(t0.elapsed()),

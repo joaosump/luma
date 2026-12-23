@@ -268,8 +268,8 @@ keeps those of q_b, o_b and the Engram projection (any of them) in f16, which ch
 - Further prefill fusions are on by default and bit-exact, each with a `=0` switch listed in
   [settings](settings.md#deepseek-v41-flash): fused routed-expert prologues and epilogues and once-per-layer dense
   dequantization (`LUMA_PF_MOE_FUSE`, `LUMA_PF_ONCE_DQ`), a two-slot pinned Engram ring and GPU-filled indexer
-  positions (`LUMA_PF_ENGRAM_RING`, `LUMA_PF_IDX_CLEAN`), the first Engram layer's scales warmed at load and Engram rows
-  read by O_DIRECT and sent as BF16 (`LUMA_PF_ENGRAM_SCALE_WARM` and its sub-switches), GPU1 input transfers overlapped
+  positions (`LUMA_PF_ENGRAM_RING`, `LUMA_PF_IDX_CLEAN`), the first Engram layer's scales packed in RAM at load
+  (`LUMA_ENGRAM_SCALE_PACK`) and Engram rows read by O_DIRECT and sent as BF16 (`LUMA_PF_ENGRAM_ODIRECT`, `LUMA_PF_ENGRAM_BF16`), GPU1 input transfers overlapped
   and CPU MoE batching (`LUMA_PF_SHIP_OVERLAP`, `LUMA_PF_CPU_BATCH`), the next expert dequantized ahead and parallel
   gate / up streams (`LUMA_PREFILL_DQ_AHEAD`, `LUMA_PREFILL_GU_PAR`).
 

@@ -400,6 +400,8 @@ pub struct EngramTables {
     /// [DS-P43] per engram layer: optional read-only mmap of warmed FP8 scale tensor `(Mmap, page_offset_skip)`
     /// (`LUMA_PF_ENGRAM_MMAP`, default on; =0 off). Populated by `warm_scale` so `read_row_odirect` skips scale `pread`.
     pub scale_maps: Vec<std::sync::OnceLock<(memmap2::Mmap, usize)>>,
+    /// per engram layer: its scales in RAM (LUMA_ENGRAM_SCALE_PACK), then never read from the file
+    pub scales: Vec<std::sync::OnceLock<crate::engram_scales::PackedScales>>,
 }
 
 /// [DS-P43] LUMA_PF_ENGRAM_MMAP (default on; =0 off): mmap warmed FP8 scale tensor in `warm_scale` so
@@ -410,6 +412,28 @@ fn pf_engram_mmap() -> bool {
 }
 
 impl EngramTables {
+    /// engram layer `li`'s scales in RAM, if packed
+    pub fn packed_scales(&self, li: usize) -> Option<&crate::engram_scales::PackedScales> {
+        self.scales.get(li)?.get()
+    }
+
+    /// LUMA_ENGRAM_SCALE_PACK: engram layer `li`'s scales into RAM (engram_scales.rs), if MemAvailable leaves them
+    /// LUMA_ENGRAM_WARM_MARGIN_GB. Returns their bytes in RAM, the rows kept whole and the seconds; None if they stay in
+    /// the file.
+    pub fn pack_scales(&self, li: usize) -> Result<Option<(usize, usize, f64)>> {
+        let (Some(slot), Some(parts)) = (self.scales.get(li), self.parts.get(li)) else { return Ok(None) };
+        if self.fmt != EngramFmt::Fp8 || parts.len() != 2 || slot.get().is_some() || !ram_for(self.rows[li] * 2) {
+            return Ok(None);
+        }
+        let t0 = std::time::Instant::now();
+        let p = parts[1];
+        let direct = self.direct_files.get(p.file).and_then(|f| f.as_ref());
+        let Some(s) = crate::engram_scales::PackedScales::load(&self.files[p.file], direct, p, self.rows[li], 8)? else { return Ok(None) };
+        let (bytes, odd) = s.size();
+        let _ = slot.set(s);
+        Ok(Some((bytes, odd, t0.elapsed().as_secs_f64())))
+    }
+
     /// bytes of one staged row (its parts back to back)
     pub fn row_bytes(&self) -> usize {
         self.parts[0].iter().map(|p| p.bytes).sum()
@@ -442,7 +466,9 @@ impl EngramTables {
         anyhow::ensure!(row < self.rows[li], "engram row {row} out of range ({} rows)", self.rows[li]);
         let mut at = 0;
         for (pi, p) in self.parts[li].iter().enumerate() {
-            if self.fmt == EngramFmt::Fp8 && pi == 1
+            if pi == 1 && let Some(s) = self.packed_scales(li) {
+                raw[at..at + p.bytes].copy_from_slice(&s.row(row));
+            } else if self.fmt == EngramFmt::Fp8 && pi == 1
                 && let Some((map, skip)) = self.scale_maps.get(li).and_then(|c| c.get())
             {
                 let so = *skip + row as usize * p.bytes;
@@ -476,7 +502,9 @@ impl EngramTables {
             self.files[pw.file].read_exact_at(&mut raw[..pw.bytes], off)?;
         }
         let ps = parts[1];
-        if let Some((map, mskip)) = self.scale_maps.get(li).and_then(|c| c.get()) {
+        if let Some(s) = self.packed_scales(li) {
+            raw[pw.bytes..pw.bytes + ps.bytes].copy_from_slice(&s.row(row));
+        } else if let Some((map, mskip)) = self.scale_maps.get(li).and_then(|c| c.get()) {
             let so = *mskip + row as usize * ps.bytes;
             raw[pw.bytes..pw.bytes + ps.bytes].copy_from_slice(&map[so..so + ps.bytes]);
         } else {
@@ -533,19 +561,7 @@ impl EngramTables {
         if total == 0 {
             return Ok(None);
         }
-        // Check MemAvailable from /proc/meminfo so we never crowd out RAM or trigger swap.
-        // Clean file-backed page cache is immediately reclaimable by the OS; a 3 GiB safety margin
-        // leaves ample room for runtime scratch while allowing warming on tight-RAM arena configs.
-        let margin_gb = std::env::var("LUMA_ENGRAM_WARM_MARGIN_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3);
-        let avail_bytes = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| {
-                s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| {
-                    l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).map(|kb| kb * 1024)
-                })
-            })
-            .unwrap_or(0);
-        if avail_bytes < total as u64 + margin_gb * 1024 * 1024 * 1024 {
+        if !ram_for(total as u64) {
             return Ok(None);
         }
         let t0 = std::time::Instant::now();
@@ -579,6 +595,18 @@ impl EngramTables {
     }
 }
 
+/// Whether `bytes` more leave LUMA_ENGRAM_WARM_MARGIN_GB of MemAvailable, so nothing crowds out RAM or triggers swap.
+/// Clean file-backed page cache is immediately reclaimable by the OS; a 3 GiB margin leaves ample room for runtime scratch
+/// on tight-RAM arena configs.
+fn ram_for(bytes: u64) -> bool {
+    let margin_gb = std::env::var("LUMA_ENGRAM_WARM_MARGIN_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3);
+    let avail = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(0, |kb| kb * 1024);
+    avail >= bytes + (margin_gb << 30)
+}
+
 unsafe extern "C" {
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
 }
@@ -592,7 +620,7 @@ fn open_random(p: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
-fn open_direct_opt(p: &Path) -> Option<std::fs::File> {
+pub(crate) fn open_direct_opt(p: &Path) -> Option<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(p).ok()
 }
@@ -761,8 +789,7 @@ fn engram_tables(cfg: &Config, src: &Path) -> Result<EngramTables> {
             })
             .collect();
         // the shard that holds the table (its offset is within that file): Gguf::open read every split shard
-        let scale_maps = (0..parts.len()).map(|_| std::sync::OnceLock::new()).collect();
-        return Ok(EngramTables { fmt: EngramFmt::Gguf(t.ty), files: vec![open_random(&g.paths[t.shard])?], direct_files: vec![None], parts, rows: cfg.engram_rows.clone(), scale_maps });
+        return Ok(EngramTables { fmt: EngramFmt::Gguf(t.ty), files: vec![open_random(&g.paths[t.shard])?], direct_files: vec![None], parts, rows: cfg.engram_rows.clone(), scale_maps: vec![], scales: vec![] });
     }
     let names: Vec<(String, String)> = cfg
         .engram_layers
@@ -781,7 +808,8 @@ fn engram_tables(cfg: &Config, src: &Path) -> Result<EngramTables> {
     let files = st.files.iter().map(|p| open_random(p)).collect::<Result<_>>()?;
     let direct_files = st.files.iter().map(|p| open_direct_opt(p)).collect();
     let scale_maps = (0..parts.len()).map(|_| std::sync::OnceLock::new()).collect();
-    Ok(EngramTables { fmt: EngramFmt::Fp8, files, direct_files, parts, rows, scale_maps })
+    let scales = (0..parts.len()).map(|_| std::sync::OnceLock::new()).collect();
+    Ok(EngramTables { fmt: EngramFmt::Fp8, files, direct_files, parts, rows, scale_maps, scales })
 }
 
 fn ropes(cfg: &Config) -> (Rope, Rope) {
@@ -1549,6 +1577,7 @@ mod tests {
             parts: vec![],
             rows: vec![],
             scale_maps: vec![],
+            scales: vec![],
         };
         let mut f32_out = vec![0f32; hd];
         let mut bf16_out = vec![0u16; hd];

@@ -274,20 +274,26 @@ fn rows(m: &Model, tabs: &EngramTables, nl: usize, hist: &[i64]) -> Result<Vec<V
 }
 
 /// Queue the reads of the engram layers `layers`' rows (`ids`, from `rows`) into `raw` (per row: its parts back to back),
-/// user_data `tag | parts * row slot + part`; returns how many. With `dio`, layer 0's parts are read by O_DIRECT into its
-/// bounce buffer (two blocks per read, slot `parts * row + part`), for `gather` to copy into `raw`.
+/// user_data `tag | parts * row slot + part`; returns how many. Scales held in RAM (LUMA_ENGRAM_SCALE_PACK) are copied
+/// into `raw` here instead of read. With `dio`, layer 0's parts are read by O_DIRECT into its bounce buffer (two blocks per
+/// read, slot `parts * row + part`), for `gather` to copy into `raw`.
 #[allow(clippy::too_many_arguments)]
 fn queue(m: &Model, tabs: &EngramTables, ids: &[Vec<u64>], layers: std::ops::Range<usize>, ring: &mut IoUring, raw: &mut [u8], tag: u64, dio: Option<&Direct>) -> usize {
     let c = &m.cfg;
     let per = (c.engram_ngram - 1) * c.engram_heads;
     let (rb, np) = (tabs.row_bytes(), tabs.parts[0].len());
-    let n = np * per * layers.len();
+    let mut n = 0;
     let mut sq = ring.submission();
     for e in layers {
         for (k, &row) in ids[e].iter().enumerate() {
             let i = (e * per + k) as u64;
             let mut at = (e * per + k) * rb;
             for (pi, p) in tabs.parts[e].iter().enumerate() {
+                if pi == 1 && let Some(s) = tabs.packed_scales(e) {
+                    raw[at..at + p.bytes].copy_from_slice(&s.row(row));
+                    at += p.bytes;
+                    continue;
+                }
                 let off = p.off + row * p.bytes as u64;
                 let ud = tag | (np as u64 * i + pi as u64);
                 let read = match dio.filter(|_| e == 0) {
@@ -303,6 +309,7 @@ fn queue(m: &Model, tabs: &EngramTables, ids: &[Vec<u64>], layers: std::ops::Ran
                 };
                 // the ring holds a request's reads and one speculative set, and each request reaps all of its own
                 unsafe { sq.push(&read) }.expect("io_uring queue sized for a request and a speculative set");
+                n += 1;
                 at += p.bytes;
             }
         }
@@ -362,7 +369,7 @@ fn gather(m: &Model, tabs: &EngramTables, hist: &[i64], ring: &mut IoUring, raw:
     }
     // the layers read: [first, cut) submitted and reaped before [cut, nl) is queued
     let cut = if split && first == 0 { nl.min(1) } else { first };
-    let (mut left, mut err) = (vec![np * per; nl], None);
+    let (mut left, mut err): (Vec<usize>, _) = ((0..nl).map(|e| per * (np - tabs.packed_scales(e).is_some() as usize)).collect(), None);
     for layers in [first..cut, cut..nl] {
         // a failed read fails the request: the later layers are not read
         if layers.is_empty() || err.is_some() {

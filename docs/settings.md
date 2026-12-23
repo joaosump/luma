@@ -375,8 +375,9 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_ENGRAM_RING` | on | Engram rows go up through a two-slot pinned ring that reuses the staging memory: the distinct rows, put in place by the GPU, in a chunk of several passes; else expanded pass by pass |
 | `LUMA_PF_ENGRAM_BF16` | on | Engram rows kept and sent as BF16 bits (exact for these values): half the RAM and PCIe traffic |
 | `LUMA_PF_ENGRAM_SMT` | on | The Engram gather threads run on `LUMA_ENGRAM_CPUS` instead of `LUMA_ALL_CPUS`, so they do not preempt the CPU expert pool |
-| `LUMA_PF_ENGRAM_SCALE_WARM` | on | The first Engram layer's FP8 scale tensor is read into the page cache at load |
-| `LUMA_ENGRAM_WARM_MARGIN_GB` | `3` | Minimum available host RAM margin (GiB) required to warm the first Engram layer's FP8 scale tensor into page cache at load |
+| `LUMA_ENGRAM_SCALE_PACK` | `1` | `N`: the first N Engram layers' FP8 scales are held in locked RAM at 2 bits per value (0.77 GB each for V4.1 Flash, a quarter of the tensor, the same values), so neither decode nor prefill reads them from storage. In the page cache they are evicted by a long prompt's row reads, and every decode step then waits for them. Needs an FP8 table and `LUMA_ENGRAM_WARM_MARGIN_GB` of RAM left; `0` turns it off |
+| `LUMA_PF_ENGRAM_SCALE_WARM` | on | The first Engram layer's FP8 scale tensor is read into the page cache at load, when it is not packed (`LUMA_ENGRAM_SCALE_PACK`) |
+| `LUMA_ENGRAM_WARM_MARGIN_GB` | `3` | Available host RAM (GiB) that must remain to pack or warm an Engram layer's FP8 scales at load |
 | `LUMA_PF_ENGRAM_FP16_ACC` | off | *Experimental.* `1`: use cuBLAS FP16 accumulation with `engram_gate_t_f16` for the multi-pass Engram KV projection in prefill. Changes outputs |
 | `LUMA_PF_ENGRAM_ODIRECT` | on | The first Engram layer's FP8 weights are read with O_DIRECT in prefill, so they do not evict the warmed scales |
 | `LUMA_PF_ENGRAM_MMAP` | on | The warmed scale tensor is read from a memory mapping instead of one `pread` per row |

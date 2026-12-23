@@ -14,6 +14,7 @@ pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod dspark;
+pub mod engram_scales;
 #[cfg(feature = "cuda")]
 pub mod experts;
 // LUMA_FCACHE_GB: the adaptive cache of hot file-tier experts
