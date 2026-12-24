@@ -1292,9 +1292,9 @@ impl<'m> GpuModel<'m> {
                 idx_k: upo(&l.idx_k)?,
                 idx_k_norm: upv(&l.idx_k_norm)?,
                 // the hc fn matrices are F16 in the GGUF; the reference keeps them as f32 copies of those f16 values
-                hc_attn: (f16mat(&l.hc_attn_fn, 24)?, f32buf(&g, &l.hc_attn_scale)?, f32buf(&g, &l.hc_attn_base)?),
-                hc_ffn: (f16mat(&l.hc_ffn_fn, 24)?, f32buf(&g, &l.hc_ffn_scale)?, f32buf(&g, &l.hc_ffn_base)?),
-                gate_w: bf16mat(&l.gate_w, c.n_experts)?,
+                hc_attn: (f16mat(&l.hc_attn_fn.read(), 24)?, f32buf(&g, &l.hc_attn_scale)?, f32buf(&g, &l.hc_attn_base)?),
+                hc_ffn: (f16mat(&l.hc_ffn_fn.read(), 24)?, f32buf(&g, &l.hc_ffn_scale)?, f32buf(&g, &l.hc_ffn_base)?),
+                gate_w: bf16mat(&l.gate_w.read(), c.n_experts)?,
                 gate_bias: f32buf(&g, &l.gate_bias)?,
                 gate_bias_vl: l.gate_bias_vl.as_ref().map(|b| f32buf(&g, b)).transpose()?,
                 sh_gate: up(&l.sh_gate)?,

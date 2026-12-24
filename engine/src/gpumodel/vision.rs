@@ -1,10 +1,11 @@
 //! V4.1's vision tower on GPU0 at prefill time: DeepSeek ViT (32 blocks, full attention, 2D RoPE) and the 3x3
-//! aligner, as `inference/vision.py`. Weights stay in host memory and stream in one block at a time, so the
-//! expert cache keeps its VRAM; activations are f32, GEMM inputs bf16.
+//! aligner, as `inference/vision.py`. Weights stream in one block at a time, so the expert cache keeps its VRAM, from the
+//! file's mapping (read ahead when an image arrives), so the expert arena keeps its RAM; activations are f32, GEMM
+//! inputs bf16.
 
 use super::GpuModel;
 use crate::gpu::{Arg, Gpu, Kernel};
-use crate::safetensors::SafeTensors;
+use crate::safetensors::{SafeTensors, StTensor};
 use crate::vision::{IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START, ImageInput, PATCH};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
@@ -23,23 +24,24 @@ const MC: usize = 2048;
 struct Block {
     norm1: Vec<f32>,
     norm2: Vec<f32>,
-    wqkv: Vec<u16>,
+    wqkv: StTensor,
     bqkv: Vec<f32>,
-    wo: Vec<u16>,
+    wo: StTensor,
     bo: Vec<f32>,
-    w1: Vec<u16>,
-    w2: Vec<u16>,
+    w1: StTensor,
+    w2: StTensor,
 }
 
-/// The vision weights (bf16 in the checkpoint), kept on the host.
+/// The vision weights (bf16 in the checkpoint): the matrices in the file's mapping, norms and biases in memory.
 pub struct VisionWeights {
+    st: SafeTensors,
     blocks: Vec<Block>,
-    patch_w: Vec<u16>,
+    patch_w: StTensor,
     patch_b: Vec<f32>,
     norm: Vec<f32>,
-    al_w1: Vec<u16>,
+    al_w1: StTensor,
     al_b1: Vec<f32>,
-    al_w2: Vec<u16>,
+    al_w2: StTensor,
     al_b2: Vec<f32>,
     start: Vec<f32>,
     end: Vec<f32>,
@@ -68,44 +70,55 @@ impl VisionWeights {
         } else {
             SafeTensors::open_file(path)?
         };
-        let raw = |n: &str| -> Result<Vec<u16>> {
+        // the matrices' sizes: `encode_image` copies them into buffers of these
+        let raw = |n: &str, values: usize| -> Result<StTensor> {
+            let t = st.get(n)?;
+            ensure!(t.dtype == "BF16" && t.end - t.start == values * 2, "{n}: {} {:?} (want {values} BF16 values)", t.dtype, t.shape);
+            Ok(t.clone())
+        };
+        let f = |n: &str| -> Result<Vec<f32>> {
             let t = st.get(n)?;
             ensure!(t.dtype == "BF16", "{n}: {} (want BF16)", t.dtype);
-            Ok(st.bytes(t).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+            Ok(st.bytes(t).chunks_exact(2).map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
         };
-        let f = |n: &str| -> Result<Vec<f32>> { Ok(bf16_to_f32(&raw(n)?)) };
         let mut blocks = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
             let p = |s: &str| format!("vision.blocks.{i}.{s}");
             blocks.push(Block {
                 norm1: f(&p("norm1.weight"))?,
                 norm2: f(&p("norm2.weight"))?,
-                wqkv: raw(&p("attn.wqkv.weight"))?,
+                wqkv: raw(&p("attn.wqkv.weight"), 3 * D * D)?,
                 bqkv: f(&p("attn.wqkv.bias"))?,
-                wo: raw(&p("attn.wo.weight"))?,
+                wo: raw(&p("attn.wo.weight"), D * D)?,
                 bo: f(&p("attn.wo.bias"))?,
-                w1: raw(&p("mlp.w1.weight"))?,
-                w2: raw(&p("mlp.w2.weight"))?,
+                w1: raw(&p("mlp.w1.weight"), 2 * INTER * D)?,
+                w2: raw(&p("mlp.w2.weight"), INTER * D)?,
             });
         }
         let start = f("image_start")?;
+        let dim = start.len();
         let vw = VisionWeights {
             blocks,
-            patch_w: raw("vision.patch_embed.proj.weight")?,
+            patch_w: raw("vision.patch_embed.proj.weight", 3 * PATCH * PATCH * D)?,
             patch_b: f("vision.patch_embed.proj.bias")?,
             norm: f("vision.norm.weight")?,
-            al_w1: raw("aligner.w1.weight")?,
+            al_w1: raw("aligner.w1.weight", 9 * D * dim)?,
             al_b1: f("aligner.w1.bias")?,
-            al_w2: raw("aligner.w2.weight")?,
+            al_w2: raw("aligner.w2.weight", dim * dim)?,
             al_b2: f("aligner.w2.bias")?,
-            dim: start.len(),
+            dim,
             start,
             end: f("image_end")?,
             newline: f("image_newline")?,
+            st,
         };
-        // LUMA_DROP_CACHE: the checkpoint's pages, copied out above
-        crate::model::drop_page_cache("vision weights", || st.drop_pages());
         Ok(vw)
+    }
+
+    /// the file's bytes of every matrix read ahead, off this thread
+    fn prefetch(&self) {
+        let ts = self.blocks.iter().flat_map(|b| [&b.wqkv, &b.wo, &b.w1, &b.w2]).chain([&self.patch_w, &self.al_w1, &self.al_w2]);
+        crate::experts::prefetch_file(ts.map(|t| self.st.bytes(t)));
     }
 }
 
@@ -133,6 +146,7 @@ fn ew(n: usize) -> (u32, u32, u32) {
 /// aligner rows for the IMAGE slots. Needs only a GPU and the kernels (`luma vision-check` runs it standalone).
 pub fn encode_image(g: &Gpu, k: &HashMap<&'static str, Kernel>, vw: &VisionWeights, im: &ImageInput) -> Result<Vec<f32>> {
     g.bind();
+    vw.prefetch();
     let (nh, nw) = (im.n_vit_h, im.n_vit_w);
     let n = nh * nw;
     let pin = 3 * PATCH * PATCH;
@@ -145,7 +159,7 @@ pub fn encode_image(g: &Gpu, k: &HashMap<&'static str, Kernel>, vw: &VisionWeigh
     let bbuf = f4(3 * D)?;
     let x = f4(n * D)?;
     let tmp = f4(n * 3 * D)?;
-    g.htod_sync(wbuf.ptr, &vw.patch_w)?;
+    g.htod_sync(wbuf.ptr, vw.st.bytes(&vw.patch_w))?;
     g.htod_sync(bbuf.ptr, &vw.patch_b)?;
     g.gemm_bf16(xp.ptr, wbuf.ptr, tmp.ptr, n, pin, D, D)?;
     g.launch(k["vit_bias_add"], ew(n * D), 256, 0, &[Arg::P(x.ptr), Arg::P(tmp.ptr), Arg::P(bbuf.ptr), Arg::I(n as i32), Arg::I(D as i32), Arg::I(0)])?;
@@ -165,7 +179,7 @@ pub fn encode_image(g: &Gpu, k: &HashMap<&'static str, Kernel>, vw: &VisionWeigh
         // attention
         g.htod_sync(nbuf.ptr, &b.norm1)?;
         g.launch(k["vit_rmsnorm"], (n as u32, 1, 1), 256, 0, &[Arg::P(x.ptr), Arg::P(nbuf.ptr), Arg::P(xn.ptr), Arg::I(D as i32), Arg::F(1e-6)])?;
-        g.htod_sync(wbuf.ptr, &b.wqkv)?;
+        g.htod_sync(wbuf.ptr, vw.st.bytes(&b.wqkv))?;
         g.htod_sync(bbuf.ptr, &b.bqkv)?;
         g.gemm_bf16(xn.ptr, wbuf.ptr, tmp.ptr, n, D, 3 * D, 3 * D)?;
         g.launch(k["vit_rope_split"], (n as u32, H as u32, 1), 32, 0, &[Arg::P(tmp.ptr), Arg::P(bbuf.ptr), Arg::P(q.ptr), Arg::P(kk.ptr), Arg::P(v.ptr), Arg::I(n as i32), Arg::I(H as i32), Arg::I(nw as i32), Arg::F(THETA)])?;
@@ -180,15 +194,15 @@ pub fn encode_image(g: &Gpu, k: &HashMap<&'static str, Kernel>, vw: &VisionWeigh
             g.launch(k["vit_heads_merge"], (qc as u32, H as u32, 1), 64, 0, &[Arg::P(o.ptr), Arg::P(cat.ptr), Arg::I(H as i32), Arg::I(qc as i32), Arg::I(q0 as i32)])?;
             q0 += qc;
         }
-        g.htod_sync(wbuf.ptr, &b.wo)?;
+        g.htod_sync(wbuf.ptr, vw.st.bytes(&b.wo))?;
         g.htod_sync(bbuf.ptr, &b.bo)?;
         g.gemm_bf16(cat.ptr, wbuf.ptr, tmp.ptr, n, D, D, D)?;
         g.launch(k["vit_bias_add"], ew(n * D), 256, 0, &[Arg::P(x.ptr), Arg::P(tmp.ptr), Arg::P(bbuf.ptr), Arg::I(n as i32), Arg::I(D as i32), Arg::I(1)])?;
         // mlp
         g.htod_sync(nbuf.ptr, &b.norm2)?;
         g.launch(k["vit_rmsnorm"], (n as u32, 1, 1), 256, 0, &[Arg::P(x.ptr), Arg::P(nbuf.ptr), Arg::P(xn.ptr), Arg::I(D as i32), Arg::F(1e-6)])?;
-        g.htod_sync(wbuf.ptr, &b.w1)?;
-        g.htod_sync(w2buf.ptr, &b.w2)?;
+        g.htod_sync(wbuf.ptr, vw.st.bytes(&b.w1))?;
+        g.htod_sync(w2buf.ptr, vw.st.bytes(&b.w2))?;
         let mut r0 = 0;
         while r0 < n {
             let rc = MC.min(n - r0);
@@ -211,14 +225,14 @@ pub fn encode_image(g: &Gpu, k: &HashMap<&'static str, Kernel>, vw: &VisionWeigh
     let dim = vw.dim;
     let uf = bf(l * D * 9)?;
     g.launch(k["vit_unfold3"], (l as u32, 1, 1), 256, 0, &[Arg::P(x.ptr), Arg::P(uf.ptr), Arg::I(D as i32), Arg::I(nh as i32), Arg::I(nw as i32), Arg::I(lw as i32)])?;
-    let wa = g.upload(&vw.al_w1)?;
+    let wa = g.upload(vw.st.bytes(&vw.al_w1))?;
     let ba = g.upload(&vw.al_b1)?;
     let y1 = f4(l * dim)?;
     g.gemm_bf16(uf.ptr, wa.ptr, y1.ptr, l, D * 9, dim, dim)?;
     let a1 = bf(l * dim)?;
     g.launch(k["vit_gelu_bias"], ew(l * dim), 256, 0, &[Arg::P(y1.ptr), Arg::P(ba.ptr), Arg::P(a1.ptr), Arg::I(l as i32), Arg::I(dim as i32)])?;
     drop((wa, uf));
-    let wb = g.upload(&vw.al_w2)?;
+    let wb = g.upload(vw.st.bytes(&vw.al_w2))?;
     let bb = g.upload(&vw.al_b2)?;
     g.gemm_bf16(a1.ptr, wb.ptr, y1.ptr, l, dim, dim, dim)?;
     let y2 = f4(l * dim)?;

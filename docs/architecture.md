@@ -71,9 +71,10 @@ the load log's `expert order` line gives the picks counted. A different placemen
 The arena is loaded with O_DIRECT by default, which handles every GGUF shard without duplicating the arena's bytes in
 the page cache; `LUMA_ARENA_MMAP=1` restores mmap loading. `LUMA_ARENA_HASH=1` prints the whole arena's SHA-256 after
 loading (outside the reported load time) to compare the two loaders. Before the arena is allocated the model files'
-pages are dropped (the GGUF / HF shards and Engram tables, the `LUMA_DENSE_EXL3` checkpoint; the vision checkpoint
-once copied out): MADV_DONTNEED on the read-only mappings, then POSIX_FADV_DONTNEED; later reads fault them back in
-from the files. The load log's `drop cache` lines give the page cache, MemAvailable and RssFile before and after;
+pages are dropped (the GGUF / HF shards and Engram tables, the `LUMA_DENSE_EXL3` checkpoint): MADV_DONTNEED on the
+read-only mappings, then POSIX_FADV_DONTNEED; later reads fault them back in from the files. Weights only the GPU
+computes with have no copy in RAM either: the routers and hyper-connection matrices are read once, to be uploaded, and
+the image encoder's (0.9 GB) come from the page cache, or the disk, when an image arrives. The load log's `drop cache` lines give the page cache, MemAvailable and RssFile before and after;
 `LUMA_DROP_CACHE=0` keeps the pages. `LUMA_DROP_CACHE_DIRS=DIR[:DIR...]` also drops the pages of every file under those
 directories (POSIX_FADV_DONTNEED, no root needed): another model's files, cached while it ran, otherwise fill the RAM
 the arena needs, and reclaiming them while it is populated costs time and most of its huge pages (measured after a

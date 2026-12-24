@@ -327,6 +327,30 @@ fn mat_f32(m: &Mat) -> Vec<f32> {
     v
 }
 
+/// A matrix the GPU path reads once, to upload it, and the CPU reference at every token: the file's own bytes, as f32
+/// when asked for (`read`), kept once the reference has used it (as a slice)
+pub struct Wide {
+    mat: Mat,
+    kept: std::sync::OnceLock<Vec<f32>>,
+}
+
+impl Wide {
+    fn new(mat: Mat) -> Wide {
+        Wide { mat, kept: std::sync::OnceLock::new() }
+    }
+
+    pub fn read(&self) -> Vec<f32> {
+        mat_f32(&self.mat)
+    }
+}
+
+impl std::ops::Deref for Wide {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        self.kept.get_or_init(|| self.read())
+    }
+}
+
 pub struct Expert {
     pub gate: Mat,
     pub up: Mat,
@@ -353,13 +377,13 @@ pub struct Layer {
     pub idx_proj: Option<Mat>,
     pub idx_k: Option<Mat>,
     pub idx_k_norm: Option<Vec<f32>>,
-    pub hc_attn_fn: Vec<f32>,
+    pub hc_attn_fn: Wide,
     pub hc_attn_base: Vec<f32>,
     pub hc_attn_scale: Vec<f32>,
-    pub hc_ffn_fn: Vec<f32>,
+    pub hc_ffn_fn: Wide,
     pub hc_ffn_base: Vec<f32>,
     pub hc_ffn_scale: Vec<f32>,
-    pub gate_w: Vec<f32>,
+    pub gate_w: Wide,
     pub gate_bias: Vec<f32>,
     /// the selection bias for tokens inside an image span (`bias_vl`)
     pub gate_bias_vl: Option<Vec<f32>>,
@@ -856,13 +880,13 @@ impl Model {
                 idx_proj: om(&p("indexer.proj.weight")),
                 idx_k: om(&p("indexer.attn_k.weight")),
                 idx_k_norm: ov(&p("indexer.k_norm.weight"))?,
-                hc_attn_fn: v(&p("hc_attn_fn.weight"))?,
+                hc_attn_fn: Wide::new(m(&p("hc_attn_fn.weight"))?),
                 hc_attn_base: v(&p("hc_attn_base.weight"))?,
                 hc_attn_scale: v(&p("hc_attn_scale.weight"))?,
-                hc_ffn_fn: v(&p("hc_ffn_fn.weight"))?,
+                hc_ffn_fn: Wide::new(m(&p("hc_ffn_fn.weight"))?),
                 hc_ffn_base: v(&p("hc_ffn_base.weight"))?,
                 hc_ffn_scale: v(&p("hc_ffn_scale.weight"))?,
-                gate_w: v(&p("ffn_gate_inp.weight"))?,
+                gate_w: Wide::new(m(&p("ffn_gate_inp.weight"))?),
                 gate_bias: v(&p("exp_probs_b.bias"))?,
                 gate_bias_vl: ov(&p("exp_probs_b_vl.bias"))?,
                 experts: experts_of(&g, l, &cfg)?,
@@ -930,13 +954,13 @@ impl Model {
                 idx_proj: om(&p("attn.indexer.weights_proj.weight"))?,
                 idx_k: om(&p("attn.indexer.wk.weight"))?,
                 idx_k_norm: ov(&p("attn.indexer.k_norm.weight"))?,
-                hc_attn_fn: v(&p("hc_attn_fn"))?,
+                hc_attn_fn: Wide::new(hf_mat(&st, &p("hc_attn_fn"))?),
                 hc_attn_base: v(&p("hc_attn_base"))?,
                 hc_attn_scale: v(&p("hc_attn_scale"))?,
-                hc_ffn_fn: v(&p("hc_ffn_fn"))?,
+                hc_ffn_fn: Wide::new(hf_mat(&st, &p("hc_ffn_fn"))?),
                 hc_ffn_base: v(&p("hc_ffn_base"))?,
                 hc_ffn_scale: v(&p("hc_ffn_scale"))?,
-                gate_w: v(&p("ffn.gate.weight"))?,
+                gate_w: Wide::new(hf_mat(&st, &p("ffn.gate.weight"))?),
                 gate_bias: v(&p("ffn.gate.bias"))?,
                 gate_bias_vl: ov(&p("ffn.gate.bias_vl"))?,
                 experts,
