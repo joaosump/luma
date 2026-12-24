@@ -404,7 +404,7 @@ outputs, a switch leaves them bit-identical.
 |---|---|---|
 | `LUMA_G1_STREAM` | off | *Experimental.* `1`: a three-way hybrid split in which GPU1 also takes arena experts with a medium token count, streamed over PCIe through a 64 MiB staging ring |
 | `LUMA_HYBRID_G1_GBS` | `11.5` | GPU1 streaming bandwidth, GB/s, in that split's cost model |
-| `LUMA_HYBRID_G1_RES_MS` | `0.32` | Fixed GPU1 cost per expert, ms, in that split's cost model |
+| `LUMA_HYBRID_G1_RES_MS` | `0.18` | GPU1's time per resident expert, ms, in that split's cost model |
 | `LUMA_HYBRID_G1_TOK_US` | `1.5` | GPU1 cost per token, microseconds, in that split's cost model |
 | `LUMA_G1_OUT_BF16` | off | *Experimental.* `1`: GPU1's partial expert sums go back to GPU0 as bf16 instead of f32 (half the transfer). Changes outputs |
 | `LUMA_G1_PF_FUSE` | on | On GPU1, the row gather and the T16 pre-processing of gate and up in one kernel |

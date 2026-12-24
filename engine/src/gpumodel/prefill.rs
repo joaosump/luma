@@ -622,7 +622,7 @@ fn g1_stream_bps() -> f64 {
 }
 fn g1_res_s_per_exp() -> f64 {
     static V: std::sync::LazyLock<f64> =
-        std::sync::LazyLock::new(|| std::env::var("LUMA_HYBRID_G1_RES_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.32) * 1e-3);
+        std::sync::LazyLock::new(|| std::env::var("LUMA_HYBRID_G1_RES_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.18) * 1e-3);
     *V
 }
 fn g1_tok_s() -> f64 {
@@ -4084,7 +4084,8 @@ impl GpuModel<'_> {
                     let x = &ml.experts[e];
                     (x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len()) as f64
                 };
-                let resident = |e: usize| self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_some();
+                // (a short pass's prestaged experts are GPU0's too: its link has carried them by now)
+                let resident = |e: usize| self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_some() || n <= sub && self.pre_plan.iter().any(|p| p.0 == e);
                 let gpu_bps = hybrid.as_deref().map_or(21.0e9, |h| h.gpu_bps);
                 let mut rem_bytes: f64 = spans.iter().filter(|s| !resident(s.0)).map(|s| bytes(s.0)).sum::<f64>();
                 let mut cand: Vec<(usize, usize, usize)> = spans.iter().cloned().filter(|s| !resident(s.0) && arena.get(li, s.0).is_some()).collect();
