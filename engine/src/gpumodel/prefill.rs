@@ -3928,7 +3928,7 @@ impl GpuModel<'_> {
                     }
                 } else if let Some(tf) = tail_from {
                     for &e in &sel[tf * c.top_k..] {
-                        r[li * c.n_experts + e as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.lend_prompt_pick(li * c.n_experts + e as usize);
                     }
                 }
             }
@@ -3988,7 +3988,7 @@ impl GpuModel<'_> {
                     }
                 } else if let Some(tf) = tail_from {
                     for &e in &sel[tf * c.top_k..] {
-                        r[li * c.n_experts + e as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.lend_prompt_pick(li * c.n_experts + e as usize);
                     }
                 }
             }

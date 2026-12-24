@@ -349,7 +349,7 @@ impl GpuModel<'_> {
         if let Some(n) = self.ds.as_mut() {
             n.keep(keep, u.t);
         }
-        self.pass_picks.keep(keep, self.lend.as_ref().map(|l| &l.flag.recent[..]));
+        self.pass_picks.keep(keep, self.lend.as_ref().map(|l| &*l.flag));
         self.lend_advance(keep - 1);
         self.engram_speculate_tok(next);
         Ok(())

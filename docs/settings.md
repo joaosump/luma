@@ -275,6 +275,7 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | `LUMA_LEND_SWAP` | off | *Experimental.* `1`: a re-pick uploads only the experts that change, with the tail kept on; they switch in `LUMA_LEND_ON` steps after the re-pick |
 | `LUMA_LEND_SWAP_ON` | `0` | `N`: switch an incremental re-pick in at step N instead of `LUMA_LEND_ON`; `0` = use `LUMA_LEND_ON` |
 | `LUMA_LEND_DEFRAG` | off | *Experimental.* `1`: coalesced best-fit decreasing slab allocator with adjacent-cold eviction for `LUMA_LEND_SWAP` |
+| `LUMA_TRADE` | `0` | `N`: at each re-pick of the lent tail up to N experts of the GPU stores, those the conversation has stopped using, change places with experts of the same types in RAM that it uses. Takes one expert more of RAM for each (N x 13 MB with 384 experts of 8-10 MB). Needs `LUMA_LEND_ADAPT`, `LUMA_LEND_SWAP=1` and `LUMA_LEND_RESELECT` (and `LUMA_G1_LEND=1` with a second GPU), one slot, every expert in RAM or on a GPU, and no `LUMA_ROUTE_BIAS` |
 | `LUMA_LEND_HYST` | `1.0` | Score multiplier for experts already resident in the lent tail during adaptive re-picks to reduce churn |
 | `LUMA_KV_ELASTIC` | off | *Experimental.* `1`: back slot-0 compressed KV and indexer key buffers with CUDA virtual-memory granules lent to the prefill/tail slab when unused, preserving full `--max-ctx` |
 | `LUMA_G1_LEND` | off | *Experimental.* `1`: carve GPU1's prefill buffers from a slab and lend them to GPU1 experts between prompts (adaptive with `LUMA_LEND_ADAPT`, `static` for fixed placement) |

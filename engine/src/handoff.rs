@@ -235,9 +235,37 @@ pub struct Lent {
     /// (counted here by the worker) and every prefill pass's tokens per expert (prefill_moe; not with LUMA_LEND_PREFILL=0); the GPU side picks the
     /// next tail from them and halves them at each pick. Empty without LUMA_LEND_ADAPT.
     pub recent: Vec<std::sync::atomic::AtomicU32>,
+    /// LUMA_TRADE: the same, since the last trades were chosen. Empty without it.
+    pub decoded: Vec<std::sync::atomic::AtomicU32>,
+}
+
+/// The experts the CPU computes: those in neither GPU's store. LUMA_TRADE changes it, between steps only.
+pub struct OnCpu {
+    n_experts: usize,
+    on: Vec<AtomicBool>,
+}
+
+impl OnCpu {
+    pub fn new(n_layers: usize, n_experts: usize, on: impl Fn(usize, usize) -> bool) -> OnCpu {
+        OnCpu { n_experts, on: (0..n_layers * n_experts).map(|i| AtomicBool::new(on(i / n_experts, i % n_experts))).collect() }
+    }
+    pub fn get(&self, l: usize, e: usize) -> bool {
+        e < self.n_experts && self.on[l * self.n_experts + e].load(Ordering::Relaxed)
+    }
+    pub fn set(&self, l: usize, e: usize, on: bool) {
+        self.on[l * self.n_experts + e].store(on, Ordering::Release);
+    }
 }
 
 impl Lent {
+    /// expert index `i` (layer * n_experts + expert) picked by a decoded token, or one of a prompt's last
+    pub fn picked(&self, i: usize) {
+        for v in [&self.recent, &self.decoded] {
+            if let Some(c) = v.get(i) {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     pub fn has(&self, l: usize, e: usize) -> bool {
         self.mask[l][e].load(Ordering::Relaxed)
     }
@@ -264,13 +292,12 @@ impl PassPicks {
             a.store(e as u32, Ordering::Relaxed);
         }
     }
-    /// Counts the picks of the last pass's first `keep` tokens, in `recent` (`Lent::recent`) and LUMA_ROUTE_COUNTS
-    pub fn keep(&self, keep: usize, recent: Option<&[AtomicU32]>) {
-        let recent = recent.filter(|r| !r.is_empty());
+    /// Counts the picks of the last pass's first `keep` tokens, in `lent`'s counts and LUMA_ROUTE_COUNTS
+    pub fn keep(&self, keep: usize, lent: Option<&Lent>) {
         for (l, sel) in self.sel.chunks(MAXT * self.top_k).enumerate() {
             for e in sel[..keep * self.top_k].iter().map(|e| l * self.n_experts + e.load(Ordering::Relaxed) as usize) {
-                if let Some(r) = recent {
-                    r[e].fetch_add(1, Ordering::Relaxed);
+                if let Some(x) = lent {
+                    x.picked(e);
                 }
                 if let Some(c) = self.counts.get(e) {
                     c.fetch_add(1, Ordering::Relaxed);
@@ -287,11 +314,11 @@ fn route_counts_file() -> Option<std::path::PathBuf> {
 }
 
 impl CpuWorker {
-    /// `on_cpu[l][e]`: the CPU computes expert e of layer l (not resident on a GPU), unless `lent` has it on GPU0.
+    /// `on_cpu`: the CPU computes expert e of layer l (not resident on a GPU), unless `lent` has it on GPU0.
     /// One exchange per server decode slot, each with its own sequence: whichever slot's layer is
     /// published next is served (round robin).
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(m: &'static Model, xchs: Vec<Arc<Xch>>, on_cpu: Vec<Vec<bool>>, lent: Option<Arc<Lent>>, picks: Arc<PassPicks>, top_k: usize, arena: Option<&'static crate::experts::Arena>, fcache: Option<&'static crate::fcache::FileCache>) -> CpuWorker {
+    pub fn spawn(m: &'static Model, xchs: Vec<Arc<Xch>>, on_cpu: Arc<OnCpu>, lent: Option<Arc<Lent>>, picks: Arc<PassPicks>, top_k: usize, arena: Option<&'static crate::experts::Arena>, fcache: Option<&'static crate::fcache::FileCache>) -> CpuWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let busy_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let fwd_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -310,10 +337,7 @@ impl CpuWorker {
         // as soon as GPU0 publishes the prediction (right after this layer's route), so their NVMe reads run during this
         // layer's forward instead of starting when their own route arrives (they still are then, for the picks it
         // missed: prefetch_file below)
-        let has_cold = on_cpu
-            .iter()
-            .enumerate()
-            .any(|(l, v)| v.iter().enumerate().any(|(e, &c)| c && arena.is_some_and(|a| a.get(l, e).is_none())));
+        let has_cold = (0..m.cfg.n_layers).any(|l| (0..m.cfg.n_experts).any(|e| on_cpu.get(l, e) && arena.is_some_and(|a| a.get(l, e).is_none())));
         let cold_pred = arena.is_some()
             && has_cold
             && std::env::var("LUMA_LOOKAHEAD").map_or(true, |v| v != "0")
@@ -347,7 +371,7 @@ impl CpuWorker {
                         let cold: Vec<usize> = ids
                             .iter()
                             .map(|&e| e as usize)
-                            .filter(|&e| e < on_cpu[l + 1].len() && on_cpu[l + 1][e] && !lent_n.is_some_and(|mk| mk[e].load(Ordering::Relaxed)))
+                            .filter(|&e| on_cpu.get(l + 1, e) && !lent_n.is_some_and(|mk| mk[e].load(Ordering::Relaxed)))
                             .filter(|&e| arena.is_some_and(|a| a.get(l + 1, e).is_none()) && !fcache.is_some_and(|f| f.get(l + 1, e).is_some()))
                             .collect();
                         la[10].fetch_add(cold.len() as u64, Ordering::Relaxed);
@@ -402,7 +426,7 @@ impl CpuWorker {
                 let tails: Vec<Option<Box<[u8]>>> = match arena.filter(|_| std::env::var("LUMA_COLD_TAILS").map_or(true, |v| v != "0")) {
                     None => vec![],
                     Some(a) => {
-                        let cold = |i: usize| on_cpu[i / ne][i % ne] && a.get(i / ne, i % ne).is_none();
+                        let cold = |i: usize| on_cpu.get(i / ne, i % ne) && a.get(i / ne, i % ne).is_none();
                         for i in (0..nl * ne).filter(|&i| cold(i)) {
                             let x = &m.layers[i / ne].experts[i % ne];
                             for (r, mat) in [&x.gate, &x.up, &x.down].into_iter().enumerate() {
@@ -591,9 +615,9 @@ impl CpuWorker {
                     let lent_l = lent.as_ref().filter(|x| x.on.load(Ordering::Acquire)).map(|x| &x.mask[l]);
                     let lent1_l = lent.as_ref().filter(|x| x.on1.load(Ordering::Acquire)).map(|x| &x.mask1[l]);
                     // LUMA_LEND_ADAPT: every pick of this layer counted for the next tail
-                    if let Some(r) = lent.as_ref().map(|x| &x.recent).filter(|r| !r.is_empty() && nt == 1) {
+                    if let Some(x) = lent.as_ref().filter(|_| nt == 1) {
                         for &e in sel {
-                            r[l * ne + e as usize].fetch_add(1, Ordering::Relaxed);
+                            x.picked(l * ne + e as usize);
                         }
                     }
                     // the dashboard's served-from count of this job: GPU-resident, lent, CPU picks
@@ -602,7 +626,7 @@ impl CpuWorker {
                         let mut at = 0;
                         for j in 0..top_k {
                             let e = sel[t * top_k + j] as usize;
-                            if !on_cpu[l][e] {
+                            if !on_cpu.get(l, e) {
                                 tier[0] += 1;
                                 continue;
                             }
@@ -682,7 +706,7 @@ impl CpuWorker {
                             let p2: Vec<usize> = unsafe { std::slice::from_raw_parts(xch.at::<i32>(PRED2 + 64), lookahead_k()) }
                                 .iter()
                                 .map(|&e| e as usize)
-                                .filter(|&e| e < on_cpu[l].len() && on_cpu[l][e] && !lent_l.is_some_and(|m| m[e].load(Ordering::Relaxed)) && !lent1_l.is_some_and(|m| m[e].load(Ordering::Relaxed)) && arena.is_some_and(|a| a.get(l, e).is_some()))
+                                .filter(|&e| on_cpu.get(l, e) && !lent_l.is_some_and(|m| m[e].load(Ordering::Relaxed)) && !lent1_l.is_some_and(|m| m[e].load(Ordering::Relaxed)) && arena.is_some_and(|a| a.get(l, e).is_some()))
                                 .collect();
                             for (j, p) in [&pred.2, &p2].into_iter().enumerate() {
                                 for (r, e) in p.iter().take(8).enumerate() {
@@ -710,7 +734,7 @@ impl CpuWorker {
                         let ids: Vec<usize> = ids
                             .iter()
                             .map(|&e| e as usize)
-                            .filter(|&e| e < on_cpu[ln].len() && on_cpu[ln][e] && !lent_n.is_some_and(|m| m[e].load(Ordering::Relaxed)) && !lent1_n.is_some_and(|m| m[e].load(Ordering::Relaxed)) && (arena.is_some_and(|a| a.get(ln, e).is_some()) || fcache.is_some_and(|f| f.get(ln, e).is_some())))
+                            .filter(|&e| on_cpu.get(ln, e) && !lent_n.is_some_and(|m| m[e].load(Ordering::Relaxed)) && !lent1_n.is_some_and(|m| m[e].load(Ordering::Relaxed)) && (arena.is_some_and(|a| a.get(ln, e).is_some()) || fcache.is_some_and(|f| f.get(ln, e).is_some())))
                             .collect();
                         // LUMA_FCACHE_GB: cached file-tier experts are prefetched from their slots like arena ones
                         let (exps, kinds): (Vec<[&'static [u8]; 3]>, Vec<(bool, bool)>) = ids

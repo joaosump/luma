@@ -8,6 +8,7 @@ use crate::gpu::{Arg, Buf, Gpu, Kernel};
 use crate::model::Model;
 use anyhow::{Result, bail};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -245,6 +246,15 @@ pub struct GpuExperts {
     dirty: Vec<u32>,
     dirty_on: Vec<bool>,
     patch: Option<(crate::gpu::HostBuf, u64)>,
+    /// `Trade`: `tab` / `tab16` and the kinds are from before one (the tail's are up to date): made again at `tail_end`
+    stale: bool,
+}
+
+/// LUMA_TRADE: an expert of the store and one of the same types from RAM that takes its slot, with a re-pick of the tail
+/// (`tail_swap_begin`): `out` leaves the tables at once, `inn` enters them with the re-pick's experts
+pub struct Trade {
+    pub out: (usize, usize),
+    pub inn: (usize, usize),
 }
 
 /// [qwen4exp-spec4] `upload_dirty`: entries per patch at most (more: the whole tables), u32 words per record
@@ -298,6 +308,8 @@ struct Swap {
     fed: usize,
     ready: crate::gpu::Event,
     bytes: usize,
+    /// the store's slots with the trades' entering experts
+    base: Option<HashMap<(usize, usize), Slot>>,
 }
 
 impl Drop for Swap {
@@ -679,6 +691,7 @@ impl GpuExperts {
             dirty: vec![],
             dirty_on: vec![false; c.n_layers * c.n_experts],
             patch: None,
+            stale: false,
         })
     }
 
@@ -1038,15 +1051,32 @@ impl GpuExperts {
     /// `extra`: free regions of the tail's buffer besides the leaving ones (LUMA_LEND_KEEP: where a short
     /// prompt's prefill buffers were), each split among as many entering experts as it holds.
     #[allow(clippy::type_complexity)]
-    pub fn tail_swap_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, leaving: &[(usize, usize)], entering: &[((usize, usize), RawExpert)], extra: &[(u64, usize)], defrag: bool, scores: Option<&HashMap<(usize, usize), f64>>) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    pub fn tail_swap_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, leaving: &[(usize, usize)], entering: &[((usize, usize), RawExpert)], extra: &[(u64, usize)], defrag: bool, scores: Option<&HashMap<(usize, usize), f64>>, trades: &[(Trade, RawExpert)]) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
         let c = self.cfg;
         let al = |n: usize| n.next_multiple_of(256);
-        let base = &self.slots;
+        let (mut base_a, mut base_b, mut trade_work) = (HashMap::new(), HashMap::new(), vec![]);
+        if !trades.is_empty() {
+            base_a = self.slots.clone();
+            for (t, _) in trades {
+                anyhow::ensure!(base_a.remove(&t.out).is_some(), "trade: {:?} is not in the store", t.out);
+            }
+            base_b = base_a.clone();
+            for (t, x) in trades {
+                let sl = self.slots[&t.out];
+                anyhow::ensure!((sl.gu, sl.dn) == (x.gu, x.dn), "trade: {:?} and {:?} differ in their types", t.out, t.inn);
+                anyhow::ensure!(base_b.insert(t.inn, sl).is_none(), "trade: {:?} is in the store already", t.inn);
+                for (b, ty, p, rows, kk) in [(x.gate, x.gu, sl.gate, c.inter, c.dim), (x.up, x.gu, sl.up, c.inter, c.dim), (x.down, x.dn, sl.down, c.dim, c.inter)] {
+                    trade_work.push((unsafe { std::mem::transmute::<&[u8], &'static [u8]>(b) }, ty, p, rows, kk));
+                }
+            }
+        }
+        let (base, base_in) = if trades.is_empty() { (&self.slots, &self.slots) } else { (&base_a, &base_b) };
         let Some(t) = self.tail.as_mut() else { bail!("tail_swap_begin: no tail") };
         anyhow::ensure!(t.active && t.fed == t.work.len() && t.swap.is_none(), "tail_swap_begin: the tail must be on and idle");
         let (mut slots_a, mut regions) = (t.slots.clone(), t.regions.clone());
         let mut slots_b = slots_a.clone();
-        let (mut placed, mut extra_leaving, mut work, mut bytes) = (vec![], vec![], vec![], 0usize);
+        let mut bytes: usize = trade_work.iter().map(|w| w.0.len()).sum();
+        let (mut placed, mut extra_leaving, mut work) = (vec![], vec![], trade_work);
         if defrag {
             for k in leaving {
                 slots_a.remove(k);
@@ -1072,7 +1102,7 @@ impl GpuExperts {
             let mut ord: Vec<(usize, usize)> = entering
                 .iter()
                 .enumerate()
-                .filter(|(_, (k, _))| !base.contains_key(k) && !slots_b.contains_key(k))
+                .filter(|(_, (k, _))| !base_in.contains_key(k) && !slots_b.contains_key(k))
                 .map(|(i, (_, x))| (i, al(x.gate.len()) + al(x.up.len()) + al(x.down.len())))
                 .collect();
             ord.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1182,7 +1212,7 @@ impl GpuExperts {
             free.sort_by_key(|r| r.1);
             for ((l, e), x) in entering {
                 let k = (*l, *e);
-                if base.contains_key(&k) || slots_b.contains_key(&k) {
+                if base_in.contains_key(&k) || slots_b.contains_key(&k) {
                     continue;
                 }
                 let need = al(x.gate.len()) + al(x.up.len()) + al(x.down.len());
@@ -1219,8 +1249,8 @@ impl GpuExperts {
         g.htod_bg(s, taba.ptr, &a1)?;
         g.htod_bg(s, taba16.ptr, &a2)?;
         // and with the entering ones, after their upload
-        let (t16b, t16b_b, mixb, iqb) = slot_kinds(&c, &[base, &slots_b])?;
-        let [b1, b2] = slot_tables(&c, &[base, &slots_b], self.buf.ptr, true, &t16b, &t16b_b);
+        let (t16b, t16b_b, mixb, iqb) = slot_kinds(&c, &[base_in, &slots_b])?;
+        let [b1, b2] = slot_tables(&c, &[base_in, &slots_b], self.buf.ptr, true, &t16b, &t16b_b);
         let (tabb, tabb16) = (g.alloc(b1.len())?, g.alloc(b2.len())?);
         g.htod_bg(s, tabb.ptr, &b1)?;
         g.htod_bg(s, tabb16.ptr, &b2)?;
@@ -1241,7 +1271,11 @@ impl GpuExperts {
         t.iq_kinds = iqa;
         t.n = slots_a.len();
         t.slots = slots_a;
-        t.swap = Some(Swap { tab: tabb, tab16: tabb16, mixed: mixb, t16: t16b, t16_b: t16b_b, iq_kinds: iqb, slots: slots_b, regions, entering: placed.clone(), work, fed: 0, ready, bytes });
+        t.swap = Some(Swap { tab: tabb, tab16: tabb16, mixed: mixb, t16: t16b, t16_b: t16b_b, iq_kinds: iqb, slots: slots_b, regions, entering: placed.clone(), work, fed: 0, ready, bytes, base: (!trades.is_empty()).then_some(base_b) });
+        if !trades.is_empty() {
+            self.slots = base_a;
+            self.stale = true;
+        }
         Ok((placed, extra_leaving))
     }
 
@@ -1266,6 +1300,9 @@ impl GpuExperts {
         t.slots = std::mem::take(&mut sw.slots);
         t.regions = std::mem::take(&mut sw.regions);
         t.n = t.slots.len();
+        if let Some(b) = sw.base.take() {
+            self.slots = b;
+        }
         Ok(Some((std::mem::take(&mut sw.entering), sw.bytes)))
     }
 
@@ -1277,6 +1314,11 @@ impl GpuExperts {
     /// [wild] an incremental re-pick in flight
     pub fn tail_swapping(&self) -> bool {
         self.tail.as_ref().is_some_and(|t| t.swap.is_some())
+    }
+
+    /// LUMA_TRADE: a trade's entering experts are on their way
+    pub fn trading(&self) -> bool {
+        self.tail.as_ref().and_then(|t| t.swap.as_ref()).is_some_and(|s| s.base.is_some())
     }
 
     /// LUMA_LEND_KEEP: the tail's expert buffer (start, bytes)
@@ -1342,10 +1384,24 @@ impl GpuExperts {
 
     /// Drop the tail (an upload in flight finished first): its VRAM back. Between steps only.
     pub fn tail_end(&mut self, g: &Gpu, s: &crate::gpu::BgStream) -> Result<()> {
+        // a trade's experts are the store's: their upload finished whole
+        if self.trading() {
+            self.tail_feed(g, s, usize::MAX)?;
+        }
         if self.tail.as_ref().is_some_and(|t| !t.active || t.swap.is_some()) {
             g.sync_bg(s)?;
         }
-        self.tail = None;
+        if let Some(b) = self.tail.take().and_then(|mut t| t.swap.take()).and_then(|mut s| s.base.take()) {
+            self.slots = b;
+        }
+        if std::mem::take(&mut self.stale) {
+            let c = self.cfg;
+            (self.t16, self.t16_b, self.mixed, self.iq_kinds) = slot_kinds(&c, &[&self.slots])?;
+            let [a, b] = slot_tables(&c, &[&self.slots], self.buf.ptr, true, &self.t16, &self.t16_b);
+            g.htod_sync(self.tab.ptr, &a)?;
+            g.htod_sync(self.tab16.ptr, &b)?;
+            self.tab_host = a;
+        }
         Ok(())
     }
 
@@ -2055,7 +2111,7 @@ fn direct_threads() -> usize {
 
 /// A GGUF model's shards opened O_DIRECT: a tensor's bytes (a slice of the shard mappings) read straight from the
 /// file, past the page cache.
-struct Direct<'a> {
+pub(crate) struct Direct<'a> {
     g: &'a crate::gguf::Gguf,
     files: Vec<std::fs::File>,
 }
@@ -2063,7 +2119,7 @@ struct Direct<'a> {
 impl<'a> Direct<'a> {
     const AL: usize = 4096;
 
-    fn open(g: &'a crate::gguf::Gguf) -> Result<Direct<'a>> {
+    pub(crate) fn open(g: &'a crate::gguf::Gguf) -> Result<Direct<'a>> {
         use std::os::unix::fs::OpenOptionsExt;
         let files = g.paths.iter().map(|p| std::fs::OpenOptions::new().read(true).custom_flags(0o40000).open(p)).collect::<std::io::Result<Vec<_>>>()?; // O_DIRECT
         Ok(Direct { g, files })
@@ -2071,13 +2127,13 @@ impl<'a> Direct<'a> {
 
     /// The bytes `read` puts in its buffer for `src`: its 4 KiB-aligned file range (the mappings start on a page, so
     /// the address's offset in a page is the file offset's).
-    fn span(src: &[u8]) -> usize {
+    pub(crate) fn span(src: &[u8]) -> usize {
         (src.as_ptr() as usize % Self::AL + src.len()).div_ceil(Self::AL) * Self::AL
     }
 
     /// Read `src`'s aligned file range into `buf` (4 KiB-aligned, at least `span(src)` bytes); returns where `src`'s
     /// first byte is in `buf`.
-    fn read(&self, src: &[u8], buf: &mut [u8]) -> std::io::Result<usize> {
+    pub(crate) fn read(&self, src: &[u8], buf: &mut [u8]) -> std::io::Result<usize> {
         use std::os::unix::fs::FileExt;
         let (addr, end) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
         let shard = self.g.maps.iter().position(|map| {
@@ -2222,14 +2278,22 @@ impl Drop for Bounce {
 /// at RAM speed and prefill DMAs them to GPU0 at full PCIe speed (24.7 GB/s on .102 vs 13 from 4 KB pages).
 pub struct Arena {
     pub buf: crate::gpu::HostBuf,
-    /// (layer, expert) -> (gate, up, down) byte ranges in buf
-    pub slots: HashMap<(usize, usize), [(usize, usize); 3]>,
+    /// [layer * n_experts + expert] where the expert's gate, up and down start in buf (the gate at NOT_HERE: not in the arena).
+    /// Changed between steps only (LUMA_TRADE)
+    at: Vec<[AtomicUsize; 3]>,
+    /// the lengths of its matrices
+    len: Vec<[usize; 3]>,
+    n_experts: usize,
+    /// the experts' bytes; room for LUMA_TRADE behind them
     pub bytes: usize,
 }
 
+const NOT_HERE: usize = usize::MAX;
+
 impl Arena {
-    /// Copy `which` experts (in that order) until `cap` bytes; returns the arena and the experts that did not fit.
-    pub fn new(m: &Model, which: &[(usize, usize)], cap: usize) -> Result<(Arena, Vec<(usize, usize)>)> {
+    /// Copy `which` experts (in that order) until `cap` bytes; returns the arena and the experts that did not fit. `spare`:
+    /// bytes more behind them, left empty.
+    pub fn new(m: &Model, which: &[(usize, usize)], cap: usize, spare: usize) -> Result<(Arena, Vec<(usize, usize)>)> {
         let size = |l: usize, e: usize| {
             let x = &m.layers[l].experts[e];
             x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len()
@@ -2246,7 +2310,7 @@ impl Arena {
                 rest.push((l, e));
             }
         }
-        let buf = crate::gpu::HostBuf::reserve(tot.max(1))?;
+        let buf = crate::gpu::HostBuf::reserve((tot + spare).max(1))?;
         // populated and pinned on a helper thread while the readers fill the buffer (LUMA_LOAD_SERIAL=1: before
         // they start, as before): 110 GB took 3.1-4.8 s to populate and 0.6-1.7 s to pin, now under the 16.5 s of reads
         let serial = load_serial();
@@ -2254,11 +2318,14 @@ impl Arena {
             buf.pin()?;
         }
         let base = buf.host_ptr() as usize;
-        let mut slots = HashMap::new();
+        let ne = m.cfg.n_experts;
+        let len: Vec<[usize; 3]> = m.layers.iter().flat_map(|l| l.experts.iter().map(|x| [x.gate.bytes().len(), x.up.bytes().len(), x.down.bytes().len()])).collect();
+        let at: Vec<[AtomicUsize; 3]> = len.iter().map(|_| std::array::from_fn(|_| AtomicUsize::new(NOT_HERE))).collect();
         for &(l, e, off) in &take {
-            let x = &m.layers[l].experts[e];
-            let (a, b, c) = (x.gate.bytes().len(), x.up.bytes().len(), x.down.bytes().len());
-            slots.insert((l, e), [(off, a), (off + a, b), (off + a + b, c)]);
+            let n = len[l * ne + e];
+            for (a, o) in at[l * ne + e].iter().zip([off, off + n[0], off + n[0] + n[1]]) {
+                a.store(o, Ordering::Relaxed);
+            }
         }
         // O_DIRECT reads from each GGUF shard (aligned bounce buffer per thread, then one memcpy):
         // no duplicate page cache to fill and evict while the pinned arena occupies most of RAM.
@@ -2323,7 +2390,7 @@ impl Arena {
                 filled.and(pinned)
             })?;
         }
-        Ok((Arena { buf, slots, bytes: tot }, rest))
+        Ok((Arena { buf, at, len, n_experts: ne, bytes: tot }, rest))
     }
 
     /// hash every arena byte to compare direct and mmap loading without dumping the arena.
@@ -2333,9 +2400,29 @@ impl Arena {
     }
 
     pub fn get(&self, l: usize, e: usize) -> Option<[&[u8]; 3]> {
-        let s = self.slots.get(&(l, e))?;
+        let (at, len) = (self.place(l, e)?, &self.len[l * self.n_experts + e]);
         let b = self.buf.as_slice::<u8>();
-        Some([&b[s[0].0..s[0].0 + s[0].1], &b[s[1].0..s[1].0 + s[1].1], &b[s[2].0..s[2].0 + s[2].1]])
+        Some(std::array::from_fn(|i| &b[at[i]..at[i] + len[i]]))
+    }
+
+    /// where expert e of layer l has its gate, up and down in `buf`
+    pub fn place(&self, l: usize, e: usize) -> Option<[usize; 3]> {
+        let a = &self.at[l * self.n_experts + e];
+        let gate = a[0].load(Ordering::Acquire);
+        (gate != NOT_HERE).then(|| [gate, a[1].load(Ordering::Relaxed), a[2].load(Ordering::Relaxed)])
+    }
+
+    /// expert e of layer l is at `at` from now on (None: no longer in the arena). Between steps only.
+    pub fn set(&self, l: usize, e: usize, at: Option<[usize; 3]>) {
+        let (a, at) = (&self.at[l * self.n_experts + e], at.unwrap_or([NOT_HERE; 3]));
+        a[1].store(at[1], Ordering::Relaxed);
+        a[2].store(at[2], Ordering::Relaxed);
+        a[0].store(at[0], Ordering::Release);
+    }
+
+    /// the experts in it
+    pub fn count(&self) -> usize {
+        self.at.iter().filter(|a| a[0].load(Ordering::Relaxed) != NOT_HERE).count()
     }
 }
 

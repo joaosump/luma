@@ -145,6 +145,11 @@ the expert budget.
 - `LUMA_LEND_SWAP=1` (experimental): a re-pick uploads only the experts that change, with the tail kept on; they are
   switched in at `LUMA_LEND_ON`'s step after the re-pick (the upload waited for if not done), as after a short prompt,
   so the outputs do not depend on how fast the upload went.
+- `LUMA_TRADE=N` (default 0 = off): at each of these re-picks up to N experts of the GPU stores change places with
+  experts of the same types in RAM, by a long average of the decode picks (half-life 1,024 tokens). The store's experts
+  have no second copy in RAM: the leaving one is read from the model file into spare room behind the arena first, and
+  copied into the entering one's place once that is on the GPU (`gpumodel/trade.rs`). Counted in tokens, so the same
+  requests give the same outputs.
 - `LUMA_LEND_KEEP=N` (default 0 = off, at most the prefill chunk): a prompt of at most N new tokens (no image) keeps
   the tail on, taking its prefill buffers, sized to its rows and context, from the end of the tail's region only (on
   GPU1 too, `LUMA_G1_KEEP`).

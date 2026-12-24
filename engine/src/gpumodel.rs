@@ -12,6 +12,7 @@ pub mod dspark;
 mod engram_io;
 mod pass;
 mod prefill;
+mod trade;
 mod vision;
 pub use pass::{PASS_T, RowPost, draft_on};
 pub use prefill::PrefillBufs;
@@ -280,6 +281,8 @@ pub struct GpuModel<'m> {
     /// LUMA_PF_CHUNK_ADAPT: the part of a prompt being read, and the slab bytes of prefill buffers by (rows, score positions,
     /// bf16 rows)
     chunk_plan: chunks::Plan,
+    /// LUMA_TRADE
+    trade: Option<trade::Trader>,
     chunk_bytes: HashMap<(usize, usize, bool), usize>,
     /// the tokens of the chunk after the next prefill_chunk call: its Engram rows are gathered during that call
     pub engram_lookahead: Vec<u32>,
@@ -499,6 +502,8 @@ fn g1_batch_rows(tmax: usize, base: usize, sub: usize) -> (usize, usize) {
 }
 
 struct Lend {
+    /// whose experts a tail may take: a candidate that LUMA_TRADE put into a store is none
+    on_cpu: std::sync::Arc<crate::handoff::OnCpu>,
     /// the tail: (layer, expert) in placement order
     items: Vec<(usize, usize)>,
     flag: std::sync::Arc<crate::handoff::Lent>,
@@ -583,6 +588,7 @@ struct ElasticKv {
 
 /// LUMA_G1_LEND: GPU1's idle prefill buffers (~870 MB) carved from `slab` and lent to GPU1 experts between prompts.
 struct G1Lend {
+    on_cpu: std::sync::Arc<crate::handoff::OnCpu>,
     slab: Buf,
     parked: Option<prefill::Gpu1Prefill>,
     bg: crate::gpu::BgStream,
@@ -649,7 +655,7 @@ impl G1Lend {
         if !self.adapt || recent.is_empty() {
             let (mut items, mut used) = (vec![], 0usize);
             for &(k, sz) in &self.cands {
-                if !exclude.contains(&k) && used + sz <= self.cap {
+                if !exclude.contains(&k) && self.on_cpu.get(k.0, k.1) && used + sz <= self.cap {
                     items.push(k);
                     used += sz;
                 }
@@ -677,7 +683,7 @@ impl G1Lend {
         c.sort_by(|a, b| score(b.1 .0 .0, b.1 .0 .1).total_cmp(&score(a.1 .0 .0, a.1 .0 .1)).then(a.0.cmp(&b.0)));
         let (mut items, mut used) = (vec![], 0usize);
         for (_, (k, sz)) in c {
-            if !exclude.contains(&k) && used + sz <= self.cap {
+            if !exclude.contains(&k) && self.on_cpu.get(k.0, k.1) && used + sz <= self.cap {
                 items.push(k);
                 used += sz;
             }
@@ -741,7 +747,7 @@ impl Lend {
             c.sort_by(|a, b| score(b.1 .0 .0, b.1 .0 .1).total_cmp(&score(a.1 .0 .0, a.1 .0 .1)).then(a.0.cmp(&b.0)));
             let (mut items, mut used) = (vec![], 0usize);
             for (_, (k, sz)) in c {
-                if exclude.is_some_and(|ex| ex.contains(&k)) {
+                if exclude.is_some_and(|ex| ex.contains(&k)) || !self.on_cpu.get(k.0, k.1) {
                     continue;
                 }
                 if used + sz <= self.cap {
@@ -762,7 +768,7 @@ impl Lend {
 /// entering ones placed into the regions that frees and uploaded beside decode (`lend_poll` switches them in at
 /// LUMA_LEND_ON's step). Returns (leaving, entering placed, entering wanted).
 #[allow(clippy::too_many_arguments)]
-fn swap_repick(ld: &mut Lend, e0: &mut crate::experts::GpuExperts, g: &Gpu, m: &Model, a: &crate::experts::Arena, extra: &[(u64, usize)], exclude: Option<&std::collections::HashSet<(usize, usize)>>, decay: bool) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>, usize)> {
+fn swap_repick(ld: &mut Lend, e0: &mut crate::experts::GpuExperts, g: &Gpu, m: &Model, a: &crate::experts::Arena, extra: &[(u64, usize)], exclude: Option<&std::collections::HashSet<(usize, usize)>>, decay: bool, trades: &[(crate::experts::Trade, crate::experts::RawExpert)]) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>, usize)> {
     let (nl, ne) = (m.cfg.n_layers, m.cfg.n_experts);
     let cur: std::collections::HashSet<(usize, usize)> = e0.tail_items().into_iter().collect();
     let (want, scores) = ld.choose_inner(nl, ne, Some(&cur), exclude, decay);
@@ -777,7 +783,7 @@ fn swap_repick(ld: &mut Lend, e0: &mut crate::experts::GpuExperts, g: &Gpu, m: &
             ((l, e), crate::experts::RawExpert { gate, up, down, gu: x.gate.ty, dn: x.down.ty })
         })
         .collect();
-    let (placed, extra_leaving) = e0.tail_swap_begin(g, &ld.bg, &leaving, &entering, extra, ld.defrag, if ld.defrag { Some(&scores) } else { None })?;
+    let (placed, extra_leaving) = e0.tail_swap_begin(g, &ld.bg, &leaving, &entering, extra, ld.defrag, if ld.defrag { Some(&scores) } else { None }, trades)?;
     leaving.extend(extra_leaving);
     ld.flag.on.store(false, std::sync::atomic::Ordering::SeqCst);
     for &(l, e) in &leaving {
@@ -1492,6 +1498,7 @@ impl<'m> GpuModel<'m> {
             engram_hist: vec![],
             engram_job: None,
             chunk_plan: Default::default(),
+            trade: None,
             chunk_bytes: HashMap::new(),
             engram_lookahead: vec![],
             cpu_moe: if matches!(m.src, crate::model::Source::Gguf(_)) {
@@ -1806,25 +1813,22 @@ impl<'m> GpuModel<'m> {
             // one exchange per server decode slot
             let xchs: Vec<std::sync::Arc<crate::handoff::Xch>> = (0..pl.slots.max(1)).map(|_| crate::handoff::Xch::new(c.dim).map(std::sync::Arc::new)).collect::<Result<_>>()?;
             let xch = xchs[0].clone();
-            let on_cpu: Vec<Vec<bool>> = (0..c.n_layers)
-                .map(|l| {
-                    (0..c.n_experts)
-                        .map(|e| !gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) && !gm.exp1.as_ref().is_some_and(|s| s.has(l, e)))
-                        .collect()
-                })
-                .collect();
+            let on_cpu = std::sync::Arc::new(crate::handoff::OnCpu::new(c.n_layers, c.n_experts, |l, e| !gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) && !gm.exp1.as_ref().is_some_and(|s| s.has(l, e))));
+            let trades = if pl.slots <= 1 { trade::trades() } else { 0 };
             let ms: &'static Model = unsafe { std::mem::transmute::<&Model, &'static Model>(m) };
             let mut fcache: Option<&'static crate::fcache::FileCache> = None;
+            let mut rest_empty = false;
+            let rank_order: Vec<(usize, usize)> = if trades > 0 { rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect()) } else { vec![] };
             let arena: Option<&'static crate::experts::Arena> = if pl.arena_gb > 0.0 {
                 let order: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
-                let cpu: Vec<(usize, usize)> = order.into_iter().filter(|&(l, e)| on_cpu[l][e]).collect();
+                let cpu: Vec<(usize, usize)> = order.into_iter().filter(|&(l, e)| on_cpu.get(l, e)).collect();
                 // the page cache drops (drop_files), unless they ran alongside GPU0's store upload
                 if !dropped {
                     drop_files();
                 }
                 let t = std::time::Instant::now();
-                let (a, rest) = crate::experts::Arena::new(m, &cpu, (pl.arena_gb * 1e9) as usize)?;
-                eprintln!("arena: {} experts, {:.1} GB in {:.0} s; {} left in the file; {:.1} GB of the process on huge pages", a.slots.len(), a.bytes as f64 / 1e9, t.elapsed().as_secs_f64(), rest.len(), crate::experts::anon_huge_gb());
+                let (a, rest) = crate::experts::Arena::new(m, &cpu, (pl.arena_gb * 1e9) as usize, trade::spare_bytes(m, trades))?;
+                eprintln!("arena: {} experts, {:.1} GB in {:.0} s; {} left in the file; {:.1} GB of the process on huge pages", a.count(), a.bytes as f64 / 1e9, t.elapsed().as_secs_f64(), rest.len(), crate::experts::anon_huge_gb());
                 // explicit exactness diagnostic, excluded from the arena load timer.
                 if std::env::var_os("LUMA_ARENA_HASH").is_some() {
                     let hash = a.sha256();
@@ -1845,6 +1849,7 @@ impl<'m> GpuModel<'m> {
                     crate::fcache::FileCache::spawn(fc, ms);
                     fcache = Some(fc);
                 }
+                rest_empty = rest.is_empty();
                 Some(Box::leak(Box::new(a)))
             } else {
                 None
@@ -1854,39 +1859,24 @@ impl<'m> GpuModel<'m> {
                 let mut po = vec![Vec::new(); c.n_layers];
                 let order: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
                 for (l, e) in order {
-                    if !gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) && !gm.exp1.as_ref().is_some_and(|s| s.has(l, e)) && a.get(l, e).is_some() {
+                    // (its users skip what is on a GPU: LUMA_TRADE changes that)
+                    if trades > 0 || on_cpu.get(l, e) && a.get(l, e).is_some() {
                         po[l].push(e);
                     }
                 }
                 gm.pre_order = po;
             }
+            let mut lane_host = None;
             // LUMA_LANE: the arena's device address for the CPU worker's plans, and the lane's scratch (one slot only)
             if let (Some(a), Some(table), true) = (arena, crate::handoff::lane(), pl.slots <= 1) {
                 let dev = a.buf.dev_ptr(&gm.g)?;
-                let host = a.buf.host_ptr() as u64;
                 crate::handoff::LANE_ARENA_DEV.store(dev, std::sync::atomic::Ordering::Relaxed);
                 gm.gpu_lane = Some(gm.g.alloc(lane_scratch_bytes(c.dim))?);
                 if gm.exp0.is_some() {
-                    let mut atab = vec![0u64; c.n_layers * c.n_experts * 3];
-                    for l in 0..c.n_layers {
-                        for e in 0..c.n_experts {
-                            let idx = (l * c.n_experts + e) * 3;
-                            if gm.exp1.as_ref().is_some_and(|s1| s1.has(l, e)) {
-                                // sentinel: GPU1-resident expert (skipped by lane_plan_gpu as on_gpu)
-                                atab[idx + 2] = 1;
-                            } else if let Some([g_s, u_s, _]) = a.get(l, e) {
-                                let x = &m.layers[l].experts[e];
-                                let k2s = (crate::t16::k2(x.gate.ty), crate::t16::k2(x.up.ty));
-                                if let (Some(kg @ 3..=6), Some(ku @ 3..=6), true, true) = (k2s.0, k2s.1, crate::t16::mul1(x.gate.ty), crate::t16::mul1(x.up.ty)) {
-                                    atab[idx] = dev + (g_s.as_ptr() as u64 - host);
-                                    atab[idx + 1] = dev + (u_s.as_ptr() as u64 - host);
-                                    atab[idx + 2] = (kg as u64) | ((ku as u64) << 32);
-                                }
-                            }
-                        }
-                    }
+                    let atab: Vec<u64> = (0..c.n_layers).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).flat_map(|x| trade::lane_entry(m, a, dev, gm.exp1.as_ref().is_some_and(|s1| s1.has(x.0, x.1)), x)).collect();
                     let btab: [u32; 8] = std::array::from_fn(|i| table[i] as u32);
                     gm.lane_tab = Some((gm.g.upload(&atab)?, gm.g.upload(&btab)?));
+                    lane_host = Some((atab, gm.lane_tab.as_ref().map_or(0, |t| t.0.ptr), dev));
                     if crate::handoff::lane_span2_on() {
                         crate::handoff::LANE_SPAN2_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -1937,7 +1927,7 @@ impl<'m> GpuModel<'m> {
                 let mut cands: Vec<((usize, usize), usize)> = vec![];
                 let mask: Vec<Vec<std::sync::atomic::AtomicBool>> = (0..c.n_layers).map(|_| (0..c.n_experts).map(|_| std::sync::atomic::AtomicBool::new(false)).collect()).collect();
                 for (l, e) in order {
-                    let Some(s) = a.get(l, e).filter(|_| on_cpu[l][e]) else { continue };
+                    let Some(s) = a.get(l, e).filter(|_| on_cpu.get(l, e)) else { continue };
                     let max_k = if dual_k && !layer_iq[l] { 2 } else { 1 };
                     let ok = match k2(l, e) {
                         (Some(ga), Some(gb)) => layer_k[l].contains(&(ga, gb)) || layer_k[l].len() < max_k,
@@ -1963,12 +1953,21 @@ impl<'m> GpuModel<'m> {
                         mask[l][e].store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                // the stores' own, should LUMA_TRADE put them into RAM
+                let size = |l: usize, e: usize| {
+                    let x = &m.layers[l].experts[e];
+                    al(x.gate.bytes().len()) + al(x.up.bytes().len()) + al(x.down.bytes().len())
+                };
+                let stored: Vec<((usize, usize), usize)> = (0..if trades > 0 { c.n_layers } else { 0 }).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).filter(|&(l, e)| !on_cpu.get(l, e)).map(|(l, e)| ((l, e), size(l, e))).collect();
+                let fits = |k: &[Vec<(crate::gguf::GType, crate::gguf::GType)>], (l, e): (usize, usize)| matches!(k2(l, e), (Some(a), Some(b)) if k[l].contains(&(a, b)));
+                cands.extend(stored.iter().filter(|x| fits(&layer_k, x.0)));
                 eprintln!("lend: {} more GPU0 experts ({:.2} GB) in the prefill buffers' {:.2} GB between prompts", items.len(), used as f64 / 1e9, pb_vram as f64 / 1e9);
                 let adapt = std::env::var("LUMA_LEND_ADAPT").is_ok_and(|v| !v.is_empty() && v != "0");
                 let recent = if adapt { (0..c.n_layers * c.n_experts).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() } else { vec![] };
                 let mask1: Vec<Vec<std::sync::atomic::AtomicBool>> = (0..c.n_layers).map(|_| (0..c.n_experts).map(|_| std::sync::atomic::AtomicBool::new(false)).collect()).collect();
-                let flag = std::sync::Arc::new(crate::handoff::Lent { on: std::sync::atomic::AtomicBool::new(false), mask, on1: std::sync::atomic::AtomicBool::new(false), mask1, recent });
+                let flag = std::sync::Arc::new(crate::handoff::Lent { on: std::sync::atomic::AtomicBool::new(false), mask, on1: std::sync::atomic::AtomicBool::new(false), mask1, recent, decoded: (0..if trades > 0 { c.n_layers * c.n_experts } else { 0 }).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() });
                 lent = Some(flag.clone());
+                let mut kinds1 = vec![vec![]; c.n_layers];
                 let on_after = std::env::var("LUMA_LEND_ON").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
                 let feed = std::env::var("LUMA_LEND_FEED").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
                 let reselect = std::env::var("LUMA_LEND_RESELECT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -1997,7 +1996,7 @@ impl<'m> GpuModel<'m> {
                         let order1: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
                         let (mut items1, mut cands1, mut u1) = (vec![], vec![], 0usize);
                         for (l, e) in order1 {
-                            let Some(s) = a.get(l, e).filter(|_| on_cpu[l][e]) else { continue };
+                            let Some(s) = a.get(l, e).filter(|_| on_cpu.get(l, e)) else { continue };
                             let max_k = if dual_k && !g1_iq[l] { 2 } else { 1 };
                             let ok = match k2(l, e) {
                                 (Some(ga), Some(gb)) => g1_k[l].contains(&(ga, gb)) || g1_k[l].len() < max_k,
@@ -2018,6 +2017,8 @@ impl<'m> GpuModel<'m> {
                                 }
                             }
                         }
+                        cands1.extend(stored.iter().filter(|x| fits(&g1_k, x.0)));
+                        kinds1 = g1_k;
                         let nwords = (c.n_layers * c.n_experts).div_ceil(32);
                         let g0_mask_buf = gm.g.alloc_zeroed(nwords * 4)?;
                         let g1_bg = g1.bg_stream()?;
@@ -2036,10 +2037,20 @@ impl<'m> GpuModel<'m> {
                         }
                         let g1_adapt = adapt && g1_lend_mode.as_deref() != Some("static");
                         eprintln!("g1 lend: {} more GPU1 experts ({:.2} GB, {}) in GPU1 prefill buffers' {:.2} GB", items1.len(), u1 as f64 / 1e9, if g1_adapt { "adaptive" } else { "static" }, g1_slab.bytes as f64 / 1e9);
-                        gm.g1_lend = Some(G1Lend { slab: g1_slab, parked: None, bg: g1_bg, cands: cands1, cap: g1_cap, adapt: g1_adapt, defrag, hyst, g0_mask_buf, g0_mask_host: vec![0u32; nwords], mask_active: false, on_after, swap_on, steps: 0, post: None, short, used: None });
+                        gm.g1_lend = Some(G1Lend { on_cpu: on_cpu.clone(), slab: g1_slab, parked: None, bg: g1_bg, cands: cands1, cap: g1_cap, adapt: g1_adapt, defrag, hyst, g0_mask_buf, g0_mask_host: vec![0u32; nwords], mask_active: false, on_after, swap_on, steps: 0, post: None, short, used: None });
                     }
                 }
-                gm.lend = Some(Lend { items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, adapt_saved: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
+                if trades > 0 {
+                    // (every expert's place is a store or the arena, and both tails are picked again by use)
+                    let ok = swap && adapt && reselect > 0 && rest_empty && fcache.is_none() && gm.exp1.is_none() == gm.g1_lend.is_none() && gm.g1_lend.as_ref().is_none_or(|x| x.adapt) && std::env::var("LUMA_ROUTE_BIAS").map_or(true, |v| v.parse() == Ok(0f32));
+                    if ok {
+                        gm.trade = Some(trade::Trader::new(trades, ms, a, on_cpu.clone(), flag.clone(), [layer_k, kinds1], &rank_order, lane_host.take())?);
+                        eprintln!("trades: up to {trades} experts of the GPU stores for RAM's at a re-pick, {:.0} MB of spare room", trade::spare_bytes(m, trades) as f64 / 1e6);
+                    } else {
+                        eprintln!("warning: LUMA_TRADE needs LUMA_LEND with LUMA_LEND_ADAPT, _SWAP and _RESELECT, on every GPU (LUMA_G1_LEND), no route bias and no expert left in the file: off");
+                    }
+                }
+                gm.lend = Some(Lend { on_cpu: on_cpu.clone(), items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, adapt_saved: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
             }
             gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xchs.clone(), on_cpu, lent, gm.pass_picks.clone(), c.top_k, arena, fcache));
             let d0 = xch.buf.dev_ptr(&gm.g)?;
@@ -2198,9 +2209,22 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
+    /// LUMA_TRADE: a trade's two halves told to the CPU and the lane: what left the stores, what they have now. After whatever
+    /// begins or finishes a re-pick.
+    fn trade_land(&mut self) -> Result<()> {
+        self.trade.as_mut().map_or(Ok(()), |t| t.land(&self.g, [self.exp0.as_ref(), self.exp1.as_ref()]))
+    }
+
     /// The prefill buffers for a prompt; callers put them back in `pb` when it is done. Under LUMA_LEND
     /// the expert tail is switched off and dropped first and the buffers allocated again in its VRAM (between steps).
     pub fn take_pb(&mut self) -> Result<PrefillBufs> {
+        let pb = self.take_pb_now()?;
+        self.trade_land()?;
+        self.trade_prompt()?;
+        Ok(pb)
+    }
+
+    fn take_pb_now(&mut self) -> Result<PrefillBufs> {
         self.g1_unpark()?;
         // LUMA_LEND_KEEP: a short prompt's buffers still here (no decode step since): dropped, the full set
         // goes where the tail is
@@ -2279,6 +2303,9 @@ impl<'m> GpuModel<'m> {
                         ld.flag.on.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     ld.post = None;
+                    if let Some(t) = self.trade.as_mut() {
+                        t.land(&self.g, [Some(&*e0), self.exp1.as_ref()])?;
+                    }
                 }
                 if let Some((start, span)) = e0.tail_span() {
                     let hi = start + span as u64;
@@ -2436,6 +2463,8 @@ impl<'m> GpuModel<'m> {
         let region = (lo, (hi - lo) as usize);
         let pb = self.g.with_carve(region.0, region.1, || PrefillBufs::new(&self.g, self.m, tmax, ctx, false))?;
         self.g1_keep(n)?;
+        self.trade_land()?;
+        self.trade_prompt()?;
         let ld = self.lend.as_mut().expect("lend");
         ld.kept = Some(region);
         if log {
@@ -2450,6 +2479,7 @@ impl<'m> GpuModel<'m> {
     /// is done).
     fn lend_poll(&mut self) -> Result<()> {
         self.ensure_kv(self.pos + 1)?;
+        self.trade_poll()?;
         let Some(ld) = self.lend.as_mut() else { return Ok(()) };
         let e0 = self.exp0.as_mut().expect("GPU0 store");
         let log = std::env::var_os("LUMA_VRAM_LOG").is_some();
@@ -2458,6 +2488,7 @@ impl<'m> GpuModel<'m> {
         let mut g0_placed_now: Vec<(usize, usize)> = vec![];
         // (GPU1's short buffers go back likewise, its tail picked again after GPU0's)
         let mut g1_do_swap = false;
+        let mut g1_trades = vec![];
         if let Some(g1l) = self.g1_lend.as_mut() && let Some(i) = g1l.used.take() {
             g1l.short[i].0 = self.g1p.take();
             g1_do_swap = true;
@@ -2466,7 +2497,13 @@ impl<'m> GpuModel<'m> {
             self.g.sync_all()?;
             self.pb = None;
             let a = self.arena.expect("arena");
-            let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[region], None, !g1_do_swap)?;
+            let mut trades = vec![];
+            if let Some(t) = self.trade.as_mut() {
+                let ready = self.exp1.as_ref().is_none_or(|e1| g1_do_swap && e1.tail_info().is_some_and(|i| i.2) && !e1.tail_swapping());
+                [trades, g1_trades] = t.begin([Some(&*e0), self.exp1.as_ref()], ready)?;
+            }
+            let excl = self.trade.as_ref().map(|t| t.entering().into_iter().collect());
+            let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[region], excl.as_ref(), !g1_do_swap, &trades)?;
             g0_placed_now = placed;
             ld.post = Some(0);
             ld.on_steps = 0;
@@ -2507,8 +2544,14 @@ impl<'m> GpuModel<'m> {
                     // uploaded into their regions beside decode and switched in at LUMA_LEND_ON's step (above)
                     let a = self.arena.expect("arena");
                     let defer_decay = self.g1_lend.as_ref().is_some_and(|x| x.adapt);
-                    let g1_static_excl: Option<std::collections::HashSet<(usize, usize)>> = self.g1_lend.as_ref().filter(|x| !x.adapt).and_then(|_| self.exp1.as_ref().map(|e1| e1.tail_items().into_iter().collect()));
-                    let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[], g1_static_excl.as_ref(), !defer_decay)?;
+                    let mut excl: std::collections::HashSet<(usize, usize)> = self.g1_lend.as_ref().filter(|x| !x.adapt).and(self.exp1.as_ref()).map_or_else(Default::default, |e1| e1.tail_items().into_iter().collect());
+                    let mut trades = vec![];
+                    if let Some(t) = self.trade.as_mut() {
+                        let ready = self.exp1.as_ref().is_none_or(|e1| e1.tail_info().is_some_and(|i| i.2) && !e1.tail_swapping());
+                        [trades, g1_trades] = t.begin([Some(&*e0), self.exp1.as_ref()], ready)?;
+                        excl.extend(t.entering());
+                    }
+                    let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[], Some(&excl), !defer_decay, &trades)?;
                     g0_placed_now = placed;
                     g1_do_swap = defer_decay;
                     ld.on_steps = 0;
@@ -2620,6 +2663,7 @@ impl<'m> GpuModel<'m> {
                 g1.sync_all()?;
                 let mut excl: std::collections::HashSet<(usize, usize)> = e0.tail_items().into_iter().collect();
                 excl.extend(g0_placed_now.iter().copied());
+                excl.extend(self.trade.iter().flat_map(|t| t.entering()));
                 let cur1: std::collections::HashSet<(usize, usize)> = e1.tail_items().into_iter().collect();
                 let (want1, scores1) = g1l.choose(nl, ne, &ld.flag.recent, Some(&cur1), &excl);
                 let wset1: std::collections::HashSet<(usize, usize)> = want1.iter().copied().collect();
@@ -2633,7 +2677,7 @@ impl<'m> GpuModel<'m> {
                         ((l, e), crate::experts::RawExpert { gate, up, down, gu: x.gate.ty, dn: x.down.ty })
                     })
                     .collect();
-                let (placed1, extra_lv1) = e1.tail_swap_begin(g1, &g1l.bg, &leaving1, &entering1, &[], g1l.defrag, if g1l.defrag { Some(&scores1) } else { None })?;
+                let (placed1, extra_lv1) = e1.tail_swap_begin(g1, &g1l.bg, &leaving1, &entering1, &[], g1l.defrag, if g1l.defrag { Some(&scores1) } else { None }, &g1_trades)?;
                 leaving1.extend(extra_lv1);
                 self.g.bind();
                 g1l.patch_mask(&self.g, ne, &[], &leaving1, &ld.flag)?;
@@ -2692,7 +2736,36 @@ impl<'m> GpuModel<'m> {
         if g1_do_swap || g0_started {
             ld.decay_recent();
         }
-        Ok(())
+        self.trade_land()
+    }
+
+    /// LUMA_TRADE: at a prompt, its buffers just taken
+    fn trade_prompt(&mut self) -> Result<()> {
+        self.trade.as_mut().map_or(Ok(()), |t| t.prompt(&self.g, [self.exp0.as_ref(), self.exp1.as_ref()]))
+    }
+
+    /// LUMA_LEND_ADAPT: expert `i` (layer * n_experts + expert) took one of a prompt's last tokens
+    pub(crate) fn lend_prompt_pick(&self, i: usize) {
+        let Some(l) = self.lend.as_ref() else { return };
+        l.flag.picked(i);
+    }
+
+    /// LUMA_TRADE, before a decode step's lending: a trade's spare room taken back once its experts have their places
+    fn trade_poll(&mut self) -> Result<()> {
+        if !self.trade.as_mut().is_some_and(|t| t.tick()) {
+            return Ok(());
+        }
+        // a tail that is being uploaded may take one of them from there
+        if let (Some(ld), Some(e0)) = (self.lend.as_ref(), self.exp0.as_mut()) {
+            e0.tail_feed(&self.g, &ld.bg, usize::MAX)?;
+            self.g.sync_bg(&ld.bg)?;
+        }
+        if let (Some(g1l), Some(g1), Some(e1)) = (self.g1_lend.as_ref(), self.g1.as_ref(), self.exp1.as_mut()) {
+            e1.tail_feed(g1, &g1l.bg, usize::MAX)?;
+            g1.sync_bg(&g1l.bg)?;
+            self.g.bind();
+        }
+        self.trade.as_mut().map_or(Ok(()), |t| t.settle(&self.g, [self.exp0.as_ref(), self.exp1.as_ref()]))
     }
 
     /// How many more tokens may be fed after this `lend_poll` before one of them would do something: switch a tail or
@@ -2706,6 +2779,7 @@ impl<'m> GpuModel<'m> {
         }
         let before = |target: usize, at: usize| target.saturating_sub(at + 1);
         let target = |swap_on: usize, on_after: usize| if swap_on > 0 { swap_on } else { on_after.max(1) };
+        let grow = grow.min(self.trade.as_ref().map_or(usize::MAX, |t| t.quiet()));
         let mut q = grow.min(ld.post.map_or(usize::MAX, |k| before(target(ld.swap_on, ld.on_after), k)));
         let e0 = self.exp0.as_ref().expect("GPU0 store");
         match e0.tail_info() {
@@ -2729,6 +2803,9 @@ impl<'m> GpuModel<'m> {
 
     /// The `lend_poll`s of `n` more tokens fed since the last one (at most `lend_quiet`): only their counting is left
     fn lend_advance(&mut self, n: usize) {
+        if let Some(t) = self.trade.as_mut() {
+            t.advance(n);
+        }
         let Some(ld) = self.lend.as_mut() else { return };
         let e0 = self.exp0.as_ref().expect("GPU0 store");
         if let Some(k) = ld.post.as_mut() {
@@ -3182,7 +3259,7 @@ impl<'m> GpuModel<'m> {
         let count = |s: &Option<crate::experts::GpuExperts>| {
             s.as_ref().map_or(0, |s| (0..c.n_layers).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).filter(|&(l, e)| s.has(l, e)).count())
         };
-        let (g0, g1, a) = (count(&self.exp0), count(&self.exp1), self.arena.map_or(0, |a| a.slots.len()));
+        let (g0, g1, a) = (count(&self.exp0), count(&self.exp1), self.arena.map_or(0, |a| a.count()));
         ([g0, g1, a, (c.n_layers * c.n_experts).saturating_sub(g0 + g1 + a)], self.arena.map_or(0, |a| a.bytes))
     }
 
@@ -5515,7 +5592,7 @@ impl GpuModel<'_> {
                     0
                 } else if has(&self.exp1, l, e) {
                     1
-                } else if self.arena.is_some_and(|a| a.slots.contains_key(&(l, e))) {
+                } else if self.arena.is_some_and(|a| a.get(l, e).is_some()) {
                     3
                 } else {
                     4
