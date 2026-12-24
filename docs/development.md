@@ -128,6 +128,7 @@ Strata's layout (`models/unsloth-UD-IQ3_XXS/...`, the MTP layer `mtp/rt`), `QWEN
 | `gpu_qwen_prefill` | the batched prefill against token-by-token decoding and the FP32 llama.cpp oracle; the quality gate `(q)`: on the set in `QWEN_PF_GATE_SET` (default `prefill/gate/set.txt` under `QWEN_FIXTURES`: per line a prompt's ids, the oracle's logits and Strata's prefill of the same ids), every case must not be statistically worse than Strata's prefill (95% lower bound of the cluster-bootstrap mean of the per-position KL difference <= 0) |
 | `gpu_qwen_midsnap`, `gpu_ds_midckpt` | a prompt resumed at a mid-prompt snapshot or checkpoint gets every value its cold prefill gets, byte for byte |
 | `gpu_qwen_ttft` | a follow-up turn's way to its first token against the old path, byte for byte |
+| `gpu_pass_rows` | every row kernel of a several-token pass against the one-token kernel it stands for, bit for bit; the KV window's undo |
 | `gpu_t16`, `gpu_exl3`, `gpu_lend` | T16 and EXL3 decode and prefill against the CPU decoders and exllamav3; the lent tail computes what one store with all its experts computes |
 
 ## Command-line tools
@@ -136,7 +137,7 @@ Strata's layout (`models/unsloth-UD-IQ3_XXS/...`, the MTP layer `mtp/rt`), `QWEN
 |---|---|
 | `luma ref --model DIR --ids ...` | CPU reference forward, token by token, exact model.py semantics (FP8/FP4 checkpoint dir with `ds41-engram.json`, the Engram constants: token map, bucket primes, hash multipliers; or a GGUF + `--engram DIR\|TABLE`); prints the top-5 after every prompt token, then decodes greedily |
 | `luma cmp --model M --ids ...` | GPU decode next to the CPU reference, per-token logit diff; `--no-ref -n N` decodes greedily; `--gpu0-gb/--gpu1-gb/--arena-gb` place experts |
-| `luma gen --model GGUF --engram DIR\|TABLE --ids @file -n N` | chunked prefill, then decode greedily, with timings and a logits fnv; `--check` reruns the prompt token by token and compares; `--bench-verify T` times verify passes of T tokens |
+| `luma gen --model GGUF --engram DIR\|TABLE --ids @file -n N` | chunked prefill, then decode greedily, with timings and a logits fnv; `--check` reruns the prompt token by token and compares; `--bench-pass T` times several-token passes of T tokens against steps; `--drafts FILE` decodes in such passes with drafts from an earlier run's tokens, some made wrong: the same tokens and fnv |
 | `luma eval` | quality against teacher log-probabilities: KL divergence, top-1 agreement, perplexity (`--prefill N` scores the serving path; `--dump DIR` writes this model's log-probs as a teacher) |
 | `luma spec --model DIR --ids ...` | DSpark (the checkpoint's draft stack) acceptance on the CPU reference |
 | `luma qwen-gen`, `luma qwen-tf` | Qwen decoding (tok/s; `--verify-t` checks the verify / commit path) and teacher-forced dumps of logits, residuals and routed experts |

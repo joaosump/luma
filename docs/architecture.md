@@ -127,8 +127,9 @@ Opt-in (`LUMA_LEND=1`; off by default, and then bit-identical; needs one slot, G
 prefill buffers). Between prompts the prefill buffers' VRAM (4.3 GB at 512K context / 16K chunk) holds more routed
 experts for decode: GPU0's store gets a tail of ~506 experts, uploaded from the pinned arena on a low-priority stream
 while decode runs and switched on at a fixed decode step (`LUMA_LEND_ON`, default 16), so the same tokens give the
-same outputs. The buffers and the tail are carved from one slab (`Gpu::with_carve`; `LUMA_LEND_SLAB=0` frees and
-allocates the buffers per prompt instead), so a prompt takes the VRAM back in ~0.1 ms; the upload's enqueues are fed
+same outputs. The buffers and the tail are carved from one slab, sized by a dry run of the same allocations
+(`Gpu::with_carve`; `LUMA_LEND_SLAB=0` frees and allocates the buffers per prompt instead), so a prompt takes the VRAM
+back in ~0.1 ms; the upload's enqueues are fed
 `LUMA_LEND_FEED` (256) per step behind the step; `LUMA_LEND_MARGIN_MB` (64) of the slab stays free. The prefill
 buffers include the indexer's top-k scratch for a pass's rows, which grows with the context (largest at 1M tokens);
 decode keeps its own one-row scratch, so the tail borrows prefill's between prompts. An image's vision tower is carved
@@ -162,7 +163,7 @@ adaptive tail, measured a further 2-5% on agent traffic.
 Opt-in (`LUMA_DEFER=R` or `luma-server --defer-rank R`; off by default, and then bit-identical): in one-token decode
 passes the CPU's experts the router ranked R or lower (0 = best of 6) run after the layer's immediate ones and enter
 the residual one layer later with their own layer's output weights (`combine_defer`), so GPU0 does not wait for them;
-the last layer waits for everything; verify passes and prefill stay immediate. After dsx's `DSX_DEFER`
+the last layer waits for everything; prefill stays immediate. After dsx's `DSX_DEFER`
 (KTransformers, SOSP '25). Changes outputs. Measured on one RTX 3090 with the dsx-t16 model (KL / top-1 / perplexity
 on the decode path; decode tok/s):
 
@@ -174,7 +175,7 @@ on the decode path; decode tok/s):
 
 ### GPU lane
 
-Opt-in (`LUMA_LANE=1`; off by default, and then the old path; one-token decode, one slot, an arena; not with
+Opt-in (`LUMA_LANE=1`; off by default, and then the old path; decode, one slot, an arena; not with
 `LUMA_DEFER`): beside the CPU's forward, GPU0 computes the gate / up of the last few 256-blocks of h of the CPU's last
 expert (its lowest-ranked pick, if it is an EXL3 expert in the arena), reading the weights from the pinned arena over
 PCIe with the CPU kernel's arithmetic (`t16.cuh` `lane_*`: the same input Hadamard and int8 rounding, the same
@@ -190,6 +191,32 @@ the call's CPU expert count, the last entry for larger counts (default `0,0,2,4,
 `LUMA_LANE_SPAN2`). When the blocks exceed one expert, `LUMA_LANE_SPAN2` spans a second arena expert. The lane's later
 refinements (`LUMA_LANE_DPLAN`, `LUMA_LANE_SPAN2`, `LUMA_LANE_GEMV_OPT`, `LUMA_LANE_DSPLIT`) each have a `=0` that
 restores the earlier lane path, bit-exact.
+
+### Drafts from the conversation
+
+Agents repeat themselves: code they edit, names, tool output they quote. Where the last tokens of a reply occurred
+earlier in the conversation, the server drafts what followed them there (`server/draft.rs`) and feeds up to 4 tokens, the
+last one and the drafts, in one pass (`gpumodel/pass.rs`) instead of one step each (`LUMA_DRAFT`, default on; one slot,
+the EXL3 6-bit dense half). Even a short prompt can use drafts: each row attends only to its own prefix.
+
+- **Exact.** Every row of a pass is computed as its own step computes it: the same values summed in the same order, so
+  the same bits; the weights are read once for all rows, as is a CPU expert two tokens share. Each row's logits go through
+  the request's own sampling (the same random draws, penalties and stop conditions), and the pass keeps the tokens up to
+  the first draft that differs from the token picked: a reply is the one that single steps give, right drafts or wrong.
+  With GPU top-k or nucleus sampling each row runs the step's extraction kernels. A tie or a nucleus too large
+  for the shortlist downloads just that row's logits and samples without spending an extra random draw.
+- **Memory.** A pass uses the slot's decode scratch, not the prefill buffers lent to experts. Its four rows of sparse
+  attention need at most 20 tiles each. The EXL3 partial sums and final logits reuse those tiles at different times;
+  the indexer's scores, candidate masks and top-k scratch go after them because selection can overlap attention.
+  Activations and temporary KV rows use the space left there or the one-token score buffer, whichever is larger.
+  The pass's host staging shares the pinned Engram allocation.
+- **Undo.** What the dropped tokens wrote is taken back: the KV window's slots (saved in scratch), the compressed rows
+  and index keys (counts), a pair compressor's half, the Engram history. Their picks do not count toward the adaptive tail,
+  whose switch-ins and re-picks follow tokens, not passes: a pass ends before the next one.
+- **Which drafts.** The server looks back from previous occurrences of the newest token and copies the longest match.
+  A one-token match votes only if no longer match is found. Each
+  drafted token is judged by its match length and by how many of those places agree on it; how often such drafts were
+  right, and what a pass costs next to a step, are learned while serving, and only drafts that pay are sent.
 
 ### Route bias
 
@@ -253,7 +280,9 @@ keeps those of q_b, o_b and the Engram projection (any of them) in f16, which ch
   routing comes back through pinned memory while the shared expert runs, so the host plans the experts meanwhile
   (`LUMA_ROUTE_EARLY`, default on); a chunk's position and window tables are made on the GPU, and its embedding rows (each
   distinct token's once, as stored, for a text prompt and an f16 table) go up through pinned buffers with no stream syncs
-  (`LUMA_EMBED_PIN`, default on, chunks of at least 1,024 tokens). The hc mixes' dots
+  (`LUMA_EMBED_PIN`, default on, chunks of at least 1,024 tokens). The pinned buffer holds the index and up to
+  8,192 f32 or 16,384 f16 rows. Larger transfers refill it in slices. An Engram gather carries only the preceding
+  n-gram overlap into a new chunk, without copying the entire context. The hc mixes' dots
   run 12 tokens x 12 mixes per block (`hc_dots_t12m12`; `LUMA_HC_DOTS_T=1` one token per block, as before).
 - Longer chunks (`LUMA_PF_CHUNK_ADAPT`, off by default) amortize the streamed experts over more tokens. They fit in the same
   VRAM because a text chunk's streams are kept as bf16 (`LUMA_PF_H_BF16`) and the second GPU takes the chunk in batches of
@@ -262,7 +291,7 @@ keeps those of q_b, o_b and the Engram projection (any of them) in f16, which ch
   EXL3 products on the int8 tensor cores (`kernels/pf_m1_i8.cuh`).
 - The first prompt's one-time costs are paid at load (`LUMA_WARM`, default on; 0 at first use, as before), without
   running the model on any token, so no state, pick count or statistic moves: the pinned staging and the pinned chunk
-  inputs (at the full chunk's size) are made, and the GEMM library's handles and kernels are loaded by a product of
+  inputs are made, and the GEMM library's handles and kernels are loaded by a product of
   every shape a pass multiplies, at pass rows 1, 2, 4, .. and `LUMA_PREFILL_SUB`, on prefill buffers every pass writes
   before reading. The load log has one `warm-up at load` line with its cost.
 - Further prefill fusions are on by default and bit-exact, each with a `=0` switch listed in

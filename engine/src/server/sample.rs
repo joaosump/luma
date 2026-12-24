@@ -259,6 +259,12 @@ impl Picker {
         self.sampler.rng.next_f64()
     }
 
+    /// The draws the next picks will make, without making them
+    pub fn coming_draws<const N: usize>(&self) -> [f64; N] {
+        let mut r = self.sampler.rng.clone();
+        std::array::from_fn(|_| r.next_f64())
+    }
+
     /// Whether GPU full-vocabulary categorical sampling (`step_sample_full`) applies:
     /// no per-token penalties, unbounded `top_k == 0`, finite `temperature > 0`, and `top_p >= 1.0` (or NaN).
     pub fn can_use_gpu_sample_full(&self) -> bool {

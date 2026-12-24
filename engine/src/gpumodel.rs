@@ -8,8 +8,10 @@ use crate::numerics::{round_bf16, silu};
 use anyhow::{Result, bail};
 
 mod engram_io;
+mod pass;
 mod prefill;
 mod vision;
+pub use pass::{PASS_T, RowPost, draft_on};
 pub use prefill::PrefillBufs;
 pub use vision::{VisionWeights, encode_image};
 use std::collections::HashMap;
@@ -227,6 +229,14 @@ pub struct GpuModel<'m> {
     /// EXL3 dense (LUMA_DENSE_EXL3): m1f_gemv scratch (partial sums, zeroed counters) for the main and the
     /// aux stream; empty without it
     m1s: Vec<(Buf, Buf)>,
+    /// several-row EXL3 GEMV scratch: views of `attn_part` for the partial sums and `m1s` for the counters (`pass_setup`)
+    m1r: Option<[(Buf, Buf); 2]>,
+    /// several-token passes (pass.rs): their buffers, None without them; the last one until its `pass_commit`; its
+    /// tokens; its picks, which the CPU worker leaves for `pass_commit` to count
+    pass: Option<pass::Pass>,
+    pass_undo: Option<pass::Undo>,
+    pass_rows: usize,
+    pass_picks: std::sync::Arc<crate::handoff::PassPicks>,
     // work buffers (T = 1)
     h: Buf,
     x: Buf,
@@ -249,7 +259,7 @@ pub struct GpuModel<'m> {
     iq_codes: (Buf, Buf),
     iw: Buf,
     score: Buf,
-    /// split-K attention partials [8 tokens][ATTN_SPLITS tiles][heads][head_dim + 2] f32
+    /// split-K attention partials [8 tokens][ATTN_SPLITS tiles][heads][head_dim + 2] f32; also backs `pass` (`pass_setup`)
     attn_part: Buf,
     comp_idx: Buf,
     logits: Buf,
@@ -309,7 +319,8 @@ pub struct GpuModel<'m> {
     lane_tab: Option<(Buf, Buf)>,
     /// reads each step's Engram rows into eng_host (declared first: dropped, i.e. stopped, before it)
     eng_io: Option<engram_io::EngramReader>,
-    /// pinned staging for this token's Engram rows ([engram layer][rows][dim] f32)
+    /// pinned staging for this token's Engram rows ([engram layer][rows][dim] f32); the pass, dropped
+    /// before this mapping, takes the unused tail at load
     eng_host: crate::gpu::HostBuf,
     /// per engram layer: its rows on the device, their projection, and the side-stream event behind it
     eng_rows: Buf,
@@ -337,8 +348,6 @@ pub struct GpuModel<'m> {
     elastic_kv: Option<ElasticKv>,
     /// LUMA_G1_LEND: GPU1's idle prefill buffer slab lent to GPU1 experts between prompts
     g1_lend: Option<G1Lend>,
-    /// > 0 while a verify pass runs: prefill's experts go through the decode handoff
-    verify_t: usize,
     /// image spans of the current prompt: (first position, span rows [len][dim] f32)
     pub images: Vec<(usize, Vec<f32>)>,
     /// image rows of the chunk being prefilled, chunk-local [lo, hi)
@@ -772,7 +781,7 @@ struct LaPred {
 }
 
 impl LaPred {
-    fn load(g: &Gpu, m: &Model, path: &std::path::Path) -> Result<LaPred> {
+    fn load(g: &Gpu, m: &Model, path: &std::path::Path, pass_part: Option<&Buf>) -> Result<LaPred> {
         let c = &m.cfg;
         let b = std::fs::read(path).map_err(|e| anyhow::anyhow!("LUMA_LOOKAHEAD_P {}: {e}", path.display()))?;
         let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
@@ -794,7 +803,14 @@ impl LaPred {
             o += 4 * ne * r;
         }
         eprintln!("lookahead predictor: rank {r} correction for {} layers from {}", nl - 1, path.display());
-        Ok(LaPred { r, v, u, scratch: g.alloc_zeroed(4 * (r + ne))? })
+        // Lookahead runs on the main stream between attention and the shared expert, outside both uses
+        // of the pass's main GEMV partials. The correction's two projections are bf16, not EXL3.
+        let scratch = if let Some(part) = pass_part {
+            g.with_carve(part.ptr, part.bytes, || g.alloc(4 * PASS_T * (r + ne)))?
+        } else {
+            g.alloc_zeroed(4 * (r + ne))?
+        };
+        Ok(LaPred { r, v, u, scratch })
     }
 }
 
@@ -947,7 +963,7 @@ impl Lane {
             logits: fz(c.vocab)?,
             lat: fz(c.head_dim)?,
             actq: fz(8 * 32768)?,
-            out0: fz(crate::handoff::MAXT * c.dim)?, // [from lxe/dsx 590ec51] [t][dim]: verify passes run up to MAXT tokens
+            out0: fz(crate::handoff::MAXT * c.dim)?, // [t][dim]: a several-token pass's rows
             tokp: g.alloc_zeroed(4 * 256)?,
             tokp_host: crate::gpu::HostBuf::new(1 << 20)?,
             step_host,
@@ -978,7 +994,7 @@ impl Lane {
 pub const KERNELS: &[&str] = &[
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
     "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "store_fp4_e4m3", "compress_pool", "router_topk", "swiglu", "add_inplace",
-    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "engram_gate_t_f16", "dequant_f16", "to_f16", "qwp_f16_f32", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "gemv_q6p_sk", "gemv_q6g", "dequant_i8_rows", "gather_q8", "swiglu_q8", "scatter_add_q8", "quant_rows_i8", "dequant_q6p_i8_rows", "scale_i32_rows", "dequant_i8_ptq1_rows", "dequant_i8_q2_rows", "dequant_i8_q3k_rows", "dequant_q6p_f16",
+    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "engram_gate_t_f16", "dequant_f16", "to_f16", "qwp_f16_f32", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "gemv_q6p_sk", "gemv_q6g", "dequant_i8_rows", "gather_q8", "swiglu_q8", "scatter_add_q8", "quant_rows_i8", "dequant_q6p_i8_rows", "scale_i32_rows", "dequant_i8_ptq1_rows", "dequant_i8_q2_rows", "dequant_i8_q3k_rows", "dequant_q6p_f16",
     "mxfp4_codes_f32", "indexer_score_i8", "publish_pred", "dequant_f16_x8", "hc_dots_t", "hc_dots_t12m12", "dequant_q2_0_x8", "dequant_ptq1_0_x8",
     "dequant_i8_iq_rows", "hc_bcast", "embed_gather", "embed_gather_hb", "prefill_tables", "engram_gather", "hc_post_pre_mb", "kv_finish", "rope_fp8", "l2_prefetch", "l2_prefetch_ld", "gemv_q6p1", "gemv_q6p_sk1", "gemv_f16_1",
     "gemv_f16_sk1", "gemv_bf16_sk1", "router_publish", "combine_defer", "gemv_fp8b32_o", "gemv_fp8b32_o1", "ablate_rows",
@@ -1021,6 +1037,11 @@ pub const KERNELS: &[&str] = &[
     "gemv_bf16_router_pub",
     // LUMA_IDX_OPT (IDX-1) + LUMA_IDX_FUSE (B1-waits micro-fusions)
     "indexer_score_i8_1", "sparse_attn_merge_rf_opt",
+    // several-token passes (pass.rs)
+    "sparse_attn_merge_rf_rows", "kv_finish_rows", "combine_post_pre_norm_rows", "ablate_post_pre_norm_rows", "router_publish_rows_nox",
+    "publish_pred_rows", "gemv_bf16_router_pub_rows", "gemv_bf16_pair_rows", "lookahead_pub_rows",
+    "m1f_gemv_rows_12", "m1f_gemv_rows_12_t2", "m1f_gemv_rows_12_t2_ef", "m1f_gemv_rows_12_t3", "m1f_gemv_rows_12_t3_ef", "m1f_gemv_rows_12_t4", "m1f_gemv_rows_12_t4_ef",
+    "sparse_attn_tile_rows", "pass_ring_store", "pass_ring_undo", "lane_plan_rows", "lane_prep_rows",
     "rope_mxfp4_codes", "idx_k_finish", "compress_pool_norm", "rope_store_fp4_e4m3",
     // [DS-P22] LUMA_PF_IDX_CLEAN: GPU-filled ns/lat_pos + fused cand_layer bmax + masked decoder indexer
     "fill_linear_i32", "fill_div_i32", "indexer_score_i8_bmax", "indexer_score_i8_mask",
@@ -1045,6 +1066,14 @@ pub struct TopKOut {
 }
 
 impl TopKOut {
+    fn unpack(raw: &[u32]) -> Self {
+        Self {
+            vals: std::array::from_fn(|i| f32::from_bits(raw[i])),
+            ids: std::array::from_fn(|i| raw[GPU_TOPK_K + i] as i32),
+            non_finite: raw[2 * GPU_TOPK_K] != 0,
+        }
+    }
+
     /// Exact argmax matching `sample::argmax` (first largest non-NaN; 0 if all NaN / -inf).
     #[inline]
     pub fn argmax(&self) -> u32 {
@@ -1063,6 +1092,14 @@ pub struct TopKSumOut {
 }
 
 impl TopKSumOut {
+    fn unpack(raw: &[u32]) -> Self {
+        let TopKOut { vals, ids, non_finite } = TopKOut::unpack(raw);
+        let at = 2 * GPU_TOPK_K + 2;
+        // The aligned f64 follows the flag and a pad word in the GPU's little-endian result.
+        let sum_exp = f64::from_bits(raw[at] as u64 | (raw[at + 1] as u64) << 32);
+        Self { vals, ids, non_finite, sum_exp }
+    }
+
     /// Exact argmax matching `sample::argmax` (first largest non-NaN; 0 if all NaN / -inf).
     #[inline]
     pub fn argmax(&self) -> u32 {
@@ -1147,6 +1184,9 @@ impl<'m> GpuModel<'m> {
         let mut k = HashMap::new();
         for &n in KERNELS {
             k.insert(n, g.kernel(n)?);
+        }
+        for kn in ["m1f_gemv_rows_12", "m1f_gemv_rows_12_t2", "m1f_gemv_rows_12_t2_ef", "m1f_gemv_rows_12_t3", "m1f_gemv_rows_12_t3_ef", "m1f_gemv_rows_12_t4", "m1f_gemv_rows_12_t4_ef"] {
+            g.set_smem(k[kn], 96 * 1024)?;
         }
         let mut vlog = VramLog::new(&g)?;
         let c = &m.cfg;
@@ -1390,7 +1430,11 @@ impl<'m> GpuModel<'m> {
             ev_kv: g.event()?,
             bonus: None,
             pb: None,
-            verify_t: 0,
+            m1r: None,
+            pass: None,
+            pass_undo: None,
+            pass_rows: 0,
+            pass_picks: std::sync::Arc::new(crate::handoff::PassPicks::new(c.n_layers, c.n_experts, c.top_k)),
             skip_experts,
             hybrid: None,
             route_host: None,
@@ -1476,14 +1520,18 @@ impl<'m> GpuModel<'m> {
         vlog.stage(&gm.g, "top-k, events, Engram reader", &[])?;
         // prefill buffers before the experts take the rest of VRAM (the device memory they take: LUMA_LEND's
         // budget for the tail)
-        let free_pre = gm.g.mem_info()?.0;
-        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?);
-        let pb_vram = free_pre.saturating_sub(gm.g.mem_info()?.0);
-        // LUMA_LEND (LUMA_LEND_SLAB=0: the old free / allocate per prompt): the same buffers carved from one
-        // slab of that size, which the tail then borrows; LUMA_LEND_EXTRA_MB=N makes the slab N MB larger (taken from
+        // LUMA_LEND (LUMA_LEND_SLAB=0: the old free / allocate per prompt): the buffers carved from one slab of
+        // exactly their size, which the tail then borrows; LUMA_LEND_EXTRA_MB=N makes the slab N MB larger (taken from
         // GPU0's base expert store, placed after it), so the tail holds more experts between prompts
-        if std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && std::env::var("LUMA_LEND_SLAB").map_or(true, |v| v != "0") {
-            gm.pb = None;
+        let lend_slab = std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && std::env::var("LUMA_LEND_SLAB").map_or(true, |v| v != "0");
+        let pb_vram = if lend_slab {
+            PrefillBufs::extent(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?
+        } else {
+            let free_pre = gm.g.mem_info()?.0;
+            gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?);
+            free_pre.saturating_sub(gm.g.mem_info()?.0)
+        };
+        if lend_slab {
             let extra = std::env::var("LUMA_LEND_EXTRA_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 20;
             if elastic_kv_on {
                 let gran = elastic_gran;
@@ -1507,7 +1555,7 @@ impl<'m> GpuModel<'m> {
                 gm.pb = Some(pb);
                 gm.pb_slab = Some(Buf::view(pb_vm.ptr, slab_bytes));
                 let margin = std::env::var("LUMA_LEND_MARGIN_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20;
-                eprintln!("elastic kv: {} KV granules ({:.2} GB) lent to prefill slab (total {:.2} GB)", total_kv_grans, (total_kv_grans * gran) as f64 / 1e9, slab_bytes as f64 / 1e9);
+                eprintln!("elastic kv: {} KV granules ({:.2} GB) lent to prefill slab ({pb_base_grans} of its own, total {:.2} GB)", total_kv_grans, (total_kv_grans * gran) as f64 / 1e9, slab_bytes as f64 / 1e9);
                 gm.elastic_kv = Some(ElasticKv { gran, pb_base_grans, pb_vm, kv: elastic_kv_vms, next_grow_pos: 0, margin });
             } else {
                 let slab = gm.g.alloc(pb_vram + extra)?;
@@ -1536,6 +1584,13 @@ impl<'m> GpuModel<'m> {
             eprintln!("warning: LUMA_LOOKAHEAD2 and LUMA_L0_PRED run with one slot: off with --slots {}", pl.slots);
         }
         vlog.stage(&gm.g, "prefill buffers", &gm.pb.as_ref().unwrap().vram_parts())?;
+        // Several-token passes reuse the slot's decode scratch, never the prefill / lent expert slab.
+        if draft_on() && pl.slots <= 1 {
+            if let Some(why) = gm.pass_setup()? {
+                eprintln!("drafts: off, one token at a time ({why})");
+            }
+            vlog.stage(&gm.g, "several-token passes", &[])?;
+        }
         // the other server decode slots, also before the experts take the rest of VRAM
         if pl.slots > 1 {
             anyhow::ensure!(pl.gpu1_gb == 0.0, "--slots above 1 runs on one GPU (--gpu1-gb 0)");
@@ -1575,7 +1630,11 @@ impl<'m> GpuModel<'m> {
             } else {
                 0
             };
-            free.saturating_sub((-pl.gpu1_gb * 1e9) as usize + pre1)
+            let budget = free.saturating_sub((-pl.gpu1_gb * 1e9) as usize + pre1);
+            if vlog.on {
+                eprintln!("vram: GPU1 expert budget {:.1} MB (free {:.3} GB, prefill {:.1} MB, reserve {:.3} GB)", budget as f64 / 1e6, free as f64 / 1e9, pre1 as f64 / 1e6, -pl.gpu1_gb);
+            }
+            budget
         } else {
             (pl.gpu1_gb * 1e9) as usize
         };
@@ -1939,7 +1998,7 @@ impl<'m> GpuModel<'m> {
                 }
                 gm.lend = Some(Lend { items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, adapt_saved: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
             }
-            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xchs.clone(), on_cpu, lent, c.top_k, arena, fcache));
+            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xchs.clone(), on_cpu, lent, gm.pass_picks.clone(), c.top_k, arena, fcache));
             let d0 = xch.buf.dev_ptr(&gm.g)?;
             let d1 = match gm.g1.as_ref() { Some(g1) => xch.buf.dev_ptr(g1)?, None => 0 };
             for (ln, x) in gm.lanes.iter_mut().skip(1).zip(&xchs[1..]) {
@@ -1978,7 +2037,7 @@ impl<'m> GpuModel<'m> {
         // [pred] LUMA_LOOKAHEAD_P=<file>: after placement (from the headroom), so the GPU experts are the same
         if let Some(p) = std::env::var_os("LUMA_LOOKAHEAD_P").filter(|v| !v.is_empty()) {
             if gm.lookahead && pl.slots <= 1 {
-                gm.la_pred = Some(LaPred::load(&gm.g, m, std::path::Path::new(&p))?);
+                gm.la_pred = Some(LaPred::load(&gm.g, m, std::path::Path::new(&p), gm.m1r.as_ref().map(|r| &r[0].0))?);
                 vlog.stage(&gm.g, "lookahead predictor", &[])?;
             } else {
                 eprintln!("warning: LUMA_LOOKAHEAD_P not loaded: the decode lookahead runs with one slot and LUMA_LOOKAHEAD on (--slots {})", pl.slots);
@@ -2292,16 +2351,10 @@ impl<'m> GpuModel<'m> {
                 let score_ctx = (self.pos + n).next_multiple_of(1 << 16).min(self.max_ctx).max(1 << 16);
                 // a text prompt's bf16 rows fit about twice the chunk
                 let narrow = prefill::pf_narrow() && self.images.is_empty() && self.embed_bf16;
-                const DRY: u64 = 1 << 44;
                 // the chunk that cuts the prompt into the fewest, the smallest such (its slack holds prestaged experts)
                 let mut fit: Option<(usize, usize)> = None;
                 for t in chunk_ladder(pb.tmax, adapt) {
-                    let need = self.g.with_carve(DRY, 1 << 40, || {
-                        let probe = PrefillBufs::new(&self.g, self.m, t, self.max_ctx, score_ctx, narrow)?;
-                        let end = self.g.alloc(1)?.ptr;
-                        drop(probe);
-                        Ok((end - DRY) as usize + 4096)
-                    })?;
+                    let need = PrefillBufs::extent(&self.g, self.m, t, self.max_ctx, score_ctx, narrow)?;
                     if need > slab_bytes {
                         break;
                     }
@@ -2329,14 +2382,7 @@ impl<'m> GpuModel<'m> {
         let log = std::env::var_os("LUMA_VRAM_LOG").is_some();
         self.g.sync_all()?;
         let (tmax, ctx) = (n.next_power_of_two().max(1024), (self.pos + n).next_multiple_of(1 << 16).min(self.max_ctx));
-        // the buffers' extent: the same allocations carved at an address nothing reads
-        const DRY: u64 = 1 << 44;
-        let need = self.g.with_carve(DRY, 1 << 40, || {
-            let pb = PrefillBufs::new(&self.g, self.m, tmax, self.max_ctx, ctx, false)?;
-            let end = self.g.alloc(1)?.ptr;
-            drop(pb);
-            Ok((end - DRY) as usize + 4096)
-        })?;
+        let need = PrefillBufs::extent(&self.g, self.m, tmax, self.max_ctx, ctx, false)?;
         let (Some(ld), Some(e0)) = (self.lend.as_mut(), self.exp0.as_mut()) else { unreachable!("checked above") };
         // a re-pick in flight: finished first
         if e0.tail_swapping() {
@@ -2618,16 +2664,62 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
-    /// GPU1's part of one pass over all layers (T tokens): per layer wait for GPU0's picks, run the resident ones,
-    /// hand the sum back.
-    fn enqueue_gpu1(&self, t: usize) -> Result<()> {
-        for li in 0..self.m.cfg.n_layers {
-            self.enqueue_gpu1_layer(li, t)?;
+    /// How many more tokens may be fed after this `lend_poll` before one of them would do something: switch a tail or
+    /// re-pick in, re-pick, grow the KV caches. A pass feeds no more than these behind its first token.
+    fn lend_quiet(&self) -> usize {
+        // (the token at pos + n polls with pos + n + 1 positions needed)
+        let grow = self.elastic_kv.as_ref().map_or(usize::MAX, |ek| ek.next_grow_pos.saturating_sub(self.pos + 2));
+        let Some(ld) = self.lend.as_ref() else { return grow };
+        if ld.kept.is_some() || ld.adapt_saved.is_some() {
+            return 0;
         }
-        Ok(())
+        let before = |target: usize, at: usize| target.saturating_sub(at + 1);
+        let target = |swap_on: usize, on_after: usize| if swap_on > 0 { swap_on } else { on_after.max(1) };
+        let mut q = grow.min(ld.post.map_or(usize::MAX, |k| before(target(ld.swap_on, ld.on_after), k)));
+        let e0 = self.exp0.as_ref().expect("GPU0 store");
+        match e0.tail_info() {
+            None if self.pb.is_some() => return 0,
+            // the buffers are a caller's: no schedule runs
+            None => return q,
+            Some((_, _, false)) => q = q.min(before(ld.on_after, ld.steps)),
+            Some((_, _, true)) if ld.reselect > 0 && self.pb_slab.is_some() && !e0.tail_swapping() => q = q.min(ld.cur_reselect.saturating_sub(ld.on_steps)),
+            Some(_) => {}
+        }
+        if let (Some(g1l), Some(e1)) = (self.g1_lend.as_ref(), self.exp1.as_ref()) {
+            q = q.min(g1l.post.map_or(usize::MAX, |k| before(target(g1l.swap_on, g1l.on_after), k)));
+            match e1.tail_info() {
+                None if self.g1p.is_some() => return 0,
+                Some((_, _, false)) => q = q.min(before(g1l.on_after, g1l.steps)),
+                _ => {}
+            }
+        }
+        q
     }
 
-    /// GPU1's part of layer `li` (see `enqueue_gpu1`).
+    /// The `lend_poll`s of `n` more tokens fed since the last one (at most `lend_quiet`): only their counting is left
+    fn lend_advance(&mut self, n: usize) {
+        let Some(ld) = self.lend.as_mut() else { return };
+        let e0 = self.exp0.as_ref().expect("GPU0 store");
+        if let Some(k) = ld.post.as_mut() {
+            *k += n;
+        }
+        match e0.tail_info() {
+            None => return,
+            Some((_, _, false)) => ld.steps += n,
+            Some((_, _, true)) if ld.reselect > 0 && self.pb_slab.is_some() && !e0.tail_swapping() => ld.on_steps += n,
+            Some(_) => {}
+        }
+        if let (Some(g1l), Some(e1)) = (self.g1_lend.as_mut(), self.exp1.as_ref()) {
+            if let Some(k) = g1l.post.as_mut() {
+                *k += n;
+            }
+            if let Some((_, _, false)) = e1.tail_info() {
+                g1l.steps += n;
+            }
+        }
+    }
+
+    /// GPU1's part of layer `li` (`t` tokens): wait for GPU0's picks, run the resident ones, hand the sum back.
     fn enqueue_gpu1_layer(&self, li: usize, t: usize) -> Result<()> {
         let (Some(g1), Some(s1), Some(xch)) = (self.g1.as_ref(), self.exp1.as_ref(), self.xch.as_deref()) else { return Ok(()) };
         let c = &self.m.cfg;
@@ -2674,31 +2766,25 @@ impl<'m> GpuModel<'m> {
     }
 
     /// Router, shared expert and GPU0's resident experts here; CPU and GPU1 through the exchange; no host sync.
-    /// `x` [t][dim] in, `a` [t][dim] out (t <= 8).
-    fn moe_fast_t(&mut self, li: usize, x: u64, a: u64, t: usize) -> Result<()> {
-        self.moe_fast_t_inner(li, x, a, t, false, None, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn moe_fast_t_inner(&mut self, li: usize, x: u64, a: u64, t: usize, x_published: bool, fuse_hc: Option<bool>, combine_norm: Option<(u64, bool)>) -> Result<()> {
+    fn moe_fast(&mut self, li: usize, x_published: bool, fuse_hc: Option<bool>, combine_norm: Option<(u64, bool)>) -> Result<()> {
+        let (x, a) = (self.x.ptr, self.a.ptr);
         let m = self.m;
         let c = &m.cfg;
         let d = c.dim;
         let seq = self.seq_base + li as u32 + 1;
         let l = &self.layers[li];
         self.ev(li, 1)?;
-        let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +256
+        let idx_buf = self.tmp2.ptr; // [k] i32 then [k] f32 at +256
         let d0 = self.xch_dev.0;
-        // one token: the picks and their publication in one launch (router_publish)
-        let fused = t == 1 && !self.skip_experts;
-        // LUMA_DEFER: one-token decode (not a verify pass: its h / mixes are prefill's), told to the CPU worker in the
-        // token-count word. The CPU's flag of the previous layer (waited for there) also means it copied that layer's
-        // picks and input, so publishing over them is safe.
-        let deferred = self.defer && fused && self.verify_t == 0;
-        // LUMA_LANE: one-token decode (not a verify pass, not deferred) with the lane's scratch: told to the CPU worker
-        // in the token-count word, which then always publishes a plan (the lane's kernels wait for it). Its PCIe reads
+        // the picks and their publication in one launch (router_publish)
+        let fused = !self.skip_experts;
+        // LUMA_DEFER: told to the CPU worker in the token-count word. The CPU's flag of the previous layer (waited for
+        // there) also means it copied that layer's picks and input, so publishing over them is safe.
+        let deferred = self.defer && fused;
+        // LUMA_LANE (not deferred) with the lane's scratch: told to the CPU worker in the token-count word, which then
+        // always publishes a plan (the lane's kernels wait for it). Its PCIe reads
         // only move uploads in time: every lent-tail switch-in waits for a fixed step (`lend_poll`).
-        let lane_go = fused && !deferred && self.verify_t == 0 && self.gpu_lane.is_some();
+        let lane_go = fused && !deferred && self.gpu_lane.is_some();
         static ROUTER_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_ROUTER_FUSE").is_ok_and(|v| v == "0"));
         let fuse_gate_pub = fused
             && *ROUTER_FUSE
@@ -2737,7 +2823,7 @@ impl<'m> GpuModel<'m> {
                 ],
             )?;
         } else {
-            self.gemv_t(&l.gate_w, x, self.tmp.ptr, t)?;
+            self.gemv(&l.gate_w, x, self.tmp.ptr)?;
             if fused {
                 let tword = if deferred { 1 | crate::handoff::NTOK_DEFER } else { 1 } | if lane_go { crate::handoff::NTOK_LANE } else { 0 };
                 if x_published && self.router_par && !deferred {
@@ -2748,7 +2834,7 @@ impl<'m> GpuModel<'m> {
                     self.g.launch(self.k[name], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(tword)])?;
                 }
             } else {
-                self.route_topk(t, self.tmp.ptr, l.gate_bias.ptr, idx_buf, idx_buf + 256, c.top_k, self.bonus_ptr(li))?;
+                self.route_topk(1, self.tmp.ptr, l.gate_bias.ptr, idx_buf, idx_buf + 256, c.top_k, self.bonus_ptr(li))?;
             }
         }
         self.ev(li, 2)?;
@@ -2799,19 +2885,16 @@ impl<'m> GpuModel<'m> {
             // profiling only (LUMA_SKIP_EXPERTS=1): the dense half without routed experts (wrong output)
             let l = &self.layers[li];
             let inter = c.inter;
-            let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
-            self.shared_gate_up(l, x, g_ptr, u_ptr, t)?;
-            self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-            return self.gemv_t(&l.sh_down, hm, a, t);
-        }
-        if !fused {
-            self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
+            let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (inter * 4) as u64, self.tmp.ptr + (2 * inter * 4) as u64);
+            self.shared_gate_up(l, x, g_ptr, u_ptr, 1)?;
+            self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+            return self.gemv(&l.sh_down, hm, a);
         }
         // lookahead (LUMA_LOOKAHEAD=0 turns it off): layer li + 1's router on this layer's FFN input (covers
         // ~70% of its top-6 picks with 6 guesses, ~78% with 8), published for the CPU worker's prefetch right after this
         // layer's route, before GPU0's experts and the shared expert (the GPU waits for the CPU after them anyway), so the
         // worker finds it when its forward ends
-        if self.lookahead && t == 1 && self.verify_t == 0 && li + 1 < c.n_layers {
+        if self.lookahead && li + 1 < c.n_layers {
             // LUMA_L0_PRED: layer 0's own prediction (l0_predict) is out of the slot first
             if li == 0 {
                 if let Some((_, _, done, _)) = self.l0p.as_ref() {
@@ -2855,47 +2938,33 @@ impl<'m> GpuModel<'m> {
             }
         }
         match self.exp0.as_ref() {
-            Some(s0) if t == 1 => s0.run_device(&self.g, li, idx_buf, idx_buf + 256, c.top_k, x, self.out0.ptr)?,
-            Some(s0) => s0.run_device_fast(&self.g, li, idx_buf, idx_buf + 256, c.top_k, t, x, self.out0.ptr)?,
-            None => self.g.memset(self.out0.ptr, t * d * 4)?,
+            Some(s0) => s0.run_device(&self.g, li, idx_buf, idx_buf + 256, c.top_k, x, self.out0.ptr)?,
+            None => self.g.memset(self.out0.ptr, d * 4)?,
         }
         self.ev(li, 3)?;
-        // LUMA_L2PF_EARLY: start next-layer L2 prefetch right after GPU0 routed experts while sh_gu/sh_down run with
-        // L2::evict_first. Default on for single-K layers, off when GPU0 fuses a dual-K layer in one pass (where GPU0
-        // routed experts finish earlier and early prefetch contends with shared_expert). Explicit 1 / 0 overrides.
-        static L2PF_EARLY_ENV: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| match std::env::var("LUMA_L2PF_EARLY").as_deref() {
-            Ok("0") => Some(false),
-            Ok("1") => Some(true),
-            _ => None,
-        });
-        let want_l2pf = t == 1 && self.verify_t == 0 && li + 1 < c.n_layers && l2pf_mode() != L2pf::Off;
-        let g0_dual_fused = self.exp0.as_ref().is_some_and(|e| e.can_dual_fuse(li, c.top_k));
-        let l2pf_early = L2PF_EARLY_ENV.unwrap_or(!g0_dual_fused) && self.l2pf_ld.is_some();
+        let (want_l2pf, l2pf_early) = self.l2pf_when(li);
         if want_l2pf && l2pf_early {
             self.l2_prefetch_attn(li + 1)?;
         }
         let inter = c.inter;
-        let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
+        let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (inter * 4) as u64, self.tmp.ptr + (2 * inter * 4) as u64);
         let l = &self.layers[li];
-        self.shared_gate_up(l, x, g_ptr, u_ptr, t)?;
-        self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-        self.gemv_t(&l.sh_down, hm, a, t)?;
+        self.shared_gate_up(l, x, g_ptr, u_ptr, 1)?;
+        self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+        self.gemv(&l.sh_down, hm, a)?;
         // layer li + 1's attention weights into L2 while GPU0 waits for the CPU's experts (LUMA_L2PF)
         if want_l2pf && !l2pf_early {
             self.l2_prefetch_attn(li + 1)?;
         }
         self.ev(li, 4)?;
         let use1 = self.exp1.is_some();
-        let join_mix = t == 1 && self.verify_t == 0;
-        let split1 = use1 && t == 1 && self.g1_split_layer;
+        let split1 = use1 && self.g1_split_layer;
         // LUMA_WAIT_EARLY (default on; 0 off): the waits the CPU's flag nearly always follows go first (each stream
         // wait costs the front end a few us even when satisfied): the decode FFN half's hc mixes (aux stream), then
         // GPU1's flags, the CPU's last. Stream order only: the same bits.
         static WAIT_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_WAIT_EARLY").is_ok_and(|v| v == "0"));
         if *WAIT_EARLY {
-            if join_mix {
-                self.hc_join()?;
-            }
+            self.hc_join()?;
             if use1 {
                 self.flag_wait(d0 + crate::handoff::GPU1 as u64, seq)?;
             }
@@ -2912,10 +2981,8 @@ impl<'m> GpuModel<'m> {
             if split1 {
                 self.flag_wait(d0 + crate::handoff::GPU1B as u64, seq)?;
             }
-            if join_mix {
-                // the decode FFN half's hc mixes (aux stream), joined where the stream waits anyway
-                self.hc_join()?;
-            }
+            // the decode FFN half's hc mixes (aux stream), joined where the stream waits anyway
+            self.hc_join()?;
         }
         self.ev(li, 6)?;
         if deferred {
@@ -2944,9 +3011,24 @@ impl<'m> GpuModel<'m> {
                 self.g.launch(self.k[kn], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::P(self.h.ptr), Arg::P(self.mix_f.ptr), Arg::P(self.x.ptr), Arg::I(collapse as i32)])?;
             }
         } else {
-            self.g.launch(self.k["combine_experts"], (((t * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::I(t as i32)])?;
+            self.g.launch(self.k["combine_experts"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(1), Arg::I(use1 as i32), Arg::I(1)])?;
         }
         self.ev(li, 7)
+    }
+
+    /// Layer li + 1's attention weights into L2 during layer `li`: whether, and whether right after GPU0's routed experts
+    /// (LUMA_L2PF_EARLY) while the shared expert's launches run with L2::evict_first. Default on for single-K layers, off
+    /// when GPU0 fuses a dual-K layer in one pass (where GPU0 routed experts finish earlier and early prefetch contends
+    /// with the shared expert). Explicit 1 / 0 overrides.
+    fn l2pf_when(&self, li: usize) -> (bool, bool) {
+        static EARLY: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| match std::env::var("LUMA_L2PF_EARLY").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        });
+        let c = &self.m.cfg;
+        let dual_fused = || self.exp0.as_ref().is_some_and(|e| e.can_dual_fuse(li, c.top_k));
+        (li + 1 < c.n_layers && l2pf_mode() != L2pf::Off, EARLY.unwrap_or_else(|| !dual_fused()) && self.l2pf_ld.is_some())
     }
 
     /// attention for t <= 8 queries (sparse_attn's contract): split-K partials, then the merge with the sink.
@@ -2959,19 +3041,22 @@ impl<'m> GpuModel<'m> {
         if std::env::var_os("LUMA_OLD_ATTN").is_some() {
             return self.g.launch(self.k["sparse_attn"], (t as u32, (nh / 8) as u32, 1), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)]);
         }
-        let s = self.sparse_attn_tiles(t, q, win, win_idx, w, comp, comp_idx, k)?;
+        let s = self.sparse_attn_tiles(t, q, win, win_idx, w, comp, comp_idx, k, 0)?;
         self.g.launch(self.k["sparse_attn_merge"], (t as u32, nh as u32, 1), 256, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32)])
     }
 
-    /// `sparse_attn_small`'s split-K partials into attn_part; the number of splits
+    /// `sparse_attn_small`'s split-K partials into attn_part; the number of splits. A pass has
+    /// extra window rows in `new_rows`, addressed by indices starting at `w`.
     #[allow(clippy::too_many_arguments)]
-    fn sparse_attn_tiles(&self, t: usize, q: u64, win: u64, win_idx: u64, w: usize, comp: u64, comp_idx: u64, k: usize) -> Result<usize> {
+    fn sparse_attn_tiles(&self, t: usize, q: u64, win: u64, win_idx: u64, w: usize, comp: u64, comp_idx: u64, k: usize, new_rows: u64) -> Result<usize> {
         let c = &self.m.cfg;
         let (nh, hd) = (c.n_heads, c.head_dim);
         let scale = 1.0 / (hd as f32).sqrt();
         let s = (w + k).div_ceil(32);
         anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + k);
-        self.g.launch(self.k["sparse_attn_tile"], (t as u32, (nh / 8) as u32, s as u32), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
+        let args = [Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale), Arg::P(new_rows)];
+        let (kn, n) = if new_rows == 0 { ("sparse_attn_tile", 11) } else { ("sparse_attn_tile_rows", 12) };
+        self.g.launch(self.k[kn], (t as u32, (nh / 8) as u32, s as u32), 256, 0, &args[..n])?;
         Ok(s)
     }
 
@@ -3043,11 +3128,6 @@ impl<'m> GpuModel<'m> {
         }
         *p.entry("steps").or_default() += 1.0;
         Ok(())
-    }
-
-    fn moe_fast(&mut self, li: usize, x_published: bool, fuse_hc: Option<bool>, combine_norm: Option<(u64, bool)>) -> Result<()> {
-        let (x, a) = (self.x.ptr, self.a.ptr);
-        self.moe_fast_t_inner(li, x, a, 1, x_published, fuse_hc, combine_norm)
     }
 
     /// y[t][w.rows] = W x[t] for t <= 8 rows of x (row stride w.cols)
@@ -3139,11 +3219,10 @@ impl<'m> GpuModel<'m> {
     fn gemv_rows_on(&self, side: bool, w: &DMat, r0: usize, n: usize, x: u64, y: u64, t: usize) -> Result<()> {
         if let Some(m1) = &w.m1 {
             anyhow::ensure!(r0 == 0 && n == w.rows && m1.batch == 1 && !side, "EXL3 dense: whole single matrices on main / aux only (rows {r0}+{n} of {})", w.rows);
-            // one launch per token (the scratch is reused in stream order)
-            for j in 0..t {
-                self.m1_gemv(w, m1, 1, 0, x + (j * m1.k * 4) as u64, 0, y + (j * m1.n * 4) as u64, false)?;
+            if t > 1 {
+                return self.m1_gemv_rows(w.buf.ptr, m1, 1, 0, x, m1.k, 0, y, m1.n, 0, t, false);
             }
-            return Ok(());
+            return self.m1_gemv(w, m1, 1, 0, x, 0, y, false);
         }
         let launch = |k: Kernel, grid: (u32, u32, u32), block: u32, args: &[Arg]| if side { self.g.launch_side(k, grid, block, 0, args) } else { self.g.launch(k, grid, block, 0, args) };
         if let Some((hi, sc, d)) = &w.q6 {
@@ -3259,11 +3338,43 @@ impl<'m> GpuModel<'m> {
         self.g.launch(self.k[kn], grid, 128, smem, &args)
     }
 
-    /// the shared expert's gate and up for one token into g / u (u = g + inter floats): with the EXL3 dense
+    /// `m1_gemv` on `t` (<= PASS_T) input rows at once (m1f_gemv_rows_12): each weight is decoded once; each row's output
+    /// equals `m1_gemv` on that row (the same splits, the same sums in the same order). Row r of matrix b: input at
+    /// x + b * xbstride + r * ldx, output at y + b * ybstride + r * ldy (f32 elements)
+    #[allow(clippy::too_many_arguments)]
+    fn m1_gemv_rows(&self, wbase: u64, m1: &M1Dense, batch: usize, w1: u64, x: u64, ldx: usize, xbstride: usize, y: u64, ldy: usize, ybstride: usize, t: usize, round: bool) -> Result<()> {
+        let Some((part, cnt)) = self.m1r.as_ref().map(|r| &r[self.g.on_aux() as usize]) else { bail!("EXL3 dense rows: no scratch") };
+        let (s, groups) = (m1.splits(batch), m1.k / 256);
+        anyhow::ensure!((1..=PASS_T).contains(&t) && m1.k2 == 12 && batch * s * t * m1.n * 4 <= part.bytes && batch * m1.n / 128 <= M1_CNT, "EXL3 dense rows: {batch} x {s} x {t} x {}, K2 {}", m1.n, m1.k2);
+        let smem = (t * 4 * 256 * groups.div_ceil(s)) as u32;
+        let i = |v: usize| Arg::I(v as i32);
+        let args = [Arg::P(wbase), Arg::P(m1.stride() as u64), Arg::P(w1), Arg::P(x), i(ldx), i(xbstride), Arg::P(y), i(ldy), i(ybstride), i(m1.k), i(m1.n), i(s), i(t), Arg::P(part.ptr), Arg::P(cnt.ptr), Arg::I(round as i32)];
+        static OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LUMA_OLD_M1F").is_some());
+        static EF_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_M1F_EF").is_ok_and(|v| v == "0"));
+        let kn = if *OLD {
+            "m1f_gemv_rows_12"
+        } else {
+            match (t, self.g.arch >= 100 && *EF_ENV) {
+                (2, true) => "m1f_gemv_rows_12_t2_ef",
+                (2, false) => "m1f_gemv_rows_12_t2",
+                (3, true) => "m1f_gemv_rows_12_t3_ef",
+                (3, false) => "m1f_gemv_rows_12_t3",
+                (4, true) => "m1f_gemv_rows_12_t4_ef",
+                (4, false) => "m1f_gemv_rows_12_t4",
+                _ => "m1f_gemv_rows_12",
+            }
+        };
+        self.g.launch(self.k[kn], ((s * m1.n / 128) as u32, batch as u32, 1), 128, smem, &args)
+    }
+
+    /// the shared expert's gate and up for `t` tokens into g / u (u = g + t * inter floats): with the EXL3 dense
     /// half one launch for both (the same input), else two GEMVs
     fn shared_gate_up(&self, l: &DLayer, x: u64, g_ptr: u64, u_ptr: u64, t: usize) -> Result<()> {
-        if let (Some(mg), Some(mu), 1) = (&l.sh_gate.m1, &l.sh_up.m1, t) {
-            anyhow::ensure!(u_ptr == g_ptr + (mg.n * 4) as u64 && (mg.k, mg.n, mg.k2) == (mu.k, mu.n, mu.k2), "EXL3 shared expert: gate / up layout");
+        if let (Some(mg), Some(mu)) = (&l.sh_gate.m1, &l.sh_up.m1) {
+            anyhow::ensure!(u_ptr == g_ptr + (t * mg.n * 4) as u64 && (mg.k, mg.n, mg.k2) == (mu.k, mu.n, mu.k2), "EXL3 shared expert: gate / up layout");
+            if t > 1 {
+                return self.m1_gemv_rows(l.sh_gate.buf.ptr, mg, 2, l.sh_up.buf.ptr, x, mg.k, 0, g_ptr, mg.n, t * mg.n, t, false);
+            }
             return self.m1_gemv(&l.sh_gate, mg, 2, l.sh_up.buf.ptr, x, 0, g_ptr, false);
         }
         self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
@@ -3523,7 +3634,7 @@ impl<'m> GpuModel<'m> {
         if std::env::var_os("LUMA_OLD_ATTN").is_none() && hd <= 1024 && hd % 32 == 0 && c.rope_dim % 32 == 0 {
             // the merge, inverse rope and fake_fp8 in one launch (sparse_attn_merge_rf)
             static IDX_OPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_IDX_OPT").is_ok_and(|v| v == "0"));
-            let s = self.sparse_attn_tiles(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows)?;
+            let s = self.sparse_attn_tiles(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows, 0)?;
             let kname = if *IDX_OPT { "sparse_attn_merge_rf_opt" } else { "sparse_attn_merge_rf" };
             self.g.launch(self.k[kname], (1, nh as u32, 1), hd as u32, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::I(1)])?;
             self.ev(li, 14)?;
@@ -4199,16 +4310,7 @@ impl<'m> GpuModel<'m> {
     /// any non-finite logit, collect `evprof` timings, and return the sorted top-128 `(vals, ids)`.
     fn step_finish_topk_sync(&mut self, token: u32) -> Result<TopKOut> {
         self.g.sync()?;
-        let out = {
-            let raw = &self.topk_host.as_slice::<u32>()[..2 * GPU_TOPK_K + 1];
-            let mut vals = [f32::NEG_INFINITY; GPU_TOPK_K];
-            let mut ids = [i32::MAX; GPU_TOPK_K];
-            for i in 0..GPU_TOPK_K {
-                vals[i] = f32::from_bits(raw[i]);
-                ids[i] = raw[GPU_TOPK_K + i] as i32;
-            }
-            TopKOut { vals, ids, non_finite: raw[2 * GPU_TOPK_K] != 0 }
-        };
+        let out = TopKOut::unpack(self.topk_host.as_slice());
         self.engram_speculate_tok(out.argmax());
         if !self.warned_nan && out.non_finite {
             self.warned_nan = true;
@@ -4239,17 +4341,7 @@ impl<'m> GpuModel<'m> {
     /// report any non-finite logit, collect `evprof` timings, and return `TopKSumOut`.
     fn step_finish_topk_sum_sync(&mut self, token: u32) -> Result<TopKSumOut> {
         self.g.sync()?;
-        let out = {
-            let raw = &self.topk_host.as_slice::<u32>()[..2 * GPU_TOPK_K + 4];
-            let mut vals = [f32::NEG_INFINITY; GPU_TOPK_K];
-            let mut ids = [i32::MAX; GPU_TOPK_K];
-            for i in 0..GPU_TOPK_K {
-                vals[i] = f32::from_bits(raw[i]);
-                ids[i] = raw[GPU_TOPK_K + i] as i32;
-            }
-            let sum_exp = self.topk_host.as_slice::<f64>()[GPU_TOPK_K + 1];
-            TopKSumOut { vals, ids, non_finite: raw[2 * GPU_TOPK_K] != 0, sum_exp }
-        };
+        let out = TopKSumOut::unpack(self.topk_host.as_slice());
         self.engram_speculate_tok(out.argmax());
         if !self.warned_nan && out.non_finite {
             self.warned_nan = true;
@@ -4282,7 +4374,7 @@ impl<'m> GpuModel<'m> {
 
     /// A step that failed before its step_end: the CPU worker counts every route the step published (its own
     /// sequence, handoff.rs), so the next step's would pass the CPU's flag waits on stale outputs. Its numbers start a
-    /// whole step on instead (as after `verify`): the worker serves the next route until its count reaches the route's
+    /// whole step on instead: the worker serves the next route until its count reaches the route's
     /// number, the last time as the right layer. The caller drops the slot's state (n_comp, engram_hist moved on too).
     fn step_failed(&mut self) {
         self.seq_base += self.m.cfg.n_layers as u32;
@@ -4348,7 +4440,7 @@ impl<'m> GpuModel<'m> {
         let c = &self.m.cfg;
         let d = c.dim;
         let Some((buf, ev, done, s)) = self.l0p.as_ref() else { return Ok(()) };
-        if !self.lookahead || self.verify_t > 0 || self.worker.is_none() || self.seq_base == 0 {
+        if !self.lookahead || self.worker.is_none() || self.seq_base == 0 {
             return Ok(());
         }
         let (xr, ev, done) = (buf.ptr, *ev, *done);
@@ -4419,7 +4511,7 @@ impl<'m> GpuModel<'m> {
         let mut x_published = false;
         if self.fuse_tail && c.hc == 4 && d <= 8192 {
             let v_ptr = self.ablate.get(li).and_then(|s| s[ABL_ATTN].as_ref()).filter(|_| self.ablate_on).map_or(0u64, |b| b.ptr);
-            let pub_x = self.worker.is_some() && !self.skip_experts && !self.defer && self.verify_t == 0 && self.router_par;
+            let pub_x = self.worker.is_some() && !self.skip_experts && !self.defer && self.router_par;
             let hx_ptr = if pub_x { self.xch_dev.0 + crate::handoff::X as u64 } else { 0u64 };
             self.g.launch(
                 self.k["ablate_post_pre_norm"],
@@ -4451,7 +4543,7 @@ impl<'m> GpuModel<'m> {
         self.mark(tm, "hc+norm")?;
         let collapsed = li + 1 == c.n_layers || !c.engram_layers.contains(&(li + 1));
         let has_ffn_abl = self.ablate_on && self.ablate.get(li).and_then(|s| s[ABL_FFN].as_ref()).is_some();
-        let fuse_hc = self.fuse_tail && c.hc == 4 && self.worker.is_some() && !self.skip_experts && self.verify_t == 0 && !has_ffn_abl;
+        let fuse_hc = self.fuse_tail && c.hc == 4 && self.worker.is_some() && !self.skip_experts && !has_ffn_abl;
         // LUMA_G1_SPLIT (default on; 0 off): with the fused combines, a dual-K GPU1 layer's two type pairs run on GPU1's
         // two streams at once instead of one after the other (skipped when GPU1 fuses both pairs in one pass via LUMA_DUAL_K_FUSE)
         static G1_SPLIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_G1_SPLIT").is_ok_and(|v| v == "0"));
@@ -4472,7 +4564,7 @@ impl<'m> GpuModel<'m> {
         self.g1_split_layer = false;
         r?;
         if self.worker.is_none() || self.skip_experts {
-            // (else moe_fast_t joined the FFN half's hc mixes behind its expert waits)
+            // (else moe_fast joined the FFN half's hc mixes behind its expert waits)
             self.hc_join()?;
         }
         self.hmark(th, if li < 20 { "host: moe enc" } else { "host: moe dec" });
@@ -4488,7 +4580,7 @@ impl<'m> GpuModel<'m> {
         }
         if collapsed {
             // LUMA_LOOKAHEAD2: the next layer's router on its (collapsed) input, beside its attention
-            if self.la2.is_some() && self.lookahead && self.verify_t == 0 && li + 1 < c.n_layers && self.worker.is_some() {
+            if self.la2.is_some() && self.lookahead && li + 1 < c.n_layers && self.worker.is_some() {
                 self.lookahead2(li)?;
             }
         }
@@ -4530,6 +4622,41 @@ impl<'m> GpuModel<'m> {
         r
     }
 
+    /// One row's sorted top 128 and non-finite flag, optionally followed by the exp-sum for
+    /// nucleus sampling. The caller downloads the result before the next row reuses `tmp`.
+    fn post_topk(&self, logits: u64, inv_t: Option<f64>) -> Result<(u64, usize)> {
+        const BLOCKS: usize = 32;
+        let v = self.m.cfg.vocab;
+        let blocks = v.div_ceil(256).clamp(1, BLOCKS) as u32;
+        let vals = self.tmp.ptr;
+        let ids = vals + (BLOCKS * GPU_TOPK_K * 4) as u64;
+        let nf = ids + (BLOCKS * GPU_TOPK_K * 4) as u64;
+        let out = nf + (BLOCKS * 4) as u64;
+        let out_ids = out + (GPU_TOPK_K * 4) as u64;
+        let out_nf = out_ids + (GPU_TOPK_K * 4) as u64;
+        self.g.launch(
+            self.k["luma_topk128_stage1"], (blocks, 1, 1), 256, 0,
+            &[Arg::P(logits), Arg::I(v as i32), Arg::P(vals), Arg::P(ids), Arg::P(nf)],
+        )?;
+        self.g.launch(
+            self.k["luma_topk128_stage2"], (1, 1, 1), 256, 0,
+            &[Arg::P(vals), Arg::P(ids), Arg::P(nf), Arg::I(blocks as i32), Arg::P(out), Arg::P(out_ids), Arg::P(out_nf)],
+        )?;
+        let Some(inv_t) = inv_t else { return Ok((out, 2 * GPU_TOPK_K + 1)) };
+        let sum_blocks = v.div_ceil(2048).clamp(1, 256) as u32;
+        let sum = out_nf + 8;
+        let partial = sum + 8;
+        self.g.launch(
+            self.k["luma_sum_exp_stage1"], (sum_blocks, 1, 1), 256, 0,
+            &[Arg::P(logits), Arg::I(v as i32), Arg::P(out), Arg::D(inv_t), Arg::P(partial)],
+        )?;
+        self.g.launch(
+            self.k["luma_sum_exp_stage2"], (1, 1, 1), 256, 0,
+            &[Arg::P(partial), Arg::I(sum_blocks as i32), Arg::P(sum)],
+        )?;
+        Ok((out, 2 * GPU_TOPK_K + 4))
+    }
+
     /// `step_enqueue` after the layers: the output head, the logits' download.
     fn step_end_mode(&mut self, t_enq: std::time::Instant, post: StepPost, normed: bool) -> Result<()> {
         let c = &self.m.cfg;
@@ -4547,143 +4674,14 @@ impl<'m> GpuModel<'m> {
                 // by DMA into pinned memory (step_finish copies them out); was a synchronous copy to pageable memory
                 self.g.dtoh(&mut self.step_host.as_mut_slice::<f32>()[..c.vocab], self.logits.ptr)?;
             }
-            StepPost::TopK128 => {
-                // [DS-D33 / Strata #6779] Reuse idle `self.tmp` (1 MiB) for stage-1 partials + contiguous 1,028 B output:
-                // part_vals [32*128] f32 | part_ids [32*128] i32 | part_nf [32] i32 | out_vals [128] f32 | out_ids [128] i32 | out_nf [1] i32
-                const MAX_BLKS: usize = 32;
-                let nblocks = c.vocab.div_ceil(256).clamp(1, MAX_BLKS) as u32;
-                let part_vals = self.tmp.ptr;
-                let part_ids = part_vals + (MAX_BLKS * GPU_TOPK_K * 4) as u64;
-                let part_nf = part_ids + (MAX_BLKS * GPU_TOPK_K * 4) as u64;
-                let out_vals = part_nf + (MAX_BLKS * 4) as u64;
-                let out_ids = out_vals + (GPU_TOPK_K * 4) as u64;
-                let out_nf = out_ids + (GPU_TOPK_K * 4) as u64;
-                self.g.launch(
-                    self.k["luma_topk128_stage1"],
-                    (nblocks, 1, 1),
-                    256,
-                    0,
-                    &[Arg::P(self.logits.ptr), Arg::I(c.vocab as i32), Arg::P(part_vals), Arg::P(part_ids), Arg::P(part_nf)],
-                )?;
-                self.g.launch(
-                    self.k["luma_topk128_stage2"],
-                    (1, 1, 1),
-                    256,
-                    0,
-                    &[Arg::P(part_vals), Arg::P(part_ids), Arg::P(part_nf), Arg::I(nblocks as i32), Arg::P(out_vals), Arg::P(out_ids), Arg::P(out_nf)],
-                )?;
-                self.g.dtoh(&mut self.topk_host.as_mut_slice::<u32>()[..2 * GPU_TOPK_K + 1], out_vals)?;
+            StepPost::TopK128 | StepPost::TopK128Sum { .. } => {
+                let inv_t = if let StepPost::TopK128Sum { inv_t } = post { Some(inv_t) } else { None };
+                let (ptr, words) = self.post_topk(self.logits.ptr, inv_t)?;
+                self.g.dtoh(&mut self.topk_host.as_mut_slice::<u32>()[..words], ptr)?;
             }
-            StepPost::TopK128Sum { inv_t } => {
-                // LUMA_GPU_SAMPLE: top-128 + full-vocab exp-sum in idle `self.tmp` (1 MiB), downloaded in one 1,040 B D2H:
-                // part_vals [32*128] f32 | part_ids [32*128] i32 | part_nf [32] i32 |
-                // out_vals [128] f32 | out_ids [128] i32 | out_nf [1] i32 | pad 4 B | out_sum [1] f64 | sum_part [256] f64
-                const MAX_TOPK_BLKS: usize = 32;
-                const MAX_SUM_BLKS: usize = 256;
-                let topk_blocks = c.vocab.div_ceil(256).clamp(1, MAX_TOPK_BLKS) as u32;
-                let sum_blocks = c.vocab.div_ceil(2048).clamp(1, MAX_SUM_BLKS) as u32;
-                let part_vals = self.tmp.ptr;
-                let part_ids = part_vals + (MAX_TOPK_BLKS * GPU_TOPK_K * 4) as u64;
-                let part_nf = part_ids + (MAX_TOPK_BLKS * GPU_TOPK_K * 4) as u64;
-                let out_vals = part_nf + (MAX_TOPK_BLKS * 4) as u64;
-                let out_ids = out_vals + (GPU_TOPK_K * 4) as u64;
-                let out_nf = out_ids + (GPU_TOPK_K * 4) as u64;
-                let out_sum = out_nf + 8; // 4 B out_nf + 4 B pad -> 8-byte aligned f64
-                let sum_part = out_sum + 8;
-                self.g.launch(
-                    self.k["luma_topk128_stage1"],
-                    (topk_blocks, 1, 1),
-                    256,
-                    0,
-                    &[Arg::P(self.logits.ptr), Arg::I(c.vocab as i32), Arg::P(part_vals), Arg::P(part_ids), Arg::P(part_nf)],
-                )?;
-                self.g.launch(
-                    self.k["luma_topk128_stage2"],
-                    (1, 1, 1),
-                    256,
-                    0,
-                    &[Arg::P(part_vals), Arg::P(part_ids), Arg::P(part_nf), Arg::I(topk_blocks as i32), Arg::P(out_vals), Arg::P(out_ids), Arg::P(out_nf)],
-                )?;
-                self.g.launch(
-                    self.k["luma_sum_exp_stage1"],
-                    (sum_blocks, 1, 1),
-                    256,
-                    0,
-                    &[Arg::P(self.logits.ptr), Arg::I(c.vocab as i32), Arg::P(out_vals), Arg::D(inv_t), Arg::P(sum_part)],
-                )?;
-                self.g.launch(
-                    self.k["luma_sum_exp_stage2"],
-                    (1, 1, 1),
-                    256,
-                    0,
-                    &[Arg::P(sum_part), Arg::I(sum_blocks as i32), Arg::P(out_sum)],
-                )?;
-                self.g.dtoh(&mut self.topk_host.as_mut_slice::<u32>()[..2 * GPU_TOPK_K + 4], out_vals)?;
-            }
-            StepPost::SampleFull { inv_t, u } => {
-                // LUMA_GPU_SAMPLE: full-vocab categorical sampling in idle `self.tmp` (1 MiB), 8 B D2H (`[tok, nf]`):
-                // part_sum [256] f64 | part_max [256] f32 | part_argmax [256] i32 | part_nf [256] i32 |
-                // part_last [256] i32 | out_mx [1] f32 | out_argmax [1] i32 | out_nf [1] i32 | pad 4 B | out_res [2] i32
-                const MAX_BLKS: usize = 256;
-                let nblocks = c.vocab.div_ceil(2048).clamp(1, MAX_BLKS) as u32;
-                let part_sum = self.tmp.ptr;
-                let part_max = part_sum + (MAX_BLKS * 8) as u64;
-                let part_argmax = part_max + (MAX_BLKS * 4) as u64;
-                let part_nf = part_argmax + (MAX_BLKS * 4) as u64;
-                let part_last = part_nf + (MAX_BLKS * 4) as u64;
-                let out_mx = part_last + (MAX_BLKS * 4) as u64;
-                let out_argmax = out_mx + 4;
-                let out_nf = out_argmax + 4;
-                let out_res = out_nf + 8;
-                self.g.launch(
-                    self.k["luma_sample_full_stage1"],
-                    (nblocks, 1, 1),
-                    256,
-                    0,
-                    &[Arg::P(self.logits.ptr), Arg::I(c.vocab as i32), Arg::P(part_max), Arg::P(part_argmax), Arg::P(part_nf)],
-                )?;
-                self.g.launch(
-                    self.k["luma_sample_full_stage2"],
-                    (nblocks, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.logits.ptr),
-                        Arg::I(c.vocab as i32),
-                        Arg::P(part_max),
-                        Arg::P(part_argmax),
-                        Arg::P(part_nf),
-                        Arg::I(nblocks as i32),
-                        Arg::D(inv_t),
-                        Arg::P(part_sum),
-                        Arg::P(part_last),
-                        Arg::P(out_mx),
-                        Arg::P(out_argmax),
-                        Arg::P(out_nf),
-                    ],
-                )?;
-                self.g.launch(
-                    self.k["luma_sample_full_stage3"],
-                    (1, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.logits.ptr),
-                        Arg::I(c.vocab as i32),
-                        Arg::P(part_sum),
-                        Arg::P(part_last),
-                        Arg::P(out_mx),
-                        Arg::P(out_argmax),
-                        Arg::P(out_nf),
-                        Arg::I(nblocks as i32),
-                        Arg::D(inv_t),
-                        Arg::D(u),
-                        Arg::P(out_res),
-                    ],
-                )?;
-                self.g.dtoh(&mut self.topk_host.as_mut_slice::<i32>()[..2], out_res)?;
-            }
+            StepPost::SampleFull { inv_t, u } => self.post_sample_full(self.logits.ptr, inv_t, u, 0)?,
         }
+        let c = &self.m.cfg;
         // the counters last: a step_end that fails leaves them for step_failed
         self.pos += 1;
         self.seq_base += c.n_layers as u32;
@@ -4706,6 +4704,42 @@ impl<'m> GpuModel<'m> {
             self.tokp_ready_pos = t;
         }
         Ok(())
+    }
+
+    /// LUMA_GPU_SAMPLE: full-vocab categorical sampling of the logits row at `logits`, `[tok, nf]` (8 B D2H) into pair
+    /// `slot` of topk_host. In idle `self.tmp` (1 MiB):
+    /// part_sum [256] f64 | part_max [256] f32 | part_argmax [256] i32 | part_nf [256] i32 |
+    /// part_last [256] i32 | out_mx [1] f32 | out_argmax [1] i32 | out_nf [1] i32 | pad 4 B | out_res [2] i32
+    fn post_sample_full(&mut self, logits: u64, inv_t: f64, u: f64, slot: usize) -> Result<()> {
+        const MAX_BLKS: usize = 256;
+        let vocab = self.m.cfg.vocab;
+        let nblocks = vocab.div_ceil(2048).clamp(1, MAX_BLKS) as u32;
+        let part_sum = self.tmp.ptr;
+        let part_max = part_sum + (MAX_BLKS * 8) as u64;
+        let part_argmax = part_max + (MAX_BLKS * 4) as u64;
+        let part_nf = part_argmax + (MAX_BLKS * 4) as u64;
+        let part_last = part_nf + (MAX_BLKS * 4) as u64;
+        let out_mx = part_last + (MAX_BLKS * 4) as u64;
+        let out_argmax = out_mx + 4;
+        let out_nf = out_argmax + 4;
+        let out_res = out_nf + 8;
+        let (l, v, n) = (Arg::P(logits), Arg::I(vocab as i32), Arg::I(nblocks as i32));
+        self.g.launch(self.k["luma_sample_full_stage1"], (nblocks, 1, 1), 256, 0, &[l, v, Arg::P(part_max), Arg::P(part_argmax), Arg::P(part_nf)])?;
+        self.g.launch(
+            self.k["luma_sample_full_stage2"],
+            (nblocks, 1, 1),
+            256,
+            0,
+            &[l, v, Arg::P(part_max), Arg::P(part_argmax), Arg::P(part_nf), n, Arg::D(inv_t), Arg::P(part_sum), Arg::P(part_last), Arg::P(out_mx), Arg::P(out_argmax), Arg::P(out_nf)],
+        )?;
+        self.g.launch(
+            self.k["luma_sample_full_stage3"],
+            (1, 1, 1),
+            256,
+            0,
+            &[l, v, Arg::P(part_sum), Arg::P(part_last), Arg::P(out_mx), Arg::P(out_argmax), Arg::P(out_nf), n, Arg::D(inv_t), Arg::D(u), Arg::P(out_res)],
+        )?;
+        self.g.dtoh(&mut self.topk_host.as_mut_slice::<i32>()[2 * slot..2 * slot + 2], out_res)
     }
 }
 

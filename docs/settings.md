@@ -284,13 +284,19 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LUMA_DEFER` | off | `R` (also `--defer-rank R`): in one-token decode passes the CPU's experts the router ranked R or lower (0 = best of 6) enter the residual one layer later, so GPU0 does not wait for them; the last layer waits for everything, verify passes and prefill stay immediate. Changes outputs. Not with `LUMA_ABLATE` |
-| `LUMA_LANE` | off | `1`: beside the CPU's forward, GPU0 computes the gate / up of the last few 256-blocks of the CPU's last EXL3 expert, reading its weights from the pinned arena over PCIe with the CPU kernel's arithmetic: the same outputs bit for bit. One-token decode, one slot, an arena; not with `LUMA_DEFER` |
+| `LUMA_DEFER` | off | `R` (also `--defer-rank R`): in one-token decode passes the CPU's experts the router ranked R or lower (0 = best of 6) enter the residual one layer later, so GPU0 does not wait for them; the last layer waits for everything, prefill stays immediate. Changes outputs. Not with drafts (`LUMA_DRAFT`), which it turns off. Not with `LUMA_ABLATE` |
+| `LUMA_LANE` | off | `1`: beside the CPU's forward, GPU0 computes the gate / up of the last few 256-blocks of the CPU's last EXL3 expert, reading its weights from the pinned arena over PCIe with the CPU kernel's arithmetic: the same outputs bit for bit. Decode, one slot, an arena; not with `LUMA_DEFER` |
 | `LUMA_LANE_BLOCKS` | `0,0,2,4,7,11,14`; with `LUMA_LANE_SPAN2=0`: `0,0,2,4,7,9` | Blocks the lane takes by the call's CPU expert count, the last entry for larger counts (at most 18, or 9 without `LUMA_LANE_SPAN2`) |
 | `LUMA_LANE_DPLAN` | on | The lane's plan as the current version; `0` restores the earlier lane path (and turns `LUMA_LANE_SPAN2` off) |
 | `LUMA_LANE_SPAN2` | on | The lane may span a second arena expert when its blocks exceed one expert; `0` restores the one-expert lane |
 | `LUMA_LANE_GEMV_OPT` | on | The lane's optimized GPU GEMV; `0` uses the earlier kernel |
 | `LUMA_LANE_DSPLIT` | on | The CPU's down work around the lane split per expert; `0` restores the earlier split |
+
+#### Drafts
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LUMA_DRAFT` | on | Where a reply's last tokens occurred earlier in the conversation, the tokens that followed there are drafted and checked together, up to 4 tokens a pass: the same replies, faster on text that repeats. Uses one slot, the EXL3 6-bit dense half (`LUMA_DENSE_EXL3`) and the slot's existing decode memory, including at 1M context. `0` = off; `idle` = the same buffer layout but no drafts, to compare replies |
 
 #### Decode
 

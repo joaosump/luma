@@ -116,10 +116,14 @@ enum Cmd {
         /// expert hotness ranking (rank.json from calibration)
         #[arg(long)]
         rank: Option<PathBuf>,
-        /// after decoding, time verify passes of T tokens (speculative-decoding cost), then rewind to the prompt's end
-        /// and check that verify passes over the decoded tokens pick the tokens decode picked
+        /// decode in several-token passes, drafting from FILE (the tokens an earlier run of the same command generated)
+        /// with some drafts made wrong: the output and the logits' fnv must be that run's
+        #[arg(long)]
+        drafts: Option<PathBuf>,
+        /// after decoding, the decoded tokens again, one at a time and in passes of T, alternated: what a pass costs
+        /// next to a step where every draft is right
         #[arg(long, default_value_t = 0)]
-        bench_verify: usize,
+        bench_pass: usize,
     },
     /// Quality on a held-out set against teacher top-k log-probs (Lucebox's 1017 eval: 8 x 1024 tokens, top-256):
     /// KL(teacher || model) over the teacher's top-k, top-1 agreement, perplexity.
@@ -370,7 +374,7 @@ fn main() -> Result<()> {
             println!("generated ids: {seq:?}");
         }
         #[cfg(feature = "cuda")]
-        Cmd::Gen { model, engram, ids, n, ctx, chunk, gpu0_gb, gpu1_gb, arena_gb, check, rank, bench_verify } => {
+        Cmd::Gen { model, engram, ids, n, ctx, chunk, gpu0_gb, gpu1_gb, arena_gb, check, rank, drafts, bench_pass } => {
             // a model's arena is never freed (leaked for the CPU worker's 'static use): the check's second model would pin
             // a second one beside it
             anyhow::ensure!(!check || arena_gb == 0.0, "--check builds a second model and each pins its own arena; use --arena-gb 0 with --check");
@@ -411,7 +415,7 @@ fn main() -> Result<()> {
                 }
             }
             let mut out = vec![];
-            let snap0 = if bench_verify > 0 { Some(gm.snapshot()?) } else { None };
+            let snap0 = if bench_pass > 0 { Some(gm.snapshot()?) } else { None };
             if let Some(p) = gm.prof.as_mut() {
                 p.clear();
             }
@@ -430,7 +434,45 @@ fn main() -> Result<()> {
             let td = Instant::now();
             // every step's logits kept (moved, not copied) for the bit-exactness hash printed below
             let mut seen = Vec::with_capacity(n);
-            for _ in 0..n {
+            if let Some(f) = &drafts {
+                use luma::gpumodel::{PASS_T, RowPost};
+                let text = read_ids(f)?;
+                let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+                let mut roll = |n: u64| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    rng % n
+                };
+                // passes, by tokens fed; tokens fed and kept in them
+                let (mut passes, mut fed, mut kept) = ([0usize; PASS_T + 1], 0, 0);
+                while out.len() < n {
+                    let mut toks = vec![top(&logits, 1)[0].0];
+                    let (at, most) = (out.len() + 1, (roll(PASS_T as u64) as usize + 1).min(n - out.len()));
+                    toks.extend(text.iter().skip(at).take(most - 1));
+                    if toks.len() > 1 && roll(3) == 0 {
+                        let j = 1 + roll(toks.len() as u64 - 1) as usize;
+                        toks[j] = (toks[j] + 1 + roll(1000) as u32) % m.cfg.vocab as u32;
+                    }
+                    if toks.len() == 1 {
+                        out.push(toks[0]);
+                        seen.push(std::mem::replace(&mut logits, gm.step(toks[0])?));
+                        continue;
+                    }
+                    let t = gm.pass(&toks, RowPost::Logits, &[])?;
+                    let mut keep = 0;
+                    while keep < t && (keep == 0 || top(&logits, 1)[0].0 == toks[keep]) {
+                        out.push(toks[keep]);
+                        seen.push(std::mem::replace(&mut logits, gm.pass_row(keep).to_vec()));
+                        keep += 1;
+                    }
+                    gm.pass_commit(keep, top(&logits, 1)[0].0)?;
+                    passes[t] += 1;
+                    (fed, kept) = (fed + t, kept + keep);
+                }
+                println!("drafts: passes by tokens fed {passes:?}, {kept} of {fed} tokens kept");
+            }
+            while out.len() < n {
                 let next = top(&logits, 1)[0].0;
                 out.push(next);
                 seen.push(std::mem::replace(&mut logits, gm.step(next)?));
@@ -541,31 +583,49 @@ fn main() -> Result<()> {
                 }
                 println!("turn 2: prefill {n2} tokens in {tp2:.3} s (prefill logits fnv {hp:016x}); decode 32 tokens in {:.2} s; fnv {h:016x}", td.elapsed().as_secs_f64());
             }
-            if bench_verify > 0 {
-                let pb = gm.take_pb()?;
-                // the same tokens again, T at a time: what one speculative verify pass costs next to a decode step
-                let mut times = vec![];
-                for i in 0..6 {
-                    let toks: Vec<u32> = (0..bench_verify).map(|j| out[(i + j) % out.len()]).collect();
-                    let t = Instant::now();
-                    let lg = gm.verify(&pb, &toks)?;
-                    times.push(t.elapsed().as_secs_f64());
-                    let _ = lg;
-                }
-                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                println!("verify T={bench_verify}: median {:.1} ms per pass ({:.1} ms per token if all accepted) vs decode {:.1} ms per token",
-                    times[3] * 1e3, times[3] * 1e3 / bench_verify as f64, el * 1e3 / n as f64);
-                // row j of a pass over out[k..k + T] predicts out[k + j + 1], which decode chose from seen[k + j + 1]
-                gm.restore(snap0.as_ref().unwrap())?;
-                let (mut same, mut rows, mut maxd) = (0, 0, 0f32);
-                for k in (0..n.saturating_sub(bench_verify)).step_by(bench_verify) {
-                    for (j, lg) in gm.verify(&pb, &out[k..k + bench_verify])?.iter().enumerate() {
-                        same += (top(lg, 1)[0].0 == out[k + j + 1]) as usize;
-                        maxd = lg.iter().zip(&seen[k + j + 1]).map(|(a, b)| (a - b).abs()).fold(maxd, f32::max);
-                        rows += 1;
+            if bench_pass > 0 {
+                use luma::gpumodel::{PASS_T, RowPost};
+                let t = bench_pass;
+                anyhow::ensure!((2..=PASS_T).contains(&t), "--bench-pass: 2..={PASS_T} tokens");
+                for round in 0..4 {
+                    for pass in [round % 2 == 1, round % 2 == 0] {
+                        gm.restore(snap0.as_ref().unwrap())?;
+                        let (sp0, fb0) = (gm.cpu_split_s(), gm.cpu_fwd_bytes());
+                        // ms and tokens of each launch into the model; the logits' hash outside the timed part
+                        let (mut ms, mut h, mut k) = (vec![], 0xcbf29ce484222325u64, 0);
+                        let mut hash = |l: &[f32]| h = l.iter().fold(h, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
+                        let end = n - n % t;
+                        while k < end {
+                            let t0 = Instant::now();
+                            if pass {
+                                let fed = gm.pass(&out[k..(k + t).min(end)], RowPost::Logits, &[])?;
+                                gm.pass_commit(fed, out[(k + fed).min(n - 1)])?;
+                                ms.push((t0.elapsed().as_secs_f64() * 1e3, fed));
+                                (0..fed).for_each(|j| hash(gm.pass_row(j)));
+                                k += fed;
+                            } else {
+                                let l = gm.step_slice(out[k])?;
+                                ms.push((t0.elapsed().as_secs_f64() * 1e3, 1));
+                                hash(l);
+                                k += 1;
+                            }
+                        }
+                        // (the few passes a switch-in cut short are left out of the times)
+                        let want = if pass { t } else { 1 };
+                        let mut full: Vec<f64> = ms.iter().filter(|x| x.1 == want).map(|x| x.0).collect();
+                        full.sort_by(|a, b| a.total_cmp(b));
+                        let (sp, per) = (gm.cpu_split_s(), ms.len() as f64);
+                        println!(
+                            "bench T={want} round {round}: mean {:.2} median {:.2} ms ({} of {} full); CPU forward {:.2} ms, {:.3} GB; fnv {h:016x}",
+                            full.iter().sum::<f64>() / full.len() as f64,
+                            full[full.len() / 2],
+                            full.len(),
+                            ms.len(),
+                            (sp[2] - sp0[2]) * 1e3 / per,
+                            (gm.cpu_fwd_bytes() - fb0) as f64 / 1e9 / per
+                        );
                     }
                 }
-                println!("verify T={bench_verify} vs decode: top-1 same on {same}/{rows} rows, max |logit diff| {maxd:.4}");
             }
             drop(seen);
             if check {

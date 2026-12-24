@@ -26,11 +26,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use super::draft::Drafter;
 use super::engine::{Engine, Finish, GenParams, GenStats};
 use super::metrics::{CacheEntry, CacheView, DiskCacheView, EngineView, ExpertHomes, Metrics, WorkerCounters, WorkerDetail};
 use super::prefix::{self, Grid, Point, Resume, View};
 use super::sample::Picker;
-use crate::gpumodel::{GpuModel, Mark, Parked, Placement, Snapshot, VisionWeights};
+use crate::gpumodel::{GpuModel, Mark, PASS_T, Parked, Placement, RowPost, Snapshot, VisionWeights};
 use crate::model::Model;
 // the generate callback (engine.rs) and the disk tier
 use super::engine::Emit;
@@ -173,6 +174,8 @@ struct Real {
     used: Vec<Instant>,
     /// LUMA_MID_CKPT (None: off)
     mid: Option<MidCfg>,
+    /// LUMA_DRAFT: drafts for several-token passes (None: steps only)
+    drafter: Option<Drafter>,
 }
 
 impl Real {
@@ -892,8 +895,10 @@ pub fn real_engine(args: &RealEngineArgs, metrics: &Arc<Metrics>) -> Result<Box<
         if gm.gpu_topk_enabled() {
             extras.push(("GPU top-K".into(), format!("on (K={})", crate::gpumodel::GPU_TOPK_K)));
         }
+        extras.push(("Drafts".into(), if gm.drafts() { "copied from the conversation".into() } else { "off".into() }));
         metrics.set_extras(extras);
     }
+    let drafter = gm.drafts().then(Drafter::default);
     let r = Real {
         gm,
         cached: vec![],
@@ -918,6 +923,7 @@ pub fn real_engine(args: &RealEngineArgs, metrics: &Arc<Metrics>) -> Result<Box<
         reqs: (0..n).map(|_| None).collect(),
         used: vec![Instant::now(); n],
         mid,
+        drafter,
     };
     r.publish_cache();
     Ok(Box::new(r))
@@ -1003,7 +1009,93 @@ impl Engine for Real {
             let inv_t = 1.0 / pick.temperature() as f64;
             // LUMA_STEP_OPT: borrow pinned step_host[..vocab] via step_slice instead of allocating a 517 KB Vec each step
             let mut step_tok: Option<u32> = None;
-            for _ in 0..p.max_new {
+            // LUMA_DRAFT: where the text repeats, the last token with the drafts of what follows in one pass. Every row goes
+            // through the pick a step's logits would (the same draws, penalties and stops), and the pass keeps the tokens
+            // up to the first draft the pick differs from: the reply is the one steps give.
+            if let Some(d) = self.drafter.as_mut() {
+                d.sync(prompt);
+            }
+            let post = if use_sample_full {
+                RowPost::Sample { inv_t }
+            } else if use_topk || use_topk_nucleus {
+                RowPost::TopK { inv_t: use_topk_nucleus.then_some(inv_t) }
+            } else {
+                RowPost::Logits
+            };
+            // passes, tokens drafted, drafts that were right
+            let (mut passes, mut drafted, mut right) = (0usize, 0usize, 0usize);
+            let mut left = p.max_new;
+            while left > 0 {
+                let t_it = Instant::now();
+                let most = self.gm.pass_most().min(left);
+                // the last token and the drafts behind it
+                let (mut toks, mut n) = ([0; PASS_T], 1);
+                if let (Some(prev), Some(d)) = (step_tok, self.drafter.as_mut()) {
+                    let drafts = d.draft(most);
+                    n += drafts.len();
+                    toks[0] = prev;
+                    toks[1..n].copy_from_slice(drafts);
+                }
+                if n > 1 {
+                    let pos = self.gm.pos;
+                    let fed = match self.gm.pass(&toks[..n], post, &pick.coming_draws::<PASS_T>()) {
+                        Ok(n) => n,
+                        Err(e) => return self.failed(e),
+                    };
+                    let (mut keep, mut stop) = (0, false);
+                    let next = loop {
+                        let (tok, raw) = match post {
+                            RowPost::Sample { .. } => {
+                                pick.next_f64();
+                                (self.gm.pass_sampled(keep), None)
+                            }
+                            RowPost::TopK { inv_t: None } => {
+                                let tk = self.gm.pass_topk(keep);
+                                (pick.pick_topk(&tk.vals, &tk.ids), None)
+                            }
+                            RowPost::TopK { inv_t: Some(_) } => {
+                                let tk = self.gm.pass_topk_sum(keep);
+                                let tok = match pick.pick_topk_nucleus(&tk.vals, &tk.ids, tk.sum_exp) {
+                                    Some(t) => t,
+                                    None => match self.gm.pass_copy_logits(keep) {
+                                        Ok(l) => pick.pick(l),
+                                        Err(e) => return self.failed(e),
+                                    },
+                                };
+                                (tok, None)
+                            }
+                            RowPost::Logits => {
+                                let l = self.gm.pass_row(keep);
+                                let raw = want.then(|| l.to_vec());
+                                (pick.pick(l), raw)
+                            }
+                        };
+                        self.cached.push(toks[keep]);
+                        (keep, left) = (keep + 1, left - 1);
+                        self.drafter.as_mut().unwrap().push(tok);
+                        if !out.token(tok, raw.as_deref()) {
+                            fin = Finish::Cancelled;
+                            stop = true;
+                        }
+                        stop |= pos + keep + 1 >= self.gm.max_ctx();
+                        if stop || keep == fed || left == 0 || toks[keep] != tok {
+                            break tok;
+                        }
+                    };
+                    if let Err(e) = self.gm.pass_commit(keep, next) {
+                        return self.failed(e);
+                    }
+                    self.drafter.as_mut().unwrap().timed(fed, t_it.elapsed().as_secs_f32() * 1e3);
+                    (passes, drafted, right) = (passes + 1, drafted + fed - 1, right + keep - 1);
+                    if stop {
+                        step_tok = None;
+                        break;
+                    }
+                    step_tok = Some(next);
+                    continue;
+                }
+                left -= 1;
+                let stepped = step_tok.is_some();
                 let (tok, raw) = match step_tok.take() {
                     None => {
                         let raw = want.then(|| logits.clone());
@@ -1054,6 +1146,9 @@ impl Engine for Real {
                         (pick.pick(sl), raw)
                     }
                 };
+                if let Some(d) = self.drafter.as_mut() {
+                    d.push(tok);
+                }
                 if !out.token(tok, raw.as_deref()) {
                     fin = Finish::Cancelled;
                     break;
@@ -1062,6 +1157,12 @@ impl Engine for Real {
                     break;
                 }
                 step_tok = Some(tok);
+                if let Some(d) = self.drafter.as_mut().filter(|_| stepped) {
+                    d.timed(1, t_it.elapsed().as_secs_f32() * 1e3);
+                }
+            }
+            if passes > 0 {
+                tracing::info!(passes, drafted, right, "drafts");
             }
             if let Some(last) = step_tok {
                 if use_topk {

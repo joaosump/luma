@@ -595,7 +595,7 @@ impl Gpu {
 
     pub fn dtod(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
         self.bind();
-        unsafe { check(cu::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.stream), "cuMemcpyDtoDAsync") }
+        unsafe { check(cu::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.cur.get()), "cuMemcpyDtoDAsync") }
     }
 
     pub fn kernel(&self, name: &str) -> Result<Kernel> {

@@ -666,8 +666,9 @@ impl CpuMoe {
         early: Option<&EarlyFn<'_, '_>>,
     ) {
         let ne = ex.len();
-        // LUMA_LANE: one-token calls only; the lane's expert is the last of `ex`
-        let lane = self.lane.take().filter(|_| t == 1 && ne >= 1);
+        // LUMA_LANE: the lane's expert is the last of `ex`. Only where every expert has one token at most (below), which
+        // the caller sees to
+        let lane = self.lane.take().filter(|_| ne >= 1);
         assert!(inter % 256 == 0 && dim % 256 == 0 && QK == 256);
         for e in ex {
             assert_eq!(e.inter(dim), inter);
@@ -684,6 +685,9 @@ impl CpuMoe {
             (tk, tw)
         };
         assert!(toks.iter().all(|tk| tk.len() <= MAX_TOKENS), "more than {MAX_TOKENS} tokens routed to one expert entry");
+        // no expert shared between tokens (always so for one token): the down's finer items, which keep one row an expert
+        let single = toks.iter().all(|tk| tk.len() <= 1);
+        assert!(single || lane.is_none(), "LUMA_LANE beside an expert of several tokens");
         // codebook roles: x as QAct blocks (all tokens) for codebook gate / up, h per expert for codebook down
         let cb_gu: Vec<GType> = ex.iter().map(|e| e.gu).filter(|&ty| !is16(ty)).collect();
         let xq = !cb_gu.is_empty();
@@ -789,8 +793,8 @@ impl CpuMoe {
         }
         let lane_fin: [AtomicBool; 32] = std::array::from_fn(|_| AtomicBool::new(false));
         // T16Sched::dsplit (one-token calls): (down unit, expert) items (not with LUMA_LANE, below)
-        let lane_dsplit = skip.is_some() && t == 1 && lane_dsplit_on();
-        let split = dsplit && t == 1 && skip.is_none();
+        let lane_dsplit = skip.is_some() && lane_dsplit_on();
+        let split = dsplit && single && skip.is_none();
         if split {
             if !keep || s.dslot.len() < ndn * ne {
                 s.dslot.resize(ndn * ne, [0f32; 128]);

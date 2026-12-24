@@ -249,6 +249,19 @@ impl Gpu1Prefill {
 pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [queries][positions] score matrix)
 
 impl PrefillBufs {
+    /// The bytes `new` takes from a slab (`Gpu::with_carve`), one more allocation behind it included: the same
+    /// allocations carved at an address nothing reads. Free VRAM before and after real ones would count the driver's
+    /// 2 MiB blocks too, which depend on every allocation made earlier.
+    pub(super) fn extent(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, score_ctx: usize, narrow: bool) -> Result<usize> {
+        const DRY: u64 = 1 << 44;
+        g.with_carve(DRY, 1 << 40, || {
+            let pb = PrefillBufs::new(g, m, tmax, max_ctx, score_ctx, narrow)?;
+            let end = g.alloc(1)?.ptr;
+            drop(pb);
+            Ok((end - DRY) as usize + 4096)
+        })
+    }
+
     /// `score_ctx`: the positions the indexer's score rows and top-k scratch hold (max_ctx, or for
     /// LUMA_LEND_KEEP's short-prompt buffers the context the prompt reaches)
     pub fn new(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, score_ctx: usize, narrow: bool) -> Result<PrefillBufs> {
@@ -660,11 +673,14 @@ pub(crate) struct ChunkIn {
     ev_emb: [crate::gpu::Event; 2],
     cap: usize,
 }
-const EMB_ROWS: usize = 16384;
+// Two 4K slabs suffice for the f32 path. F16 uploads keep their distinct-row gather
+// even when all tokens of a long chunk differ: send the table in slices.
+const EMB_ROWS: usize = 8192;
 
 impl ChunkIn {
     fn new(g: &Gpu, cap: usize, dim: usize) -> Result<ChunkIn> {
-        Ok(ChunkIn { emb: crate::gpu::HostBuf::new(cap.min(EMB_ROWS) * dim * 4)?, ev: g.event()?, ev_emb: [g.event()?, g.event()?], cap })
+        let bytes = cap * 4 + cap.min(EMB_ROWS) * dim * 4;
+        Ok(ChunkIn { emb: crate::gpu::HostBuf::new(bytes)?, ev: g.event()?, ev_emb: [g.event()?, g.event()?], cap })
     }
 }
 /// A prefill's host-side times and counts since the server last took them (always on: a few Instants per
@@ -2361,7 +2377,7 @@ impl GpuModel<'_> {
         self.g.launch(self.k["hc_finish_w"], ((n as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(n as i32)])
     }
 
-    fn rms_rows(&self, x: u64, w: &Buf, out: u64, n: usize, rows: usize, round: bool) -> Result<()> {
+    pub(super) fn rms_rows(&self, x: u64, w: &Buf, out: u64, n: usize, rows: usize, round: bool) -> Result<()> {
         self.g.launch(self.k["rmsnorm"], (rows as u32, 1, 1), 1024, 0, &[Arg::P(x), Arg::P(w.ptr), Arg::P(out), Arg::I(n as i32), Arg::I(n as i32), Arg::I(n as i32), Arg::F(self.m.cfg.eps), Arg::I(round as i32)])
     }
 
@@ -2374,19 +2390,6 @@ impl GpuModel<'_> {
     /// return the logits of the final token).
     pub fn prefill_chunk(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool) -> Result<Option<Vec<f32>>> {
         Ok(self.prefill_pass(pb, tokens, last, false)?.map(|mut v| v.pop().unwrap()))
-    }
-
-    /// Feed up to 8 tokens in one pass (speculative-decoding verify) and return the logits after each of them.
-    /// Attention runs batched as in prefill; the experts go through the decode handoff (GPU0 / GPU1 / CPU).
-    pub fn verify(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-        anyhow::ensure!(!tokens.is_empty() && tokens.len() <= crate::handoff::MAXT && self.worker.is_some(), "verify: 1..=8 tokens, handoff path");
-        self.verify_t = tokens.len();
-        self.enqueue_gpu1(tokens.len())?;
-        self.g.bind();
-        let r = self.prefill_pass(pb, tokens, true, true);
-        self.verify_t = 0;
-        self.seq_base += self.m.cfg.n_layers as u32;
-        Ok(r?.unwrap())
     }
 
     pub(super) fn prefill_pass(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool) -> Result<Option<Vec<Vec<f32>>>> {
@@ -2403,10 +2406,8 @@ impl GpuModel<'_> {
             }
             self.engram_job_discard();
             // All prefill streams (not just the main stream) must finish before callers can reuse pb,
-            // pinned routing/reader buffers or the mapped CPU sum. A verify uses the decode handoff:
-            // its GPU1 queue touches no prefill buffers and can wait for a route never published.
-            let g1 = self.g1.as_ref().filter(|_| self.verify_t == 0);
-            for g in std::iter::once(&self.g).chain(g1) {
+            // pinned routing/reader buffers or the mapped CPU sum.
+            for g in std::iter::once(&self.g).chain(self.g1.as_ref()) {
                 if let Err(drain) = g.sync_all() {
                     // Returning Err (or unwinding) would allow pb to be freed before DMA completion.
                     // Exit without unwinding or producing a core containing the pinned model arena.
@@ -2429,7 +2430,7 @@ impl GpuModel<'_> {
         self.pre_plan.clear();
         let p0 = self.pos;
         // LUMA_PREFILL_PIN: its ring (once)
-        if pin_on() && self.pin.is_none() && self.verify_t == 0 {
+        if pin_on() && self.pin.is_none() {
             self.pin_alloc()?;
         }
         let g = &self.g;
@@ -2491,21 +2492,29 @@ impl GpuModel<'_> {
                 }
                 None => None,
             };
-            let mut cur = pre.unwrap_or_else(|| spawn_engram(m, self.engram_hist.clone(), ebase, tn, None));
+            // engram_hashes_into looks back at most n-1 positions. Keep the global
+            // start on EngramJob for matching, but give each gather a local history.
+            let lookback = c.engram_ngram - 1;
+            let mut cur = pre.unwrap_or_else(|| {
+                let prior = ebase.min(lookback);
+                spawn_engram(m, self.engram_hist[ebase - prior..].to_vec(), prior, tn, None)
+            });
             let la = std::mem::take(&mut self.engram_lookahead);
             if !la.is_empty() {
                 let start = self.engram_hist.len();
-                let mut h2 = self.engram_hist.clone();
+                let prior = start.min(lookback);
+                let mut h2 = Vec::with_capacity(prior + la.len());
+                h2.extend_from_slice(&self.engram_hist[start - prior..]);
                 // the lookahead chunk starts right after this one, at position p0 + tn
                 h2.extend(la.iter().enumerate().map(|(i, &t)| self.engram_id(p0 + tn + i, t)));
-                let rows = spawn_engram(m, h2, start, la.len(), cur.done.take());
+                let rows = spawn_engram(m, h2, prior, la.len(), cur.done.take());
                 self.engram_job = Some(EngramJob { start, toks: la, rows });
             }
             *erows = Some(cur);
         }
         // LUMA_PF_H_BF16: this chunk's h as bf16 (no image in the prompt)
         self.pf_hb = self.embed_bf16 && self.images.is_empty();
-        anyhow::ensure!(!pb.narrow || (self.pf_hb && self.verify_t == 0), "prefill: bf16 rows need a text prompt and a bf16 embedding table");
+        anyhow::ensure!(!pb.narrow || self.pf_hb, "prefill: bf16 rows need a text prompt and a bf16 embedding table");
         anyhow::ensure!(tn * hc * d * self.h_elem() <= pb.h.bytes, "prefill: {tn} rows of {}-byte hc streams exceed the buffer", self.h_elem());
         let g = &self.g;
         // embedding rows ([tn][dim], decoded on threads; image positions take their span row instead) into
@@ -2513,22 +2522,39 @@ impl GpuModel<'_> {
         // [tn][hc][dim] on the host, without a host buffer hc times the size
         // f32 rows on the GPU: x, or the MoE sums' buffer where x holds bf16 (both free until layer 0)
         let dst = if pb.narrow { pb.a.ptr } else { pb.x.ptr };
-        let raw = tn * 4 + emb.len() * d * 2; // each token's place among the distinct ones, those tokens' f16 rows
-        if let Some(x) = cin.filter(|x| m.embed.ty == GType::F16 && self.img_rows.is_empty() && raw <= x.1) {
+        if let Some(x) = cin.filter(|_| m.embed.ty == GType::F16 && self.img_rows.is_empty()) {
             // a text prompt's f16 table: each distinct token's row as it is stored, expanded on the GPU to the same values
             let mut at = vec![0i32; m.embed.rows];
             emb.iter().enumerate().for_each(|(i, &r)| at[r as usize] = i as i32);
-            // SAFETY: the pinned rows, `raw` bytes of them (above), used by nothing else until the event
-            let (idx, rows) = unsafe { (std::slice::from_raw_parts_mut(x.0 as *mut i32, tn), std::slice::from_raw_parts_mut((x.0 as *mut u8).add(tn * 4), emb.len() * d * 2)) };
+            // SAFETY: ChunkIn reserves the index prefix and at least one full f16 row.
+            // Wait before reusing the pinned payload, not before using the device table.
+            let idx = unsafe { std::slice::from_raw_parts_mut(x.0 as *mut i32, tn) };
             idx.iter_mut().zip(tokens).for_each(|(i, &t)| *i = at[t as usize]);
-            let per = emb.len().div_ceil(16).max(64);
-            let parts: Vec<std::sync::Mutex<&mut [u8]>> = rows.chunks_mut(per * d * 2).map(std::sync::Mutex::new).collect();
-            reader_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
-                for ci in (ctx.id..parts.len()).step_by(ctx.n) {
-                    parts[ci].lock().unwrap().chunks_mut(d * 2).zip(&emb[ci * per..]).for_each(|(o, &r)| o.copy_from_slice(m.embed.row(r as usize)));
+            let stride = d * 2;
+            let capacity = (x.1 - tn * 4) / stride;
+            for (batch, ids) in emb.chunks(capacity).enumerate() {
+                if batch != 0 {
+                    g.event_sync(x.2)?;
                 }
-            });
-            g.htod(dst, unsafe { std::slice::from_raw_parts(x.0 as *const u8, raw) })?;
+                let base = unsafe { (x.0 as *mut u8).add(tn * 4) };
+                let rows = unsafe { std::slice::from_raw_parts_mut(base, ids.len() * stride) };
+                let per = ids.len().div_ceil(16).max(64);
+                let parts: Vec<_> = rows.chunks_mut(per * stride).map(std::sync::Mutex::new).collect();
+                reader_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
+                    for ci in (ctx.id..parts.len()).step_by(ctx.n) {
+                        parts[ci].lock().unwrap().chunks_mut(stride).zip(&ids[ci * per..]).for_each(|(o, &r)| o.copy_from_slice(m.embed.row(r as usize)));
+                    }
+                });
+                let written = (batch * capacity + ids.len()) * stride;
+                if batch == 0 {
+                    g.htod(dst, unsafe { std::slice::from_raw_parts(x.0 as *const u8, tn * 4 + written) })?;
+                } else {
+                    g.htod(dst + (tn * 4 + batch * capacity * stride) as u64, rows)?;
+                }
+                if written < emb.len() * stride {
+                    g.record(x.2, false)?;
+                }
+            }
             g.launch(self.hk("embed_gather", "embed_gather_hb"), ((d as u32).div_ceil(256), tn as u32, 1), 256, 0, &[Arg::P(dst + (tn * 4) as u64), Arg::P(dst), Arg::P(pb.h.ptr), Arg::I(d as i32), Arg::I(hc as i32)])?;
         } else {
             let src: Vec<Option<&[f32]>> = (0..tn).map(|t| self.image_row(p0 + t)).collect();
@@ -2676,7 +2702,7 @@ impl GpuModel<'_> {
             // attention pass and its picks go to the host batch by batch (prefill_moe starts GPU1 on them)
             let fuse_hc = pf_attn_fuse() && d <= 6144;
             let fuse_ffn_in = fuse_hc && tn > kv_end && (kv_end == r0 || (kv_end > r0 && (kv_end - r0) % pb.sub == 0));
-            let ship_in_attn = pf_ship_overlap() && fuse_ffn_in && self.g1p.is_some() && self.verify_t == 0;
+            let ship_in_attn = pf_ship_overlap() && fuse_ffn_in && self.g1p.is_some();
             let g1_rows = if self.g1p.is_some() && tn > kv_end { self.g1_batch(tn - kv_end) } else { 0 };
             let routed = ship_in_attn && pf_g1_early() && route_early() && g1_rows < tn - kv_end;
             self.g1_pick = if routed { self.g1_streams(li) } else { vec![] };
@@ -2803,7 +2829,7 @@ impl GpuModel<'_> {
             return Ok(None);
         }
         let _ = all_logits;
-        // logits of the final token (or of every token for a verify pass)
+        // logits of the final token (or of every token, `eval_logits`)
         let rows: Vec<usize> = if all_logits { (0..tn).collect() } else { vec![tn - 1] };
         let mut out = vec![];
         for t in rows {
@@ -3464,7 +3490,7 @@ impl GpuModel<'_> {
     fn prestage(&mut self, pb: &PrefillBufs, li: usize, tn: usize, n_active: usize, p0: usize, tail_done_ev: Option<crate::gpu::Event>) -> Result<()> {
         self.pre_plan.clear();
         let (Some(s), Some(arena)) = (self.pre_stream.as_ref(), self.arena) else { return Ok(()) };
-        if self.verify_t > 0 || self.skip_experts || pb.ev_pre.is_empty() {
+        if self.skip_experts || pb.ev_pre.is_empty() {
             return Ok(());
         }
         let c = &self.m.cfg;
@@ -3587,12 +3613,6 @@ impl GpuModel<'_> {
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let (x, xe) = (pb.x_row(r0, d), if pb.narrow { 2 } else { 4 });
-        if self.verify_t > 0 {
-            // a verify pass (<= 8 tokens): experts through the decode handoff (GPU0 / GPU1 / CPU), no weight streaming
-            let a = pb.a.ptr + (r0 * d * 4) as u64;
-            self.moe_fast_t(li, x, a, n)?;
-            return Ok(MoeTail { li, r0, n, g1: false, round: false, queued: false, done: 0, lead: n });
-        }
         if pin_on() && self.pin.is_none() {
             self.pin_alloc()?;
         }

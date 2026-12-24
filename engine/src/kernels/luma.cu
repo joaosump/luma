@@ -474,9 +474,10 @@ extern "C" __global__ void sparse_attn(const float *q, const __nv_bfloat16 *win,
 #define AP_R 32
 #define AP_H 8
 #define AP_LD 520
-extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
-                                                                   const uint8_t *comp, const int *comp_idx, int K, float *part,
-                                                                   int H, int hd, float scale) {
+template<bool Pass>
+__device__ __forceinline__ void sparse_attn_tile_impl(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+                                                       const uint8_t *comp, const int *comp_idx, int K, float *part,
+                                                       int H, int hd, float scale, const __nv_bfloat16 *rows) {
   pdl_entry();
   __shared__ __align__(16) __nv_bfloat16 R[AP_R][AP_LD];
   __shared__ float P[AP_H][AP_R];
@@ -489,7 +490,10 @@ extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *
     int r = c >> 6, part16 = c & 63, i = z * AP_R + r;
     int idx = i >= nrows ? -1 : (i < W ? win_idx[t * W + i] : comp_idx[t * K + (i - W)]);
     uint4 v = make_uint4(0, 0, 0, 0);
-    if (idx >= 0 && i < W) v = *(const uint4 *)(win + (size_t)idx * hd + part16 * 8);
+    if (idx >= 0 && i < W) {
+      const __nv_bfloat16 *src = Pass && idx >= W ? rows + (size_t)(idx - W) * hd : win + (size_t)idx * hd;
+      v = *(const uint4 *)(src + part16 * 8);
+    }
     if (idx >= 0 && i >= W) {
       const uint8_t *row = comp + (size_t)idx * (hd / 2 + hd / 16);
       v = fp4_bf16x8(*(const uint32_t *)(row + part16 * 4), row[hd / 2 + part16 / 2]);
@@ -541,6 +545,19 @@ extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *
     ph[hd] = Mh[tid];
     ph[hd + 1] = Lh[tid];
   }
+}
+
+extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+                                                                   const uint8_t *comp, const int *comp_idx, int K, float *part,
+                                                                   int H, int hd, float scale) {
+  sparse_attn_tile_impl<false>(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale, nullptr);
+}
+
+// Pass window indices W and up name the new rows, not slots of the original ring.
+extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile_rows(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+                                                                        const uint8_t *comp, const int *comp_idx, int K, float *part,
+                                                                        int H, int hd, float scale, const __nv_bfloat16 *rows) {
+  sparse_attn_tile_impl<true>(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale, rows);
 }
 
 // merge for sparse_attn_tile: grid (T, H), block 256 (thread = 2 dims)
@@ -2119,6 +2136,112 @@ extern "C" __global__ void lane_publish(uint8_t *xch, int off, uint32_t seq) {
   *(volatile uint32_t *)(xch + off) = seq;
 }
 
+// a several-token pass's lookahead (gpumodel/pass.rs): `rows` predictions of `kr` ids each (best first) merged rank by
+// rank (every row's best, then every row's second, ...) without repeats into `k` ids (-1 past the end), published as
+// publish_pred does. One block of 32 (rows * kr <= 256).
+extern "C" __global__ void publish_pred_rows(const int *ids, int rows, int kr, int k, uint8_t *xch, uint32_t seq) {
+  pdl_entry();
+  __shared__ int sid[8 * 32];
+  __shared__ int m[48];
+  for (int i = threadIdx.x; i < rows * kr && i < 8 * 32; i += blockDim.x) sid[i] = ids[i];
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  int n = 0;
+  for (int r = 0; r < kr && n < k && n < 48; r++)
+    for (int t = 0; t < rows && n < k && n < 48; t++) {
+      const int e = sid[t * kr + r];
+      bool dup = false;
+      for (int j = 0; j < n; j++) dup |= m[j] == e;
+      if (!dup) m[n++] = e;
+    }
+  int *out = (int *)(xch + 768 + 64);
+  for (int j = 0; j < k; j++) out[j] = j < n ? m[j] : -1;
+  __threadfence_system();
+  *(volatile uint32_t *)(xch + 768) = seq;
+}
+
+// Fused multi-row lookahead: optional `logits += corr`, per-row top-kr, rank-by-rank deduplicated merge and
+// XCH_PRED publication in one launch. Grid 1, block E rounded up to 32 (E <= 512, T <= 4).
+extern "C" __global__ void lookahead_pub_rows(const float *__restrict__ logits, const float *__restrict__ corr,
+                                              const float *__restrict__ bias, int E, int kr, int k,
+                                              const float *__restrict__ sel_bonus, uint8_t *xch, uint32_t seq, int T) {
+  pdl_entry();
+  __shared__ uint32_t wk[2][16];
+  __shared__ int wi[2][16];
+  __shared__ int sid[4 * 32];
+  __shared__ int sm[48];
+  const int e = threadIdx.x, lane = e & 31, wid = e >> 5, nw = (E + 31) >> 5;
+  for (int row = 0; row < T; row++) {
+    uint32_t key = 0u;
+    if (e < E) {
+      const size_t idx = (size_t)row * E + e;
+      float x = corr ? logits[idx] + corr[idx] : logits[idx];
+      float bv = bias[e];
+      float sv = sel_bonus ? sel_bonus[e] : 0.f;
+      float sp = x > 20.f ? x : log1pf(expf(x));
+      float kk = sqrtf(sp) + bv + sv;
+      if (isnan(kk)) kk = -INFINITY;
+      key = tk_key(kk);
+    }
+    int mine = 0;
+    for (int r = 0; r < kr; r++) {
+      const int b = r & 1;
+      const uint32_t m = __reduce_max_sync(0xffffffffu, key);
+      const unsigned bal = __ballot_sync(0xffffffffu, key == m);
+      if (lane == 0) {
+        wk[b][wid] = m;
+        wi[b][wid] = (wid << 5) + __ffs(bal) - 1;
+      }
+      __syncthreads();
+      const uint32_t ck = lane < nw ? wk[b][lane] : 0u;
+      const uint32_t cm = __reduce_max_sync(0xffffffffu, ck);
+      const unsigned cb = __ballot_sync(0xffffffffu, lane < nw && ck == cm);
+      int bi = wi[b][__ffs(cb) - 1];
+      if (bi >= E) bi = r;
+      if (e == bi) key = TK_KEY_NEGINF;
+      if (wid == 0 && lane == r) mine = bi;
+    }
+    if (wid == 0 && lane < kr) sid[row * kr + lane] = mine;
+    __syncthreads();
+  }
+  if (e != 0) return;
+  int n = 0;
+  for (int r = 0; r < kr && n < k && n < 48; r++)
+    for (int row = 0; row < T && n < k && n < 48; row++) {
+      const int id = sid[row * kr + r];
+      bool dup = false;
+      for (int j = 0; j < n; j++) dup |= sm[j] == id;
+      if (!dup) sm[n++] = id;
+    }
+  int *out = (int *)(xch + 768 + 64);
+  for (int j = 0; j < k; j++) out[j] = j < n ? sm[j] : -1;
+  __threadfence_system();
+  *(volatile uint32_t *)(xch + 768) = seq;
+}
+
+// Copy this layer's staged rows to the ring after attention. Save overwritten slots from token 2
+// onwards at this layer's stash offset for undo. Grid (T), block 128.
+extern "C" __global__ void pass_ring_store(__nv_bfloat16 *win, __nv_bfloat16 *rows, int W, int hd, int p0, int stash) {
+  pdl_entry();
+  const int t = blockIdx.x;
+  const __nv_bfloat16 *s = rows + (size_t)t * hd;
+  __nv_bfloat16 *d = win + (size_t)((p0 + t) % W) * hd, *o = rows + (size_t)(stash + t) * hd;
+  for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+    if (t >= 2) o[i] = d[i];
+    d[i] = s[i];
+  }
+}
+// the ring slots of the tokens from `from` (>= 2) on back as they were before the pass, in every layer's window buffer.
+// Grid (T - from, layers), block 128.
+extern "C" __global__ void pass_ring_undo(__nv_bfloat16 *const *wins, const __nv_bfloat16 *rows, int W, int hd, int p0, int stride, int from) {
+  pdl_entry();
+  const int t = from + blockIdx.x;
+  __nv_bfloat16 *win = wins[blockIdx.y];
+  const __nv_bfloat16 *o = rows + ((size_t)(blockIdx.y + 1) * stride + t) * hd;
+  __nv_bfloat16 *d = win + (size_t)((p0 + t) % W) * hd;
+  for (int i = threadIdx.x; i < hd; i += blockDim.x) d[i] = o[i];
+}
+
 // test helper: keep one thread busy for `ns` nanoseconds of GPU time
 extern "C" __global__ void gpu_sleep(uint32_t ns) {
   pdl_entry();
@@ -3524,12 +3647,14 @@ extern "C" __global__ void hc_finish_w(float *mixes, const float *scale, const f
   __syncwarp();
   if (lane < 16) o[8 + lane] = c;
 }
-// Decode hc mixes (T = 1): hc_reduce + hc_finish_w in one warp, the same sums and Sinkhorn order.
+// Decode hc mixes (T >= 1): hc_reduce + hc_finish_w in one warp per row (grid T, block 32), the same sums and Sinkhorn order.
 extern "C" __global__ void hc_reduce_finish(const float *__restrict__ part, float *__restrict__ mixes,
                                             const float *__restrict__ scale, const float *__restrict__ base,
                                             int hcd, int S, float eps, float hc_eps, int iters) {
   pdl_entry();
-  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x, lane = threadIdx.x & 31;
+  part += (size_t)row * 25 * S;
+  mixes += (size_t)row * 24;
   float ss = 0.f;
   for (int s = 0; s < S; s++) ss += part[((size_t)24) * S + s];
   float r = rsqrtf(ss / hcd + eps);
@@ -3751,6 +3876,44 @@ extern "C" __global__ void gemv_bf16_pair(const void *w0, const void *w1, const 
   if (lane == 0) red[wid] = s;
   __syncthreads();
   if (threadIdx.x == 0) y[rr] = red[0] + red[1] + red[2] + red[3];
+}
+// Multi-row lookahead pair GEMV (T <= 4): gate_w @ x and optional V @ x in one launch, vectorized L1::no_allocate weight loads.
+extern "C" __global__ void __launch_bounds__(128) gemv_bf16_pair_rows(const __nv_bfloat16 *__restrict__ w0,
+                                                                      const __nv_bfloat16 *__restrict__ w1,
+                                                                      const float *__restrict__ x, float *__restrict__ y0,
+                                                                      float *__restrict__ y1, int rows0, int rows1,
+                                                                      int k, int T) {
+  pdl_entry();
+  __shared__ float red[4][4];
+  const int r = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const bool second = r >= rows0;
+  const __nv_bfloat16 *w = second ? w1 : w0;
+  const int rr = second ? r - rows0 : r;
+  const int ldy = second ? rows1 : rows0;
+  float *y = second ? y1 : y0;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  const size_t base = (size_t)rr * k;
+  for (int i = threadIdx.x * 4; i < k; i += 512) {
+    uint2 raw;
+    asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(raw.x), "=r"(raw.y) : "l"(w + base + i));
+    const __nv_bfloat16 *hw = (const __nv_bfloat16 *)&raw;
+    const float w0v = __bfloat162float(hw[0]), w1v = __bfloat162float(hw[1]);
+    const float w2v = __bfloat162float(hw[2]), w3v = __bfloat162float(hw[3]);
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      if (t >= T) break;
+      const float4 a = *(const float4 *)(x + (size_t)t * k + i);
+      acc[t] += w0v * a.x + w1v * a.y + w2v * a.z + w3v * a.w;
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 4; t++) {
+    if (t >= T) break;
+    const float s = warp_sum(acc[t]);
+    if (lane == 0) red[t][wid] = s;
+  }
+  __syncthreads();
+  if (threadIdx.x < T) y[(size_t)threadIdx.x * ldy + rr] = red[threadIdx.x][0] + red[threadIdx.x][1] + red[threadIdx.x][2] + red[threadIdx.x][3];
 }
 extern "C" __global__ void gemv_f32_sk(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) {
   pdl_entry(); gemv_sk_plain<0>(w, x, y, rows, k, T, ldx, ldy); }
@@ -4728,6 +4891,216 @@ extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const 
   o[(size_t)h * hd + e] = e4m3_round(fminf(fmaxf(v / s8, -448.f), 448.f)) * s8;
 }
 
+// ---------------------------------------------------------------- several-token passes (gpumodel/pass.rs)
+// Each of these computes every row exactly as the one-token kernel it is named after (tests/gpu_pass_rows.rs).
+
+// kv_finish, row t at position pos0 + t. Grid (rows), block 1024.
+extern "C" __global__ void kv_finish_rows(const float *x, const float *w, int n, float eps, const float *freqs, int rd,
+                                          int pos0, __nv_bfloat16 *dst) {
+  pdl_entry();
+  __shared__ float sh[32];
+  __shared__ float v[512];
+  const int t = blockIdx.x;
+  x += (size_t)t * n;
+  dst += (size_t)t * n;
+  float s = 0.f;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i] * x[i];
+  s = block_sum(s, sh);
+  float r = rsqrtf(s / n + eps);
+  for (int i = threadIdx.x; i < n; i += blockDim.x) v[i] = w[i] * (x[i] * r);
+  __syncthreads();
+  float pos = (float)(pos0 + t);
+  for (int p = threadIdx.x; p < rd / 2; p += blockDim.x) {
+    float sn, cs;
+    sincosf(pos * freqs[p], &sn, &cs);
+    float *q = v + n - rd + 2 * p;
+    float a = q[0], b = q[1];
+    q[0] = a * cs - b * sn;
+    q[1] = a * sn + b * cs;
+  }
+  __syncthreads();
+  int b = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (b * 32 >= n) return;
+  float y = v[b * 32 + lane];
+  float amax = fmaxf(warp_max(fabsf(y)), 1e-4f);
+  float sc = pow2_ceil(amax / 448.f);
+  dst[b * 32 + lane] = __float2bfloat16(e4m3_round(fminf(fmaxf(y / sc, -448.f), 448.f)) * sc);
+}
+
+// combine_post_pre_norm (row t: h + 4 t dim, mixes + 24 t, the rest + t dim); collapse = 0: only h, as
+// combine_post_pre_mb's (an Engram layer changes h next). Grid (rows), block 1024, dim <= 8192.
+extern "C" __global__ __launch_bounds__(1024) void combine_post_pre_norm_rows(
+    const float *__restrict__ a, const float *__restrict__ out0, const uint8_t *__restrict__ xch,
+    int dim, int use_cpu, int use_gpu1, float *__restrict__ h, const float *__restrict__ mixes,
+    const float *__restrict__ w, float *__restrict__ y, float eps, int round, int collapse) {
+  pdl_entry();
+  __shared__ float sh[32];
+  const int tid = threadIdx.x, t = blockIdx.x;
+  const size_t at = (size_t)t * dim;
+  const volatile float *yc = (const volatile float *)(xch + XCH_X + 32 * dim) + at;
+  const volatile float *y1 = (const volatile float *)(xch + XCH_X + 64 * dim) + at;
+  a += at, out0 += at, y += at, h += 4 * at, mixes += t * 24;
+  float xp[8];
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    int i = tid + j * 1024;
+    if (i < dim) {
+      float v = a[i] + out0[i];
+      if (use_cpu) v += yc[i];
+      if (use_gpu1) v += y1[i];
+      float xv = bf16r(v);
+      float r0 = h[i], r1 = h[dim + i], r2 = h[2 * dim + i], r3 = h[3 * dim + i], n[4];
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        n[k] = bf16r(mixes[4 + k] * xv + mixes[8 + k] * r0 + mixes[12 + k] * r1 + mixes[16 + k] * r2 + mixes[20 + k] * r3);
+        h[k * dim + i] = n[k];
+      }
+      float xval = bf16r(mixes[0] * n[0] + mixes[1] * n[1] + mixes[2] * n[2] + mixes[3] * n[3]);
+      xp[j] = xval;
+      ss += xval * xval;
+    }
+  }
+  if (!collapse) return;  // (only h)
+  ss = block_sum(ss, sh);
+  float r = rsqrtf(ss / dim + eps);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    int i = tid + j * 1024;
+    if (i < dim) {
+      float o = w[i] * (xp[j] * r);
+      y[i] = round ? bf16r(o) : o;
+    }
+  }
+}
+
+// ablate_post_pre_norm, the normalized rows also written to hx (the CPU's and GPU1's input, mapped host memory).
+// Grid (rows), block 1024, d <= 8192.
+extern "C" __global__ __launch_bounds__(1024) void ablate_post_pre_norm_rows(
+    float *__restrict__ h, const float *__restrict__ a, const float *__restrict__ v, const float *__restrict__ mixes,
+    const float *__restrict__ w, float *__restrict__ x, float *__restrict__ hx, int d, float eps) {
+  pdl_entry();
+  __shared__ float sh[32];
+  const int tid = threadIdx.x, t = blockIdx.x;
+  const size_t at = (size_t)t * d;
+  h += 4 * at, a += at, x += at, hx += at, mixes += t * 24;
+  float ax[8], vi[8];
+  float s = 0.f;
+  if (v) {
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      int i = tid + j * 1024;
+      if (i < d) {
+        float av = a[i], vv = v[i];
+        ax[j] = av;
+        vi[j] = vv;
+        s += vv * av;
+      }
+    }
+    s = block_sum(s, sh);
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    int i = tid + j * 1024;
+    if (i < d) {
+      float xv = v ? (ax[j] - s * vi[j]) : a[i];
+      float r0 = h[i], r1 = h[d + i], r2 = h[2 * d + i], r3 = h[3 * d + i], n[4];
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        n[k] = bf16r(mixes[4 + k] * xv + mixes[8 + k] * r0 + mixes[12 + k] * r1 + mixes[16 + k] * r2 + mixes[20 + k] * r3);
+        h[k * d + i] = n[k];
+      }
+      float xp = bf16r(mixes[0] * n[0] + mixes[1] * n[1] + mixes[2] * n[2] + mixes[3] * n[3]);
+      ax[j] = xp;
+      ss += xp * xp;
+    }
+  }
+  ss = block_sum(ss, sh);
+  float r = rsqrtf(ss / d + eps);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    int i = tid + j * 1024;
+    if (i < d) {
+      float o = bf16r(w[i] * (ax[j] * r));
+      x[i] = o;
+      hx[i] = o;
+    }
+  }
+}
+
+// router_publish_par_nox: the rows' top-k one after another in one block, then the route published without the inputs
+// (ablate_post_pre_norm_rows wrote them on this stream); `tword`: the token-count word, T in its low byte.
+// Grid 1, block (E + 31) & ~31.
+extern "C" __global__ void router_publish_rows_nox(const float *logits, const float *bias, int *sel, float *wts, int E, int k,
+                                                   float route_scale, const float *sel_bonus, uint8_t *xch, uint32_t seq, int tword) {
+  pdl_entry();
+  __shared__ float sc[512];
+  __shared__ uint32_t wk[2][16];
+  __shared__ int wi[2][16];
+  int *hs = (int *)(xch + XCH_SEL);
+  float *hw = (float *)(xch + XCH_WTS);
+  const int T = tword & 255;
+  for (int t = 0; t < T; t++) {
+    router_topk_block(t, logits, bias, sel, wts, E, k, route_scale, sel_bonus, sc, wk, wi);
+    __syncthreads();
+  }
+  if (threadIdx.x < T * k) {
+    hs[threadIdx.x] = sel[threadIdx.x];
+    hw[threadIdx.x] = wts[threadIdx.x];
+  }
+  if (threadIdx.x == 0) *(volatile int *)(xch + XCH_T) = tword;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned long long now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    *(volatile unsigned long long *)(xch + 8) = now;
+    __threadfence_system();
+    *(volatile uint32_t *)xch = seq;
+  }
+}
+
+// sparse_attn_merge_rf_opt (sparse_attn_merge's layout), row t at position pos0 + t. S <= 64. Grid (rows, H), block hd.
+extern "C" __global__ void sparse_attn_merge_rf_rows(const float *part, int S, const float *sinks, float *o, int H,
+                                                     int hd, const float *freqs, int rd, int pos0, int inverse) {
+  pdl_entry();
+  __shared__ float sf[64];
+  __shared__ float sL;
+  const int t = blockIdx.x, h = blockIdx.y, e = threadIdx.x, lane = e & 31;
+  const float *p0 = part + ((size_t)t * S * H + h) * (hd + 2);
+  const size_t zs = (size_t)H * (hd + 2);
+  if (e < 32) {
+    float M = -1e30f;
+    if (lane == 0) {
+      for (int z = 0; z < S; z++) M = fmaxf(M, p0[z * zs + hd]);
+    }
+    M = __shfl_sync(0xffffffffu, M, 0);
+    for (int z = lane; z < S; z += 32) sf[z] = expf(p0[z * zs + hd] - M);
+    __syncwarp();
+    if (lane == 0) {
+      float lsum = 0.f;
+      for (int z = 0; z < S; z++) lsum += p0[z * zs + hd + 1] * sf[z];
+      lsum += expf(sinks[h] - M);
+      sL = lsum;
+    }
+  }
+  __syncthreads();
+  float acc = 0.f;
+  for (int z = 0; z < S; z++) acc += p0[z * zs + e] * sf[z];
+  float v = bf16r(acc / sL);
+  if (e >= hd - rd) {
+    float s, c;
+    sincosf((float)(pos0 + t) * freqs[(e - (hd - rd)) / 2], &s, &c);
+    if (inverse) s = -s;
+    float u = __shfl_xor_sync(0xffffffffu, v, 1);
+    float a = (lane & 1) ? u : v, bb = (lane & 1) ? v : u;
+    v = (lane & 1) ? a * s + bb * c : a * c - bb * s;
+  }
+  float amax = fmaxf(warp_max(fabsf(v)), 1e-4f);
+  float s8 = pow2_ceil(amax / 448.f);
+  o[((size_t)t * H + h) * hd + e] = e4m3_round(fminf(fmaxf(v / s8, -448.f), 448.f)) * s8;
+}
+
 // LUMA_FUSE_TAIL (T1): fused combine_experts (T = 1) + hc_post_pre_mb (collapse = 1) or hc_post_mb (collapse = 0).
 // Exact combine_experts arithmetic + hc_post[_pre]_mb math; `a` is dead after hc_post so not written back.
 // Grid ceil(dim / 256), block 256.
@@ -5101,6 +5474,134 @@ extern "C" __global__ void __launch_bounds__(128) gemv_bf16_router_pub(
   }
   __syncthreads();
   if (tid == 0) {
+    unsigned long long now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    *(volatile unsigned long long *)(xch + 8) = now;
+    __threadfence_system();
+    *(volatile uint32_t *)xch = seq;
+  }
+}
+
+// Fused BF16 router GEMV + multi-row top-k + handoff publish for several-token passes (T <= 4, E <= 512, dim % 4 == 0).
+// Bit-exact to gemv_bf16_router_pub row by row. Grid E, block 128.
+extern "C" __global__ void __launch_bounds__(128) gemv_bf16_router_pub_rows(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x, float *__restrict__ logits,
+    const float *__restrict__ bias, int *__restrict__ sel, float *__restrict__ wts, int E, int dim, int k,
+    float route_scale, const float *__restrict__ sel_bonus, uint8_t *xch, uint32_t seq, int tword,
+    unsigned *__restrict__ cnt) {
+  pdl_entry();
+  __shared__ float red[4][4];
+  __shared__ int last;
+  __shared__ float sc[512];
+  __shared__ uint64_t wk[4];
+  const int r = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+  const int T = tword & 255;
+  const size_t base = (size_t)r * dim;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int i = tid * 4; i < dim; i += 512) {
+    uint2 raw;
+    asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(raw.x), "=r"(raw.y) : "l"(w + base + i));
+    const __nv_bfloat16 *hw = (const __nv_bfloat16 *)&raw;
+    const float w0 = __bfloat162float(hw[0]), w1 = __bfloat162float(hw[1]);
+    const float w2 = __bfloat162float(hw[2]), w3 = __bfloat162float(hw[3]);
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      if (t >= T) break;
+      const float4 a = *(const float4 *)(x + (size_t)t * dim + i);
+      acc[t] += w0 * a.x + w1 * a.y + w2 * a.z + w3 * a.w;
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 4; t++) {
+    if (t >= T) break;
+    const float s = warp_sum(acc[t]);
+    if (lane == 0) red[t][wid] = s;
+  }
+  __syncthreads();
+  if (tid < T) logits[(size_t)tid * E + r] = red[tid][0] + red[tid][1] + red[tid][2] + red[tid][3];
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) last = atomicAdd(cnt, 1u) == (unsigned)(E - 1);
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  int *hs = (int *)(xch + XCH_SEL);
+  float *hw = (float *)(xch + XCH_WTS);
+  for (int t = 0; t < T; t++) {
+    uint32_t keys[4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+      const int e = tid + 128 * q;
+      uint32_t ky = 0u;
+      if (e < E) {
+        const float lv = __ldcg(logits + (size_t)t * E + e);
+        const float bv = bias[e];
+        const float sv = sel_bonus ? sel_bonus[e] : 0.f;
+        const float sp = lv > 20.f ? lv : log1pf(expf(lv));
+        float ss = sqrtf(sp);
+        float kk = ss + bv + sv;
+        if (isnan(kk)) kk = -INFINITY;
+        if (isnan(ss)) ss = 0.f;
+        sc[e] = ss;
+        ky = tk_key(kk);
+      }
+      keys[q] = ky;
+    }
+    __syncthreads();
+    float wsum = 0.f;
+    int mine = 0;
+    for (int rd = 0; rd < k; rd++) {
+      uint64_t best = 0ull;
+#pragma unroll
+      for (int q = 0; q < 4; q++) {
+        const int e = tid + 128 * q;
+        if (e < E) {
+          const uint64_t pk = ((uint64_t)keys[q] << 16) | (uint64_t)(65535u - (unsigned)e);
+          if (pk > best) best = pk;
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const unsigned lo = __shfl_xor_sync(0xffffffffu, (unsigned)best, off);
+        const unsigned hi = __shfl_xor_sync(0xffffffffu, (unsigned)(best >> 32), off);
+        const uint64_t oth = ((uint64_t)hi << 32) | lo;
+        if (oth > best) best = oth;
+      }
+      if (lane == 0) wk[wid] = best;
+      __syncthreads();
+      uint64_t gb = lane < 4 ? wk[lane] : 0ull;
+#pragma unroll
+      for (int off = 2; off > 0; off >>= 1) {
+        const unsigned lo = __shfl_xor_sync(0xffffffffu, (unsigned)gb, off);
+        const unsigned hi = __shfl_xor_sync(0xffffffffu, (unsigned)(gb >> 32), off);
+        const uint64_t oth = ((uint64_t)hi << 32) | lo;
+        if (oth > gb) gb = oth;
+      }
+      gb = (((uint64_t)__shfl_sync(0xffffffffu, (unsigned)(gb >> 32), 0)) << 32) |
+           __shfl_sync(0xffffffffu, (unsigned)gb, 0);
+      int bi = (int)(65535u - (unsigned)(gb & 0xFFFFu));
+      if (bi >= E) bi = rd;
+#pragma unroll
+      for (int q = 0; q < 4; q++) {
+        if (tid + 128 * q == bi) keys[q] = TK_KEY_NEGINF;
+      }
+      if (wid == 0) {
+        if (lane == rd) mine = bi;
+        wsum += sc[bi];
+      }
+    }
+    if (wid == 0 && lane < k) {
+      const float wv = sc[mine] / (wsum + 1e-20f) * route_scale;
+      sel[t * k + lane] = mine;
+      wts[t * k + lane] = wv;
+      hs[t * k + lane] = mine;
+      hw[t * k + lane] = wv;
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    *(volatile int *)(xch + XCH_T) = tword;
+    *cnt = 0u;
     unsigned long long now;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
     *(volatile unsigned long long *)(xch + 8) = now;

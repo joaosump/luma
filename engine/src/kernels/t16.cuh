@@ -1855,6 +1855,49 @@ extern "C" __global__ void lane_plan_gpu(const int *sel, const ExpSlot *tab, con
   dplan[16 + 1] = nblk1;
 }
 
+// lane_plan_gpu for a several-token pass's picks sel [T][K]: no lane where two tokens share a CPU expert (its forward
+// then serves both at once); else the last two of the CPU's order (handoff.rs merge_pick: the last token's experts
+// first, token 0's last, each in rank order), the token each belongs to in dplan[5] / dplan[21] for lane_prep_rows.
+// One warp, a pick a lane in that order.
+extern "C" __global__ void lane_plan_rows(const int *sel, const ExpSlot *tab, const ExpSlot *tab16,
+                                          const unsigned long long *atab, const uint32_t *blocks_tab,
+                                          const uint32_t *g1_mask, int layer, int E, int K, int nb, uint32_t *dplan, int T) {
+  pdl_entry();
+  const int lane = threadIdx.x, t = T - 1 - lane / K;
+  const int e = t >= 0 ? sel[t * K + lane % K] : -1;
+  bool cpu = false;
+  if (e >= 0) {
+    const size_t idx = (size_t)layer * E + e;
+    const bool on_g1_tail = g1_mask && ((g1_mask[idx >> 5] >> (idx & 31)) & 1u);
+    cpu = !(tab && tab[idx].gate != ~0ull) && !(tab16 && tab16[idx].gate != ~0ull) && atab[idx * 3 + 2] != 1ull && !on_g1_tail;
+  }
+  const unsigned mask = __ballot_sync(0xffffffffu, cpu);
+  const unsigned same = __match_any_sync(0xffffffffu, e);
+  const unsigned repeated = __ballot_sync(0xffffffffu, cpu && __popc(same) > 1);
+  const int n = __popc(mask), last = 31 - __clz(mask | 1u);
+  const int prev = 31 - __clz((mask & ~(1u << last)) | 1u);
+  const int e0 = __shfl_sync(0xffffffffu, e, last), e1 = __shfl_sync(0xffffffffu, e, prev);
+  if (lane != 0) return;
+  const uint32_t blocks = repeated || n == 0 ? 0 : blocks_tab[n < 7 ? n : 7];
+  uint32_t took[2] = {0, 0};
+  for (int s = 0; s < 2 && s < n; s++) {
+    // the second expert only once the first is GPU0's whole
+    const uint32_t want = s == 0 ? (blocks < (uint32_t)nb ? blocks : (uint32_t)nb) : (blocks > (uint32_t)nb ? blocks - (uint32_t)nb : 0);
+    const unsigned long long *a = atab + ((size_t)layer * E + (s ? e1 : e0)) * 3;
+    if (want == 0 || a[0] == 0ull) break;
+    uint32_t *dp = dplan + 16 * s;
+    took[s] = want < (uint32_t)nb ? want : (uint32_t)nb;
+    dp[2] = (uint32_t)nb - took[s];
+    dp[3] = (uint32_t)(a[2] & 0xFFFFFFFFull);
+    dp[4] = (uint32_t)(a[2] >> 32);
+    dp[5] = (uint32_t)(T - 1 - (s ? prev : last) / K);
+    ((unsigned long long *)(dp + 6))[0] = a[0];
+    ((unsigned long long *)(dp + 6))[1] = a[1];
+  }
+  dplan[1] = took[0];
+  dplan[16 + 1] = took[1];
+}
+
 // x * suh (one rounded product), Hadamard per 128, int8 (amax / 127, ties to even): t16k::prep_group's bits. One warp
 // per (matrix, 256-group): xp [2][k / 2] pair words, xd / xs [2][k / 256]. Grid (k / 256 * 2 / 4), block 128.
 extern "C" __global__ void lane_prep(const uint32_t *dplan, const float *__restrict__ x, int k, int n, uint32_t *__restrict__ xp,
@@ -2109,12 +2152,12 @@ extern "C" __global__ void __launch_bounds__(32) lane_gemv_opt(const uint32_t *d
 // [CPU-3c] LUMA_LANE_SPAN2: 2-expert lane_prep (grid ((2*groups).div_ceil(4), 2, 1), block 128) and
 // lane_gemv (grid (8*nb, 2, 2), block 32). Slot s = 0 at dplan[0..16] writes out[0..], slot s = 1 at
 // dplan[16..32] writes out[2*256*nb..]. Bit-exact to CPU t16k::prep_group + m1k::gemv.
-extern "C" __global__ void lane_prep_span2(const uint32_t *dplan, const float *__restrict__ x, int k, int n,
-                                           uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
-  pdl_entry();
+__device__ __forceinline__ void lane_prep_span2_body(const uint32_t *dplan, const float *__restrict__ x, int k, int n,
+                                                     uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs, bool rows) {
   const int s = blockIdx.y;
   const uint32_t *dp = dplan + 16 * s;
   if (dp[1] == 0) return;
+  if (rows) x += (size_t)dp[5] * k;
   const int lane = threadIdx.x & 31, wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = k / 256;
   if (wg >= 2 * groups) return;
   const int m = wg / groups, gr = wg % groups, k2 = (int)dp[3 + m];
@@ -2153,6 +2196,17 @@ extern "C" __global__ void lane_prep_span2(const uint32_t *dplan, const float *_
     xd[base] = __fdiv_rn(mx, 127.f);
     xs[base] = sum;
   }
+}
+extern "C" __global__ void lane_prep_span2(const uint32_t *dplan, const float *__restrict__ x, int k, int n,
+                                           uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
+  pdl_entry();
+  lane_prep_span2_body(dplan, x, k, n, xp, xd, xs, false);
+}
+// each expert's input: its token's row of x (lane_plan_rows)
+extern "C" __global__ void lane_prep_rows(const uint32_t *dplan, const float *__restrict__ x, int k, int n,
+                                          uint32_t *__restrict__ xp, float *__restrict__ xd, int *__restrict__ xs) {
+  pdl_entry();
+  lane_prep_span2_body(dplan, x, k, n, xp, xd, xs, true);
 }
 
 extern "C" __global__ void __launch_bounds__(32) lane_gemv_span2(const uint32_t *dplan, const uint32_t *__restrict__ xp,
@@ -2285,6 +2339,280 @@ extern "C" __global__ void __launch_bounds__(128) m1f_gemv_12_old(const unsigned
                                                                   unsigned *cnt, int round) {
   pdl_entry();
   m1f_gemv_k<12>(w, wstride, w1, x, xstride, y, k, n, S, part, cnt, round);
+}
+
+// m1f_gemv_k on T inputs at once (a several-token pass, gpumodel/pass.rs; T 1..4): each weight is decoded once and
+// multiplied into T accumulators. Per row the same values in the same order as m1f_gemv_k with the same S, so row r
+// equals the one-token kernel on that row. Row r of matrix b's input at x + b * xbstride + r * ldx, its output at
+// y + b * ybstride + r * ldy; part [batch][S][T][n]; dynamic shared memory T * 4 * 256 * ceil(k / 256 / S) bytes. The
+// last split block of a 128-output block sums the parts, a warp per row.
+template <int K2, int T>
+__device__ __forceinline__ void m1f_gemv_rows_k(const unsigned char *__restrict__ wbase, unsigned long long wstride, const unsigned char *__restrict__ w1,
+                                                const float *__restrict__ x, int ldx, int xbstride, float *__restrict__ y, int ldy, int ybstride,
+                                                int k, int n, int S, float *__restrict__ part, unsigned *__restrict__ cnt, int round) {
+  constexpr int WT = 4 * K2, NU = (m1_rel(K2, 3, 3) + 31) / 32;
+  extern __shared__ float m1x_xh[];
+  __shared__ unsigned last;
+  __shared__ float wsum[T][4];
+  const int bidx = blockIdx.y, lane = threadIdx.x & 31, wib = threadIdx.x >> 5;
+  const int P = n / 128, s = blockIdx.x / P, pb = blockIdx.x % P;
+  const int groups = k / 256, g0 = groups * s / S, g1 = groups * (s + 1) / S, kb0 = 256 * g0, kl = 256 * (g1 - g0);
+  const int klmax = 256 * ((groups + S - 1) / S);
+  const unsigned char *wm = bidx == 1 && w1 ? w1 : wbase + bidx * wstride;
+  const size_t tb = (size_t)(k / 16) * (n / 16) * 16 * K2;
+  const __half *suh = (const __half *)(wm + tb), *svh = suh + k;
+#pragma unroll
+  for (int r = 0; r < T; r++) {
+    const float *xb = x + (size_t)bidx * xbstride + (size_t)r * ldx;
+    float ps = 0.f;
+    for (int c0 = 128 * wib; c0 < kl; c0 += 512) {
+      float v[4];
+#pragma unroll
+      for (int j = 0; j < 4; j++) v[j] = xb[kb0 + c0 + 4 * lane + j] * __half2float(suh[kb0 + c0 + 4 * lane + j]);
+      t16_had128_warp(v, lane);
+      *(float4 *)&m1x_xh[r * klmax + c0 + 4 * lane] = make_float4(v[0], v[1], v[2], v[3]);
+      ps += (v[0] + v[1]) + (v[2] + v[3]);
+    }
+    for (int m = 16; m; m >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, m);
+    if (lane == 0) wsum[r][wib] = ps;
+  }
+  __syncthreads();
+  const int nbs = n / 16, nb = 8 * pb + 2 * wib + (lane >> 4), c = lane & 15;
+  const int s0 = m1_s0(K2, c), sh = s0 & 31, i0 = (s0 >> 5) % WT;
+  const uint32_t *tw = (const uint32_t *)wm + ((size_t)16 * g0 * nbs + nb) * WT;
+  const size_t step = (size_t)nbs * WT;
+  float acc[T][4];
+#pragma unroll
+  for (int r = 0; r < T; r++) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+  const int tiles = 16 * (g1 - g0);
+#pragma unroll 2
+  for (int t = 0; t < tiles; t++) {
+    const uint32_t *w = tw + t * step;
+    uint32_t a[NU + 1], u[NU];
+#pragma unroll
+    for (int j = 0; j <= NU; j++) a[j] = __ldg(w + (i0 + j) % WT);
+#pragma unroll
+    for (int j = 0; j < NU; j++) u[j] = __funnelshift_l(a[j + 1], a[j], sh);
+    // the tile's 16 weights first, then per row its 16 inputs in 4 vector loads and the FMAs (into acc[r][i] in g order,
+    // as m1f_gemv_k: the same sums)
+    float wv[4][4];
+#pragma unroll
+    for (int g = 0; g < 4; g++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const uint32_t b = __dp4a(m1x_at<NU>(u, m1_rel(K2, g, i)) * 0x83DCD12Du, 0x01010101u, 0x4B000000u);
+        wv[g][i] = __uint_as_float(b) - 8389118.f;  // B - 510, exact
+      }
+#pragma unroll
+    for (int r = 0; r < T; r++) {
+      const float4 *xq = (const float4 *)&m1x_xh[r * klmax + 16 * t];
+      const float4 q0 = xq[0], q1 = xq[1], q2 = xq[2], q3 = xq[3];
+      const float xv[16] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w, q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w};
+#pragma unroll
+      for (int g = 0; g < 4; g++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[r][i] = __fmaf_rn(xv[2 * g + (i & 1) + 8 * (i >> 1)], wv[g][i], acc[r][i]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < T; r++) {
+    const float xs = (wsum[r][0] + wsum[r][1]) + (wsum[r][2] + wsum[r][3]);
+    const float as = (acc[r][0] + acc[r][1]) + (acc[r][2] + acc[r][3]);
+    // the product m1f_gemv_pipe_k's compiled form fuses (either choice is within the source's a * b - c * d)
+    const float f = __fmaf_rn(-(238.f / 131072.f), xs, (887.f / 131072.f) * as);
+    part[(((size_t)bidx * S + s) * T + r) * n + 16 * nb + c] = f;
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(&cnt[bidx * P + pb], 1u) == (unsigned)(S - 1);
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  const int i = 128 * pb + 4 * lane;
+  for (int r = wib; r < T; r += 4) {
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int q = 0; q < S; q++) {
+      const float4 p = __ldcg((const float4 *)&part[(((size_t)bidx * S + q) * T + r) * n + i]);
+      v[0] += p.x, v[1] += p.y, v[2] += p.z, v[3] += p.w;
+    }
+    t16_had128_warp(v, lane);
+    float *yr = y + (size_t)bidx * ybstride + (size_t)r * ldy;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const float rr = v[j] * __half2float(svh[i + j]);
+      yr[i + j] = round ? bf16r(rr) : rr;
+    }
+  }
+  if (threadIdx.x == 0) cnt[bidx * P + pb] = 0;
+}
+extern "C" __global__ void __launch_bounds__(128) m1f_gemv_rows_12(const unsigned char *w, unsigned long long wstride, const unsigned char *w1,
+                                                                   const float *x, int ldx, int xbstride, float *y, int ldy, int ybstride, int k,
+                                                                   int n, int S, int T, float *part, unsigned *cnt, int round) {
+  pdl_entry();
+  switch (T) {
+    case 1: m1f_gemv_rows_k<12, 1>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round); break;
+    case 2: m1f_gemv_rows_k<12, 2>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round); break;
+    case 3: m1f_gemv_rows_k<12, 3>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round); break;
+    default: m1f_gemv_rows_k<12, 4>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round); break;
+  }
+}
+
+// Pipelined multi-row EXL3 dense GEMV: double-buffered weight loads (started before the prologue), optional
+// sm_100+ L2::evict_first, and broadcast shared-memory FMA without wv/xv register arrays. Bit-exact to m1f_gemv_pipe_k.
+template <int K2, int T, bool EF = false>
+__device__ __forceinline__ void m1f_gemv_rows_pipe_k(const unsigned char *__restrict__ wbase, unsigned long long wstride, const unsigned char *__restrict__ w1,
+                                                     const float *__restrict__ x, int ldx, int xbstride, float *__restrict__ y, int ldy, int ybstride,
+                                                     int k, int n, int S, float *__restrict__ part, unsigned *__restrict__ cnt, int round) {
+  constexpr int WT = 4 * K2, NU = (m1_rel(K2, 3, 3) + 31) / 32, B = (T <= 2 ? 2 : 1);
+  extern __shared__ float m1x_xh[];
+  __shared__ unsigned last;
+  __shared__ float wsum[T][4];
+  const int bidx = blockIdx.y, lane = threadIdx.x & 31, wib = threadIdx.x >> 5;
+  const int P = n / 128, s = blockIdx.x / P, pb = blockIdx.x % P;
+  const int groups = k / 256, g0 = groups * s / S, g1 = groups * (s + 1) / S, kb0 = 256 * g0, kl = 256 * (g1 - g0);
+  const int klmax = 256 * ((groups + S - 1) / S);
+  const unsigned char *wm = bidx == 1 && w1 ? w1 : wbase + bidx * wstride;
+  const size_t tb = (size_t)(k / 16) * (n / 16) * 16 * K2;
+  const __half *suh = (const __half *)(wm + tb), *svh = suh + k;
+  const int nbs = n / 16, nb = 8 * pb + 2 * wib + (lane >> 4), c = lane & 15;
+  const int s0 = m1_s0(K2, c), sh = s0 & 31, i0 = (s0 >> 5) % WT;
+  const uint32_t *tw = (const uint32_t *)wm + ((size_t)16 * g0 * nbs + nb) * WT;
+  const size_t step = (size_t)nbs * WT;
+  const int tiles = 16 * (g1 - g0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint64_t l2pol = 0ull;
+  if constexpr (EF) {
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2pol));
+  }
+#endif
+  auto ldw = [&](const uint32_t *ptr) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if constexpr (EF) {
+      uint32_t v;
+      asm("ld.global.nc.L1::evict_first.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(l2pol));
+      return v;
+    }
+#endif
+    return __ldg(ptr);
+  };
+  uint32_t ra[B][NU + 1], rb[B][NU + 1];
+  auto ld = [&](uint32_t(&a)[B][NU + 1], int t) {
+#pragma unroll
+    for (int q = 0; q < B; q++)
+#pragma unroll
+      for (int j = 0; j <= NU; j++) a[q][j] = ldw(tw + (size_t)(t + q) * step + (i0 + j) % WT);
+  };
+  ld(ra, 0);
+  uint2 sv = make_uint2(0u, 0u);
+  if (wib < T) sv = __ldg((const uint2 *)(svh + 128 * pb + 4 * lane));
+#pragma unroll
+  for (int r = 0; r < T; r++) {
+    const float *xb = x + (size_t)bidx * xbstride + (size_t)r * ldx;
+    float ps = 0.f;
+    for (int c0 = 128 * wib; c0 < kl; c0 += 512) {
+      float v[4];
+#pragma unroll
+      for (int j = 0; j < 4; j++) v[j] = xb[kb0 + c0 + 4 * lane + j] * __half2float(suh[kb0 + c0 + 4 * lane + j]);
+      t16_had128_warp(v, lane);
+      *(float4 *)&m1x_xh[r * klmax + c0 + 4 * lane] = make_float4(v[0], v[1], v[2], v[3]);
+      ps += (v[0] + v[1]) + (v[2] + v[3]);
+    }
+    for (int m = 16; m; m >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, m);
+    if (lane == 0) wsum[r][wib] = ps;
+  }
+  __syncthreads();
+  float acc[T][4];
+#pragma unroll
+  for (int r = 0; r < T; r++) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+  auto mac = [&](const uint32_t(&a)[NU + 1], int t) {
+    uint32_t u[NU];
+#pragma unroll
+    for (int j = 0; j < NU; j++) u[j] = __funnelshift_l(a[j + 1], a[j], sh);
+    const float *xr = m1x_xh + 16 * t;
+#pragma unroll
+    for (int g = 0; g < 4; g++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const uint32_t b = __dp4a(m1x_at<NU>(u, m1_rel(K2, g, i)) * 0x83DCD12Du, 0x01010101u, 0x4B000000u);
+        const float wv = __uint_as_float(b) - 8389118.f;
+        const int off = 2 * g + (i & 1) + 8 * (i >> 1);
+#pragma unroll
+        for (int r = 0; r < T; r++) acc[r][i] = __fmaf_rn(xr[r * klmax + off], wv, acc[r][i]);
+      }
+  };
+  for (int t = 0; t < tiles; t += 2 * B) {
+    ld(rb, t + B);
+#pragma unroll
+    for (int q = 0; q < B; q++) mac(ra[q], t + q);
+    if (t + 2 * B < tiles) ld(ra, t + 2 * B);
+#pragma unroll
+    for (int q = 0; q < B; q++) mac(rb[q], t + B + q);
+  }
+#pragma unroll
+  for (int r = 0; r < T; r++) {
+    const float xs = (wsum[r][0] + wsum[r][1]) + (wsum[r][2] + wsum[r][3]);
+    const float as = (acc[r][0] + acc[r][1]) + (acc[r][2] + acc[r][3]);
+    const float f = __fmaf_rn(-(238.f / 131072.f), xs, (887.f / 131072.f) * as);
+    part[(((size_t)bidx * S + s) * T + r) * n + 16 * nb + c] = f;
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(&cnt[bidx * P + pb], 1u) == (unsigned)(S - 1);
+  __syncthreads();
+  if (!last || wib >= T) return;
+  __threadfence();
+  const int i = 128 * pb + 4 * lane;
+  const unsigned short hv[4] = {(unsigned short)(sv.x & 0xFFFFu), (unsigned short)(sv.x >> 16), (unsigned short)(sv.y & 0xFFFFu),
+                                (unsigned short)(sv.y >> 16)};
+  float v[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int q = 0; q < S; q++) {
+    const float4 p = __ldcg((const float4 *)&part[(((size_t)bidx * S + q) * T + wib) * n + i]);
+    v[0] += p.x, v[1] += p.y, v[2] += p.z, v[3] += p.w;
+  }
+  t16_had128_warp(v, lane);
+  float *yr = y + (size_t)bidx * ybstride + (size_t)wib * ldy;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const float rr = v[j] * __half2float(__ushort_as_half(hv[j]));
+    yr[i + j] = round ? bf16r(rr) : rr;
+  }
+  if (threadIdx.x == 0) cnt[bidx * P + pb] = 0;
+}
+extern "C" __global__ void __launch_bounds__(128, 6) m1f_gemv_rows_12_t2(const unsigned char *w, unsigned long long wstride, const unsigned char *w1,
+                                                                         const float *x, int ldx, int xbstride, float *y, int ldy, int ybstride, int k,
+                                                                         int n, int S, int T, float *part, unsigned *cnt, int round) {
+  pdl_entry(); (void)T;
+  m1f_gemv_rows_pipe_k<12, 2, false>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round);
+}
+extern "C" __global__ void __launch_bounds__(128, 6) m1f_gemv_rows_12_t2_ef(const unsigned char *w, unsigned long long wstride, const unsigned char *w1,
+                                                                            const float *x, int ldx, int xbstride, float *y, int ldy, int ybstride, int k,
+                                                                            int n, int S, int T, float *part, unsigned *cnt, int round) {
+  pdl_entry(); (void)T;
+  m1f_gemv_rows_pipe_k<12, 2, true>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) m1f_gemv_rows_12_t3(const unsigned char *w, unsigned long long wstride, const unsigned char *w1,
+                                                                         const float *x, int ldx, int xbstride, float *y, int ldy, int ybstride, int k,
+                                                                         int n, int S, int T, float *part, unsigned *cnt, int round) {
+  pdl_entry(); (void)T;
+  m1f_gemv_rows_pipe_k<12, 3, false>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) m1f_gemv_rows_12_t3_ef(const unsigned char *w, unsigned long long wstride, const unsigned char *w1,
+                                                                            const float *x, int ldx, int xbstride, float *y, int ldy, int ybstride, int k,
+                                                                            int n, int S, int T, float *part, unsigned *cnt, int round) {
+  pdl_entry(); (void)T;
+  m1f_gemv_rows_pipe_k<12, 3, true>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) m1f_gemv_rows_12_t4(const unsigned char *w, unsigned long long wstride, const unsigned char *w1,
+                                                                         const float *x, int ldx, int xbstride, float *y, int ldy, int ybstride, int k,
+                                                                         int n, int S, int T, float *part, unsigned *cnt, int round) {
+  pdl_entry(); (void)T;
+  m1f_gemv_rows_pipe_k<12, 4, false>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) m1f_gemv_rows_12_t4_ef(const unsigned char *w, unsigned long long wstride, const unsigned char *w1,
+                                                                            const float *x, int ldx, int xbstride, float *y, int ldy, int ybstride, int k,
+                                                                            int n, int S, int T, float *part, unsigned *cnt, int round) {
+  pdl_entry(); (void)T;
+  m1f_gemv_rows_pipe_k<12, 4, true>(w, wstride, w1, x, ldx, xbstride, y, ldy, ybstride, k, n, S, part, cnt, round);
 }
 
 // m1f_gemv_k with its weight loads pipelined (m1f_gemv_12), the same arithmetic in the same order (bit-identical

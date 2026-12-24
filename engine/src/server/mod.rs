@@ -6,6 +6,8 @@
 
 // endpoints in llama.cpp server's shapes for existing clients: /props, /slots, /tokenize, /detokenize
 pub mod compat;
+// drafts for several-token passes, copied from the conversation (real.rs), GPU-free for its tests
+pub mod draft;
 pub mod engine;
 // the conversation cache's disk tier (LUMA_KV_DISK_DIR), GPU-free for its tests
 pub mod kvdisk;
