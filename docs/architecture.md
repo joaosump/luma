@@ -307,7 +307,9 @@ keeps those of q_b, o_b and the Engram projection (any of them) in f16, which ch
 - Longer chunks (`LUMA_PF_CHUNK_ADAPT`, off by default) amortize the streamed experts over more tokens. They fit in the same
   VRAM because a text chunk's streams are kept as bf16 (`LUMA_PF_H_BF16`) and the second GPU takes the chunk in batches of
   rows (`LUMA_PF_G1_ROWS`), each started once the router has seen it, beside the first GPU's attention over later rows
-  (`LUMA_PF_G1_EARLY`). GPU0's arithmetic is then the limit rather than PCIe, which is what `LUMA_PF_M1_I8` addresses:
+  (`LUMA_PF_G1_EARLY`). How long a chunk may be depends on the position it reaches, as the KV cache and the indexer's scores
+  take VRAM with the context: chunks are planned for it, and their buffers carved again where it changes
+  (`gpumodel/chunks.rs`). GPU0's arithmetic is then the limit rather than PCIe, which is what `LUMA_PF_M1_I8` addresses:
   EXL3 products on the int8 tensor cores (`kernels/pf_m1_i8.cuh`).
 - The first prompt's one-time costs are paid at load (`LUMA_WARM`, default on; 0 at first use, as before), without
   running the model on any token, so no state, pick count or statistic moves: the pinned staging and the pinned chunk

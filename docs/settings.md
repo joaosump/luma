@@ -393,7 +393,8 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_SHIP_OVERLAP` | on | Rows for GPU1 are shipped on GPU0's side stream right after each attention pass, behind the remaining passes |
 | `LUMA_PF_CPU_BATCH` | `12` | Parallel output zeroing, sparse row lists and L3-resident expert batching in the CPU share; `0` = off |
 | `LUMA_DS_PF_FP16_ACC` | `0` | *Experimental.* cuBLAS GEMMs with FP16 accumulation: `1` GPU0's routed experts, `2` also dense attention and the shared expert. Changes outputs |
-| `LUMA_PF_CHUNK_ADAPT` | `0` | *Experimental.* When set above `--chunk` and a prompt exceeds `--chunk` tokens, carve larger prefill buffers inside the existing elastic-KV prefill slab: the multiple of 8,192 tokens (at most this many) that cuts the prompt into the fewest chunks and fits, else `--chunk`. The first chunk takes the remainder. A text prompt's chunk takes about half the VRAM per token (`LUMA_PF_H_BF16`). Static GPU0 experts stay in place. Changes outputs |
+| `LUMA_PF_CHUNK_ADAPT` | `0` | When set above `--chunk`: a prompt of more than `--chunk` tokens is read in longer chunks, multiples of 8,192 tokens up to this many, on buffers carved from the memory lent between prompts. A chunk may be as long as fits beside the KV cache at the position it reaches, so a very long prompt starts with longer chunks than it ends with; the plan is the one with the fewest. The first chunk takes the remainder. A text prompt's chunk takes about half the VRAM per token (`LUMA_PF_H_BF16`). Static GPU0 experts stay in place. Changes outputs |
+| `LUMA_PF_IDX_ROWS` | `256`; `128` above 512K positions | With `LUMA_PF_CHUNK_ADAPT`: indexer queries scored at once (16 to 256). Fewer leave more VRAM for longer chunks; the same outputs at the same chunks |
 
 #### Second GPU in prefill
 
