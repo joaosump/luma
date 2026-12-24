@@ -102,6 +102,8 @@ pub struct PrefillBufs {
     pub(crate) slab_end: u64,
 }
 
+type Pinned = std::sync::Arc<crate::gpu::HostBuf>;
+
 /// GPU1's share of prefill: its resident experts run there on activations shipped over its x4 link
 /// (moving ~42 MB of activations per layer beats moving its ~0.6 GB of weights per layer).
 pub struct Gpu1Prefill {
@@ -141,12 +143,12 @@ pub struct Gpu1Prefill {
     ev_up: Vec<crate::gpu::Event>,
     /// GPU0 events per batch: its routing is on the host (LUMA_PF_G1_EARLY)
     ev_route: Vec<crate::gpu::Event>,
-    x_host: crate::gpu::HostBuf,
-    out_host: crate::gpu::HostBuf,
+    x_host: Pinned,
+    out_host: Pinned,
     /// out_host as GPU0 addresses it (mapped): GPU0's MoE tail adds GPU1's sum straight from host memory
     out_dev: u64,
     /// the token rows and weights of GPU1's experts (pinned, so they upload without a host sync)
-    idx_host: crate::gpu::HostBuf,
+    idx_host: Pinned,
     /// GPU0 events: x as f16 in GPU0's gx16, gx16 copied out (side stream; GPU1's upload waits for it)
     ev_x16: crate::gpu::Event,
     ev_xout: crate::gpu::Event,
@@ -166,7 +168,9 @@ pub struct Gpu1Prefill {
 impl Gpu1Prefill {
     /// `g` is GPU0 and `sub` its prefill rows per pass (PrefillBufs::sub); `batch` rows on GPU1 at once (a multiple of
     /// `sub`, or `tmax`) in `slots` slots, `tmax` in a chunk (the pinned host copies)
-    pub fn new(g: &Gpu, g1: &Gpu, m: &Model, (batch, slots): (usize, usize), tmax: usize, sub: usize, has_any_ffn_abl: bool) -> Result<Gpu1Prefill> {
+    /// `host`: a larger one whose streams and pinned memory these buffers use, never at the same time
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(g: &Gpu, g1: &Gpu, m: &Model, (batch, slots): (usize, usize), tmax: usize, sub: usize, has_any_ffn_abl: bool, host: Option<&Gpu1Prefill>) -> Result<Gpu1Prefill> {
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let mut k = std::collections::HashMap::new();
@@ -178,7 +182,9 @@ impl Gpu1Prefill {
             k.insert(n, g1.kernel(n)?);
         }
         let out_elem = if g1_out_bf16() && pf_tail_dma() && !has_any_ffn_abl { 2 } else { 4 };
-        let out_host = crate::gpu::HostBuf::new(tmax * d * out_elem)?;
+        let pinned = |of: fn(&Gpu1Prefill) -> &Pinned, n: usize| host.map_or_else(|| crate::gpu::HostBuf::new(n).map(Pinned::new), |h| Ok(of(h).clone()));
+        let stream = |of: fn(&Gpu1Prefill) -> Option<&crate::gpu::BgStream>, new: &dyn Fn() -> Result<crate::gpu::BgStream>| host.and_then(of).map_or_else(new, |s| Ok(s.clone()));
+        let out_host = pinned(|h| &h.out_host, tmax * d * out_elem)?;
         let out_dev = out_host.dev_ptr(g)?;
         let ev_n = tmax.div_ceil(sub.min(1024));
         let g1s = g1_stream_on();
@@ -186,14 +192,14 @@ impl Gpu1Prefill {
         let ev_sready = (0..nsev).map(|_| g1.event()).collect::<Result<_>>()?;
         let ev_sfree = (0..nsev).map(|_| g1.event()).collect::<Result<_>>()?;
         let g1_stage = if g1s { Some(g1.alloc(64 << 20)?) } else { None };
-        let copy_stream = if g1s { Some(g1.bg_stream()?) } else { None };
+        let copy_stream = if g1s { Some(stream(|h| h.copy_stream.as_ref(), &|| g1.bg_stream())?) } else { None };
         Ok(Gpu1Prefill {
             batch,
             slots,
             slot: Default::default(),
-            xin: g1.bg_stream()?,
-            xout: g1.bg_stream()?,
-            ship: g.hi_stream()?,
+            xin: stream(|h| Some(&h.xin), &|| g1.bg_stream())?,
+            xout: stream(|h| Some(&h.xout), &|| g1.bg_stream())?,
+            ship: stream(|h| Some(&h.ship), &|| g.hi_stream())?,
             ev_in: [g1.event()?, g1.event()?],
             ev_sum: [g1.event()?, g1.event()?],
             ev_free: [g1.event()?, g1.event()?],
@@ -211,14 +217,14 @@ impl Gpu1Prefill {
             w16: g1.alloc(2 * 3 * inter * d * 2)?,
             ev_wready: [g1.event()?, g1.event()?],
             ev_wfree: [g1.event()?, g1.event()?],
-            gu_stream: if gu_par_on() { Some(g1.hi_stream()?) } else { None },
+            gu_stream: if gu_par_on() { Some(stream(|h| h.gu_stream.as_ref(), &|| g1.hi_stream())?) } else { None },
             ev_gx: g1.event()?,
             ev_gu: g1.event()?,
             out: g1.alloc(batch * d * 4)?,
-            x_host: crate::gpu::HostBuf::new(tmax * d * 2)?,
+            x_host: pinned(|h| &h.x_host, tmax * d * 2)?,
             out_host,
             out_dev,
-            idx_host: crate::gpu::HostBuf::new(tmax * 8 * 4 * 2)?,
+            idx_host: pinned(|h| &h.idx_host, tmax * 8 * 4 * 2)?,
             ev_x16: g.event()?,
             ev_xout: g.event()?,
             ev_out: (0..ev_n).map(|_| g1.event()).collect::<Result<_>>()?,
@@ -1540,7 +1546,7 @@ impl GpuModel<'_> {
         const NONE: usize = usize::MAX;
         let sel = &sel[lo * k..(lo + nb) * k];
         let mut at = vec![NONE; c.n_experts];
-        let order: Vec<usize> = (0..c.n_experts).filter(|&e| s1.has(li, e)).chain(streams.iter().copied()).collect();
+        let order: Vec<usize> = (0..c.n_experts).filter(|&e| s1.has_live(li, e)).chain(streams.iter().copied()).collect();
         for (i, &e) in order.iter().enumerate() {
             at[e] = i;
         }
@@ -1642,7 +1648,7 @@ impl GpuModel<'_> {
         let msz = (inter * d * 2) as u64;
         for (i, &(e, off, nt)) in spans.iter().chain(stream_spans.iter()).enumerate() {
             let (wg, wu, wd, gt, dt, staged) = if i < nres {
-                let (wg, wu, wd, gt, dt) = s1.slot_ptrs(li, e).unwrap();
+                let (wg, wu, wd, gt, dt) = s1.slot_ptrs_live(li, e).unwrap();
                 (wg, wu, wd, gt, dt, None)
             } else {
                 let si = i - nres;
@@ -1930,7 +1936,7 @@ impl GpuModel<'_> {
             return vec![];
         }
         let order = self.pre_order.get(li).map_or(&[][..], |v| &v[..]);
-        order.iter().copied().filter(|&e| !s1.has(li, e) && self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_none() && arena.get(li, e).is_some()).take(pf_g1_streams()).collect()
+        order.iter().copied().filter(|&e| !s1.has_live(li, e) && self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_none() && arena.get(li, e).is_some()).take(pf_g1_streams()).collect()
     }
 
     /// out f16 [rows][cols] (on GPU1's side stream) = a GPU1-resident expert matrix of type `ty`: the IQ
@@ -3597,7 +3603,7 @@ impl GpuModel<'_> {
             for &e in &self.pre_order[li] {
                 if !self.g1_pick.contains(&e)
                     && self.exp0.as_ref().and_then(|s0| s0.slot_ptrs_live(li, e)).is_none()
-                    && !self.exp1.as_ref().is_some_and(|s1| s1.has(li, e))
+                    && !self.exp1.as_ref().is_some_and(|s1| s1.has_live(li, e))
                     && let Some(x) = arena.get(li, e)
                 {
                     cand.push((e, x));
@@ -3606,7 +3612,7 @@ impl GpuModel<'_> {
         } else {
             for e in 0..c.n_experts {
                 if self.exp0.as_ref().and_then(|s0| s0.slot_ptrs_live(li, e)).is_none()
-                    && !self.exp1.as_ref().is_some_and(|s1| s1.has(li, e))
+                    && !self.exp1.as_ref().is_some_and(|s1| s1.has_live(li, e))
                     && let Some(x) = arena.get(li, e)
                 {
                     cand.push((e, x));
@@ -3929,7 +3935,7 @@ impl GpuModel<'_> {
         let ml = &m.layers[li];
         // GPU1's resident experts: run them concurrently (x was shipped during the router passes), add their sum at the end
         let g1_spans: Vec<(usize, usize, usize)> =
-            spans.iter().cloned().filter(|&(e, _, _)| self.exp1.as_ref().is_some_and(|s1| s1.has(li, e))).collect();
+            spans.iter().cloned().filter(|&(e, _, _)| self.exp1.as_ref().is_some_and(|s1| s1.has_live(li, e))).collect();
         let use_g1 = (!g1_spans.is_empty() || routed.is_some()) && self.g1p.is_some();
         if let Some(gp) = self.g1p.as_ref() {
             self.g.wait(gp.ev_xout, false)?; // gx16's last copy out to GPU1 is done before the experts reuse it
@@ -3956,7 +3962,7 @@ impl GpuModel<'_> {
             tp = std::time::Instant::now();
         }
         let spans: Vec<(usize, usize, usize)> = if use_g1 {
-            spans.into_iter().filter(|&(e, _, _)| !self.exp1.as_ref().unwrap().has(li, e) && !g1_early_streams.contains(&e)).collect()
+            spans.into_iter().filter(|&(e, _, _)| !self.exp1.as_ref().unwrap().has_live(li, e) && !g1_early_streams.contains(&e)).collect()
         } else {
             spans
         };

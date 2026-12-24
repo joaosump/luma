@@ -594,6 +594,10 @@ struct G1Lend {
     swap_on: usize,
     steps: usize,
     post: Option<usize>,
+    /// LUMA_LEND_KEEP: buffers for short prompts (rows ascending) at the slab's end, each with its first address, and which
+    /// of them is `g1p` now: only the tail's experts there leave for such a prompt
+    short: Vec<(Option<prefill::Gpu1Prefill>, u64)>,
+    used: Option<usize>,
 }
 
 impl G1Lend {
@@ -1741,7 +1745,7 @@ impl<'m> GpuModel<'m> {
                     let g1_tmax = pl.prefill_chunk.max(pf_chunk_adapt());
                     let g1_batch = g1_batch_rows(g1_tmax, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub);
                     let has_any_ffn_abl = gm.ablate.iter().any(|s| s[ABL_FFN].is_some());
-                    let new = || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl);
+                    let new = || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl, None);
                     gm.g1p = Some(if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 {
                         // the slab is exactly the buffers' size, so the tail it lends to holds the same experts at every start
                         let slab = g1.alloc(prefill::extent(&g1, new)?.next_multiple_of(2 << 20))?;
@@ -2010,9 +2014,21 @@ impl<'m> GpuModel<'m> {
                         let g0_mask_buf = gm.g.alloc_zeroed(nwords * 4)?;
                         let g1_bg = g1.bg_stream()?;
                         gm.g.bind();
+                        // LUMA_G1_KEEP (default on; 0 off: a short prompt takes the whole slab as any other)
+                        let mut short = vec![];
+                        if let Some(full) = gm.g1p.as_ref().filter(|_| keep_max > 0 && !std::env::var("LUMA_G1_KEEP").is_ok_and(|v| v == "0")) {
+                            let end = g1_slab.ptr + g1_slab.bytes as u64;
+                            for rows in [512, 1024, 2048].into_iter().filter(|&n| n < 2 * keep_max && n <= full.batch) {
+                                let new = || prefill::Gpu1Prefill::new(&gm.g, g1, m, (rows, 1), rows, rows, gm.ablate.iter().any(|s| s[ABL_FFN].is_some()), Some(full));
+                                let need = prefill::extent(g1, new)?;
+                                let at = (end - need as u64) & !4095;
+                                short.push((Some(g1.with_carve(at, (end - at) as usize, new)?), at));
+                            }
+                            gm.g.bind();
+                        }
                         let g1_adapt = adapt && g1_lend_mode.as_deref() != Some("static");
                         eprintln!("g1 lend: {} more GPU1 experts ({:.2} GB, {}) in GPU1 prefill buffers' {:.2} GB", items1.len(), u1 as f64 / 1e9, if g1_adapt { "adaptive" } else { "static" }, g1_slab.bytes as f64 / 1e9);
-                        gm.g1_lend = Some(G1Lend { slab: g1_slab, parked: None, bg: g1_bg, cands: cands1, cap: g1_cap, adapt: g1_adapt, defrag, hyst, g0_mask_buf, g0_mask_host: vec![0u32; nwords], mask_active: false, on_after, swap_on, steps: 0, post: None });
+                        gm.g1_lend = Some(G1Lend { slab: g1_slab, parked: None, bg: g1_bg, cands: cands1, cap: g1_cap, adapt: g1_adapt, defrag, hyst, g0_mask_buf, g0_mask_host: vec![0u32; nwords], mask_active: false, on_after, swap_on, steps: 0, post: None, short, used: None });
                     }
                 }
                 gm.lend = Some(Lend { items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, adapt_saved: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
@@ -2109,6 +2125,9 @@ impl<'m> GpuModel<'m> {
     /// LUMA_G1_LEND: drop GPU1's lent tail and restore `g1p` before a prefill pass.
     fn g1_unpark(&mut self) -> Result<()> {
         let (Some(g1l), Some(g1), Some(e1)) = (self.g1_lend.as_mut(), self.g1.as_ref(), self.exp1.as_mut()) else { return Ok(()) };
+        if let Some(i) = g1l.used.take() {
+            g1l.short[i].0 = self.g1p.take();
+        }
         if self.g1p.is_some() {
             return Ok(());
         }
@@ -2121,6 +2140,39 @@ impl<'m> GpuModel<'m> {
         e1.tail_end(g1, &g1l.bg)?;
         self.g1p = g1l.parked.take();
         self.g.bind();
+        Ok(())
+    }
+
+    /// GPU1's buffers for a prompt of `n` tokens that keeps GPU0's tail on: the short ones, GPU1's tail on but for its experts
+    /// there; else `g1_unpark`
+    fn g1_keep(&mut self, n: usize) -> Result<()> {
+        let (Some(g1l), Some(g1), Some(e1), Some(ld)) = (self.g1_lend.as_mut(), self.g1.as_ref(), self.exp1.as_mut(), self.lend.as_ref()) else { return Ok(()) };
+        let fit = g1l.short.iter().position(|(p, _)| p.as_ref().is_some_and(|p| p.batch >= n));
+        let (Some(i), None, Some((start, bytes))) = (fit.filter(|_| e1.tail_info().is_some_and(|t| t.2)), self.g1p.as_ref(), e1.tail_span()) else { return self.g1_unpark() };
+        let at = g1l.short[i].1;
+        if at <= start {
+            return self.g1_unpark();
+        }
+        g1.sync_all()?;
+        let ne = self.m.cfg.n_experts;
+        // a re-pick in flight: finished first
+        if e1.tail_swapping() {
+            e1.tail_feed(g1, &g1l.bg, usize::MAX)?;
+            g1.sync_bg(&g1l.bg)?;
+            if let Some((entering, _)) = e1.tail_swap_poll(g1)? {
+                self.g.bind();
+                g1l.patch_mask(&self.g, ne, &entering, &[], &ld.flag)?;
+            }
+        }
+        g1l.post = None;
+        let (gone, _) = e1.tail_evict(g1, &g1l.bg, at, (start + bytes as u64).max(at))?;
+        self.g.bind();
+        g1l.patch_mask(&self.g, ne, &[], &gone, &ld.flag)?;
+        self.g1p = g1l.short[i].0.take();
+        g1l.used = Some(i);
+        if std::env::var_os("LUMA_VRAM_LOG").is_some() {
+            eprintln!("g1 lend: {n}-token prompt keeps the tail, {} of {} experts left", gone.len(), gone.len() + e1.tail_items().len());
+        }
         Ok(())
     }
 
@@ -2331,12 +2383,11 @@ impl<'m> GpuModel<'m> {
 
     /// LUMA_LEND_KEEP=N: the prefill buffers for a prompt of `n` new tokens. Up to N tokens, with no image
     /// and the tail on, they are sized to the prompt and to the context it reaches, and carved from the end of the tail's
-    /// buffer: only the tail experts there leave, the rest stay on the GPU through the prefill (which uses them in place)
-    /// and the decode after it. Otherwise (and on the first prompt) `take_pb`: the whole tail is dropped, and uploaded again
+    /// buffer (GPU1's likewise, `g1_keep`): only the tail experts there leave, the rest stay on the GPU through the prefill
+    /// (which uses them in place) and the decode after it. Otherwise (and on the first prompt) `take_pb`: the whole tail is dropped, and uploaded again
     /// (5.3 GB, ~0.55 s of DMA from the DRAM the CPU experts read) beside the turn's first LUMA_LEND_ON (16) decode steps. A
     /// prompt of at most `pb.tmax` rows runs as one chunk and one pass either way.
     pub fn take_pb_for(&mut self, n: usize) -> Result<PrefillBufs> {
-        self.g1_unpark()?;
         let on = self.exp0.as_ref().and_then(|e| e.tail_info()).is_some_and(|i| i.2);
         let want = self.lend.as_ref().is_some_and(|l| l.keep_max > 0 && n <= l.keep_max && l.kept.is_none());
         if !(want && on && self.images.is_empty() && self.pb_slab.is_some() && self.pb.is_none() && n > 0) {
@@ -2376,6 +2427,7 @@ impl<'m> GpuModel<'m> {
         ld.flag.on.store(true, std::sync::atomic::Ordering::SeqCst);
         let region = (lo, (hi - lo) as usize);
         let pb = self.g.with_carve(region.0, region.1, || PrefillBufs::new(&self.g, self.m, tmax, ctx, false))?;
+        self.g1_keep(n)?;
         let ld = self.lend.as_mut().expect("lend");
         ld.kept = Some(region);
         if log {
@@ -2396,11 +2448,17 @@ impl<'m> GpuModel<'m> {
         // LUMA_LEND_KEEP: a short prompt done: its buffers' region back to the tail, which is picked again
         // (from the picks and the prompt's tokens) incrementally, into that region and the leaving experts'
         let mut g0_placed_now: Vec<(usize, usize)> = vec![];
+        // (GPU1's short buffers go back likewise, its tail picked again after GPU0's)
+        let mut g1_do_swap = false;
+        if let Some(g1l) = self.g1_lend.as_mut() && let Some(i) = g1l.used.take() {
+            g1l.short[i].0 = self.g1p.take();
+            g1_do_swap = true;
+        }
         if let Some(region) = ld.kept.take() {
             self.g.sync_all()?;
             self.pb = None;
             let a = self.arena.expect("arena");
-            let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[region], None, true)?;
+            let (leaving, placed, n_in) = swap_repick(ld, e0, &self.g, self.m, a, &[region], None, !g1_do_swap)?;
             g0_placed_now = placed;
             ld.post = Some(0);
             ld.on_steps = 0;
@@ -2432,7 +2490,6 @@ impl<'m> GpuModel<'m> {
             }
         }
         // LUMA_LEND_RESELECT: the tail on for N steps: dropped here and picked again below
-        let mut g1_do_swap = false;
         if ld.reselect > 0 && self.pb_slab.is_some() && e0.tail_info().is_some_and(|i| i.2) && !e0.tail_swapping() {
             ld.on_steps += 1;
             if ld.on_steps > ld.cur_reselect {

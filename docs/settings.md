@@ -278,6 +278,7 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | `LUMA_LEND_HYST` | `1.0` | Score multiplier for experts already resident in the lent tail during adaptive re-picks to reduce churn |
 | `LUMA_KV_ELASTIC` | off | *Experimental.* `1`: back slot-0 compressed KV and indexer key buffers with CUDA virtual-memory granules lent to the prefill/tail slab when unused, preserving full `--max-ctx` |
 | `LUMA_G1_LEND` | off | *Experimental.* `1`: carve GPU1's prefill buffers from a slab and lend them to GPU1 experts between prompts (adaptive with `LUMA_LEND_ADAPT`, `static` for fixed placement) |
+| `LUMA_G1_KEEP` | on | A prompt that keeps GPU0's tail on (`LUMA_LEND_KEEP`) keeps GPU1's too, its buffers at the end of GPU1's slab; `0`: GPU1's whole tail leaves for every prompt |
 | `LUMA_LEND_KEEP` | `0` | `N` (at most `--chunk`): a prompt of at most N new tokens and no image keeps the tail on, taking its prefill buffers from the end of the tail's region only. `0` = off |
 
 #### Deferral, GPU lane

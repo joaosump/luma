@@ -870,6 +870,11 @@ impl GpuExperts {
         self.slots.contains_key(&(l, e))
     }
 
+    /// `has`, or in the active tail
+    pub fn has_live(&self, l: usize, e: usize) -> bool {
+        self.has(l, e) || self.tail.as_ref().is_some_and(|t| t.active && t.slots.contains_key(&(l, e)))
+    }
+
     /// [qwen4exp] the slots in the last `bytes` of the store's buffer (the store is filled in rank order, so these are
     /// its coldest experts): (start of the first such slot, bytes from there to the buffer's end, their (layer, expert)
     /// pairs ascending). The batched prefill borrows that VRAM for a long prompt and refills the slots after.

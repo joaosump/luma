@@ -183,6 +183,7 @@ pub struct Streams {
 unsafe impl Send for Streams {}
 
 /// A low-priority stream for background uploads (`Gpu::bg_stream`); lives as long as the process' context
+#[derive(Clone)]
 pub struct BgStream(cu::CUstream);
 
 unsafe impl Send for BgStream {}

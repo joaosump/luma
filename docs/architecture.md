@@ -146,7 +146,8 @@ the expert budget.
   switched in at `LUMA_LEND_ON`'s step after the re-pick (the upload waited for if not done), as after a short prompt,
   so the outputs do not depend on how fast the upload went.
 - `LUMA_LEND_KEEP=N` (default 0 = off, at most the prefill chunk): a prompt of at most N new tokens (no image) keeps
-  the tail on, taking its prefill buffers from the end of the tail's region only.
+  the tail on, taking its prefill buffers, sized to its rows and context, from the end of the tail's region only (on
+  GPU1 too, `LUMA_G1_KEEP`).
 
 Measured on one RTX 3090 with the dsx-t16 model (decode tok/s; KL / top-1 on the decode path):
 
