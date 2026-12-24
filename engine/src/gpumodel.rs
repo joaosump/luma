@@ -1539,10 +1539,10 @@ impl<'m> GpuModel<'m> {
         // GPU0's base expert store, placed after it), so the tail holds more experts between prompts
         let lend_slab = std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && std::env::var("LUMA_LEND_SLAB").map_or(true, |v| v != "0");
         let pb_vram = if lend_slab {
-            PrefillBufs::extent(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?
+            PrefillBufs::extent(&gm.g, m, pl.prefill_chunk, max_ctx, false)?
         } else {
             let free_pre = gm.g.mem_info()?.0;
-            gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?);
+            gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, false)?);
             free_pre.saturating_sub(gm.g.mem_info()?.0)
         };
         if lend_slab {
@@ -1562,7 +1562,7 @@ impl<'m> GpuModel<'m> {
                 }
                 let slab_bytes = pb_vm.mapped() * gran;
                 let pb = gm.g.with_carve(pb_vm.ptr, pb_base_bytes, || {
-                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?;
+                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, false)?;
                     p.slab_end = gm.g.alloc(1).map(|b| b.ptr).unwrap_or(pb_vm.ptr + pb_base_bytes as u64);
                     Ok(p)
                 })?;
@@ -1574,7 +1574,7 @@ impl<'m> GpuModel<'m> {
             } else {
                 let slab = gm.g.alloc(pb_vram + extra)?;
                 gm.pb = Some(gm.g.with_carve(slab.ptr, slab.bytes, || {
-                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, max_ctx, false)?;
+                    let mut p = PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, false)?;
                     p.slab_end = gm.g.alloc(1).map(|b| b.ptr).unwrap_or(slab.ptr + slab.bytes as u64);
                     Ok(p)
                 })?);
@@ -2171,7 +2171,7 @@ impl<'m> GpuModel<'m> {
         }
         let pb = match ld.parked.take() {
             Some(pb) => pb,
-            None => PrefillBufs::new(&self.g, self.m, ld.tmax, self.max_ctx, self.max_ctx, false)?,
+            None => PrefillBufs::new(&self.g, self.m, ld.tmax, self.max_ctx, false)?,
         };
         if std::env::var_os("LUMA_VRAM_LOG").is_some() {
             let (free, _) = self.g.mem_info()?;
@@ -2180,13 +2180,6 @@ impl<'m> GpuModel<'m> {
         Ok(pb)
     }
 
-    /// LUMA_LEND_KEEP=N: the prefill buffers for a prompt of `n` new tokens. Up to N tokens, with no image
-    /// and the tail on, they are sized to the prompt (at least 1,024 rows, so the staging ring keeps its slots) and to the
-    /// context it reaches, and carved from the end of the tail's buffer: only the tail experts there leave, the rest stay
-    /// on the GPU through the prefill (which uses them in place) and the decode after it. Otherwise (and on the first
-    /// prompt) `take_pb`: the whole tail is dropped, and uploaded again (5.3 GB, ~0.55 s of DMA from the DRAM the CPU
-    /// experts read) beside the turn's first LUMA_LEND_ON (16) decode steps. A prompt of at most `pb.tmax` rows runs as
-    /// one chunk and one pass either way.
     /// LUMA_KV_ELASTIC: ensure all compressed KV and indexer buffers have physical granules mapped through `need_pos`.
     /// When growth is needed, evicts top lent-tail experts cleanly, unmaps top granules from `pb_vm`, maps them into
     /// the KV `VmRange`s, and zero-initializes them. Fast path (no growth) is a single integer comparison.
@@ -2336,6 +2329,12 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
+    /// LUMA_LEND_KEEP=N: the prefill buffers for a prompt of `n` new tokens. Up to N tokens, with no image
+    /// and the tail on, they are sized to the prompt and to the context it reaches, and carved from the end of the tail's
+    /// buffer: only the tail experts there leave, the rest stay on the GPU through the prefill (which uses them in place)
+    /// and the decode after it. Otherwise (and on the first prompt) `take_pb`: the whole tail is dropped, and uploaded again
+    /// (5.3 GB, ~0.55 s of DMA from the DRAM the CPU experts read) beside the turn's first LUMA_LEND_ON (16) decode steps. A
+    /// prompt of at most `pb.tmax` rows runs as one chunk and one pass either way.
     pub fn take_pb_for(&mut self, n: usize) -> Result<PrefillBufs> {
         self.g1_unpark()?;
         let on = self.exp0.as_ref().and_then(|e| e.tail_info()).is_some_and(|i| i.2);
@@ -2348,8 +2347,8 @@ impl<'m> GpuModel<'m> {
         let t = std::time::Instant::now();
         let log = std::env::var_os("LUMA_VRAM_LOG").is_some();
         self.g.sync_all()?;
-        let (tmax, ctx) = (n.next_power_of_two().max(1024), (self.pos + n).next_multiple_of(1 << 16).min(self.max_ctx));
-        let need = PrefillBufs::extent(&self.g, self.m, tmax, self.max_ctx, ctx, false)?;
+        let (tmax, ctx) = (n.next_multiple_of(256).max(512), (self.pos + n).next_multiple_of(1 << 13).min(self.max_ctx));
+        let need = PrefillBufs::extent(&self.g, self.m, tmax, ctx, false)?;
         let (Some(ld), Some(e0)) = (self.lend.as_mut(), self.exp0.as_mut()) else { unreachable!("checked above") };
         // a re-pick in flight: finished first
         if e0.tail_swapping() {
@@ -2376,7 +2375,7 @@ impl<'m> GpuModel<'m> {
         }
         ld.flag.on.store(true, std::sync::atomic::Ordering::SeqCst);
         let region = (lo, (hi - lo) as usize);
-        let pb = self.g.with_carve(region.0, region.1, || PrefillBufs::new(&self.g, self.m, tmax, self.max_ctx, ctx, false))?;
+        let pb = self.g.with_carve(region.0, region.1, || PrefillBufs::new(&self.g, self.m, tmax, ctx, false))?;
         let ld = self.lend.as_mut().expect("lend");
         ld.kept = Some(region);
         if log {

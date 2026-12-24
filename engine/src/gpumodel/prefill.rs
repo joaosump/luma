@@ -268,23 +268,24 @@ pub(super) fn extent<T>(g: &Gpu, new: impl FnOnce() -> Result<T>) -> Result<usiz
 
 impl PrefillBufs {
     /// `extent` of the buffers `new` makes
-    pub(super) fn extent(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, score_ctx: usize, narrow: bool) -> Result<usize> {
-        extent(g, || PrefillBufs::new(g, m, tmax, max_ctx, score_ctx, narrow))
+    pub(super) fn extent(g: &Gpu, m: &Model, tmax: usize, score_ctx: usize, narrow: bool) -> Result<usize> {
+        extent(g, || PrefillBufs::new(g, m, tmax, score_ctx, narrow))
     }
 
-    /// `score_ctx`: the positions the indexer's score rows and top-k scratch hold (max_ctx, or for
-    /// LUMA_LEND_KEEP's short-prompt buffers the context the prompt reaches)
-    pub fn new(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, score_ctx: usize, narrow: bool) -> Result<PrefillBufs> {
+    /// `score_ctx`: the positions the indexer's score rows, candidate masks and top-k scratch hold (the whole context, or
+    /// what the prompt reaches)
+    pub fn new(g: &Gpu, m: &Model, tmax: usize, score_ctx: usize, narrow: bool) -> Result<PrefillBufs> {
         let c = &m.cfg;
         let tmax = tmax.max(1);
         let sub = std::env::var("LUMA_PREFILL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).clamp(1, tmax);
         let f = |n: usize| g.alloc(n * 4);
         let hq = c.n_heads * c.head_dim;
         let max_in = hq.max(c.hc * c.dim).max(6144);
-        let max_w = (32768 * 1280).max(c.dim * 8192).max(25600 * 6144).max(c.n_experts * c.dim);
+        // the widest dense matrix; where a chunk is one pass the Engram projection's rows go in groups that fit
+        let max_w = (32768 * 1280).max(c.dim * 8192).max(c.n_experts * c.dim).max(if tmax > sub { 25600 * 6144 } else { 0 });
         anyhow::ensure!(c.idx_heads == 32 && c.idx_dim == 128, "indexer_score_i8 is built for 32 heads x 128");
         anyhow::ensure!(3 * c.inter * c.dim <= max_w && c.top_k <= 8, "prefill buffers: unexpected expert shape");
-        let nb = if narrow { score_ctx } else { max_ctx } / c.cand_block + 1;
+        let nb = score_ctx / c.cand_block + 1;
         let qrows = if narrow { SUB_SIZED } else { SUB };
         let e = if narrow { 2 } else { 4 };
         anyhow::ensure!((!prefill_i8() && pf_m1_i8() == 0) || sub % 4 == 0, "LUMA_PREFILL_I8 / LUMA_PF_M1_I8 need LUMA_PREFILL_SUB % 4 == 0 (int8 GEMM rows)");
@@ -2886,8 +2887,29 @@ impl GpuModel<'_> {
         let run_pass = |s: &Self, s0: usize, ns: usize| -> Result<()> {
             let l = &s.layers[li];
             let kvw = l.engram_kv.as_ref().unwrap();
+            let fit = pb.w16.bytes / (kvw.cols * 2);
             if eng_cached {
                 s.gemm_w16(pb, kvw, 0, pb.w16.ptr, pb.o.ptr, kvw.cols, pb.tmp.ptr, kvw.rows, ns)?;
+            } else if fit < kvw.rows && kvw.m1.is_none() {
+                // the matrix's rows in groups (not `gemm_group`: its scratch is tmp, which their output fills)
+                let (step, nx) = (fit / 1024 * 1024, ns * kvw.cols);
+                let mut xin = pb.o.ptr;
+                if kvw.act_fp8 {
+                    s.g.launch(s.k["fake_fp8_copy"], ((nx as u32 / 32).div_ceil(8), 1, 1), 256, 0, &[Arg::P(xin), Arg::P(pb.q.ptr), Arg::I(nx as i32)])?;
+                    xin = pb.q.ptr;
+                }
+                if !use_i8 {
+                    s.g.launch(s.k["to_f16"], ((nx as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xin), Arg::P(pb.act16.ptr), Arg::I(nx as i32)])?;
+                }
+                for r0 in (0..kvw.rows).step_by(step) {
+                    let (nr, y) = (step.min(kvw.rows - r0), pb.tmp.ptr + (r0 * 4) as u64);
+                    if use_i8 {
+                        s.gemm8(pb, I8_ENG, kvw, r0, nr, kvw.cols, pb.o.ptr, kvw.cols, y, kvw.rows, ns)?;
+                        continue;
+                    }
+                    s.dequant_rows_f16(kvw, r0, nr, pb.w16.ptr)?;
+                    s.g.gemm_f16(pb.act16.ptr, pb.w16.ptr, y, ns, kvw.cols, nr, kvw.rows)?;
+                }
             } else {
                 s.gemm8(pb, I8_ENG, kvw, 0, kvw.rows, kvw.cols, pb.o.ptr, kvw.cols, pb.tmp.ptr, kvw.rows, ns)?;
             }
@@ -3280,14 +3302,21 @@ impl GpuModel<'_> {
         }
     }
 
+    /// rows r0..r0 + rows of a dense matrix that is not EXL3, as f16 [rows][cols] at `out`
+    fn dequant_rows_f16(&self, w: &DMat, r0: usize, rows: usize, out: u64) -> Result<()> {
+        if let Some((hi, sc, d)) = w.q6.as_ref() {
+            let kk = w.cols;
+            return self.g.launch(self.k["dequant_q6p_f16"], ((kk as u32).div_ceil(256), rows as u32, 1), 256, 0, &[Arg::P(w.buf.ptr + (r0 * kk / 2) as u64), Arg::P(hi.ptr + (r0 * kk / 4) as u64), Arg::P(sc.ptr + (r0 * kk / 16) as u64), Arg::P(d.ptr + (r0 * kk / 256 * 2) as u64), Arg::P(out), Arg::I(rows as i32), Arg::I(kk as i32)]);
+        }
+        let (wp, sp, id) = w.ptrs(r0);
+        self.dequant16(id, wp, sp, out, rows, w.cols)
+    }
+
     /// q6-plane weights: rows [r0, r0 + rows) dequantized to f16, x packed from stride ldx, y with stride ldy
     #[allow(clippy::too_many_arguments)]
     fn gemm_q6(&self, pb: &PrefillBufs, w: &DMat, r0: usize, rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, n: usize) -> Result<()> {
-        let g = &self.g;
-        let (hi, sc, d) = w.q6.as_ref().unwrap();
-        let kk = w.cols;
-        g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
-        g.launch(self.k["dequant_q6p_f16"], ((kk as u32).div_ceil(256), rows as u32, 1), 256, 0, &[Arg::P(w.buf.ptr + (r0 * kk / 2) as u64), Arg::P(hi.ptr + (r0 * kk / 4) as u64), Arg::P(sc.ptr + (r0 * kk / 16) as u64), Arg::P(d.ptr + (r0 * kk / 256 * 2) as u64), Arg::P(pb.w16.ptr), Arg::I(rows as i32), Arg::I(kk as i32)])?;
+        self.g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
+        self.dequant_rows_f16(w, r0, rows, pb.w16.ptr)?;
         self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, pb.w16.ptr, y, n, k, rows, ldy)
     }
 
@@ -3301,11 +3330,9 @@ impl GpuModel<'_> {
         if w.q6.is_some() {
             return self.gemm_q6(pb, w, r0, rows, k, x, ldx, y, ldy, n);
         }
-        let g = &self.g;
         // pack x columns into act16 [n][k]
-        g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
-        let (wp, sp, id) = w.ptrs(r0);
-        self.dequant16(id, wp, sp, pb.w16.ptr, rows, k)?;
+        self.g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
+        self.dequant_rows_f16(w, r0, rows, pb.w16.ptr)?;
         self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, pb.w16.ptr, y, n, k, rows, ldy)
     }
 

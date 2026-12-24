@@ -96,7 +96,7 @@ impl GpuModel<'_> {
             let need = match self.chunk_bytes.get(&(t, ctx, narrow)) {
                 Some(&b) => b,
                 None => {
-                    let b = PrefillBufs::extent(&self.g, self.m, t, self.max_ctx, ctx, narrow)?;
+                    let b = PrefillBufs::extent(&self.g, self.m, t, ctx, narrow)?;
                     self.chunk_bytes.insert((t, ctx, narrow), b);
                     b
                 }
@@ -159,7 +159,7 @@ impl GpuModel<'_> {
         let (slab_ptr, slab_bytes) = self.pb_slab.as_ref().map(|s| (s.ptr, s.bytes)).expect("chunks_vary");
         let (ctx, narrow) = (self.score_ctx(pos), self.chunk_narrow());
         let pb = self.g.with_carve(slab_ptr, slab_bytes, || {
-            let mut p = PrefillBufs::new(&self.g, self.m, rows, self.max_ctx, ctx, narrow)?;
+            let mut p = PrefillBufs::new(&self.g, self.m, rows, ctx, narrow)?;
             p.slab_end = self.g.alloc(1).map(|b| b.ptr).unwrap_or(slab_ptr + slab_bytes as u64);
             Ok(p)
         })?;
