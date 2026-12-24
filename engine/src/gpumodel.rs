@@ -4499,6 +4499,12 @@ impl<'m> GpuModel<'m> {
         self.ds.is_some()
     }
 
+    /// LUMA_DSPARK: the conversation whose words the draft model should know (`Dspark::words`)
+    pub fn draft_words(&mut self, text: &[u32]) -> Result<()> {
+        self.g.bind();
+        self.ds.as_mut().map_or(Ok(()), |n| n.words(&self.g, text))
+    }
+
     /// LUMA_DSPARK: guesses at the tokens after `next`, the one picked last (`Dspark::draft`)
     pub fn guess(&mut self, next: u32) -> Result<Option<[dspark::Guess; dspark::GUESSES]>> {
         let (m, pos) = (self.m, self.pos);

@@ -131,6 +131,10 @@ Every matrix has a power-of-two scale per 32 inputs, chosen for the least square
   exponent, less 64, in bits 0-5. 64 values are four 32-bit words; nibble `i` of word `w` holds value `8 w + i` of the first
   32 in bits 0 (the larger magnitude) and 3 (negative), and that of the second 32 in bits 1 and 2.
 
+`words.safetensors` beside it holds the rows of `head` and `markov_head` for every token and, in `order`, all tokens by how often
+text has them. With it the words of each conversation replace the least frequent ones in `ids` while it is served; its rows are
+read from the file as needed. Without it the tokens in `ids` stay.
+
 `Z.qkv` is `wq_a` above `wkv`, `ctx_kv` the three stages' `wkv`, `head` and `markov_head` the rows of the tokens in `ids`;
 `config.json`'s `experts` lists the experts of each stage in the order of `Z.gu` and `Z.dn`. Routers are whole (BF16).
 

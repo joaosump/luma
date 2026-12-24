@@ -1015,6 +1015,9 @@ impl Engine for Real {
             // up to the first draft the pick differs from: the reply is the one steps give.
             if let Some(d) = self.drafter.as_mut() {
                 d.sync(prompt);
+                if let Err(e) = self.gm.draft_words(prompt) {
+                    return self.failed(e);
+                }
             }
             let post = if use_sample_full {
                 RowPost::Sample { inv_t }

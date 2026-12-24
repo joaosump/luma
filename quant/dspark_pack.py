@@ -4,9 +4,11 @@
   dspark_pack.py CHECKPOINT OUT --tokens COUNTS [--vocab N] [--counts FILE --experts A,B,C]
 
 CHECKPOINT  a directory with the shards that hold mtp.* and the output head (head.weight); the others are not needed
-OUT         the directory to write: drafter.safetensors, config.json
+OUT         the directory to write: drafter.safetensors, words.safetensors, config.json
 --tokens    which tokens to be able to draft: a text file of token ids, separated by white space, in any text like
-            what will be generated; the N (--vocab, default 32768) most frequent are kept, then the lowest ids
+            what will be generated; the N (--vocab, default 32768) most frequent are kept, then the lowest ids. While
+            serving, words of the conversation replace the least frequent of them, from words.safetensors (every token's
+            rows; read from the file as needed)
 --counts    which experts to keep: the file LUMA_DSPARK_COUNTS wrote while a pack with every expert ran
 --experts   how many of each stage's 128, most picked first (default: all, 4.3 GB of VRAM; 32,20,12 take 1.1 GB)
 
@@ -201,11 +203,15 @@ def main():
     out["markov_embed"] = st.bf16(last + "markov_head.embed.weight")
     head = st.bf16("head.weight")
     ids = np.array(open(a.tokens).read().split(), np.int64)
-    ids = np.sort(np.argsort(-np.bincount(ids, minlength=len(head)), kind="stable")[: a.vocab])
-    put("head", (head[ids].astype(np.uint32) << 16).view(np.float32))
-    out["markov_head"] = st.bf16(last + "markov_head.head.weight")[ids]
+    order = np.argsort(-np.bincount(ids, minlength=len(head)), kind="stable")
+    ids = np.sort(order[: a.vocab])
+    q, s = by_rows(lambda w: mxfp4((w.astype(np.uint32) << 16).view(np.float32)), head)
+    words = {"order": order.astype(np.int32), "head.q": q, "head.s": s, "markov_head": st.bf16(last + "markov_head.head.weight")}
+    for n in ("head.q", "head.s", "markov_head"):
+        out[n] = words[n][ids]
     out["ids"] = ids.astype(np.int32)
     os.makedirs(a.out, exist_ok=True)
+    save(Path(a.out) / "words.safetensors", words)
     n = save(Path(a.out) / "drafter.safetensors", out)
     inter = out["0.sh_dn.q"].shape[1] * 2
     cfg = dict(format="dspark-1", dim=int(head.shape[1]), inter=inter, target_layers=[37, 38, 39], noise=NOISE, route_scale=1.5, swiglu_limit=10.0, vocab=a.vocab, experts=kept)

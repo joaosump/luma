@@ -25,6 +25,16 @@ const COUNT_EVERY: usize = 512;
 /// ids a block of ds_pick_blocks looks at
 const PICKS: usize = 64;
 
+/// `words.safetensors` beside the pack: every token's rows of `head` and `markov_head`. With it the draft vocabulary follows the
+/// conversation (`Dspark::words`).
+struct Words {
+    st: crate::safetensors::SafeTensors,
+    /// all tokens, the most frequent in text first
+    order: Vec<u32>,
+    /// the token of each row of the draft vocabulary
+    rows: Vec<u32>,
+}
+
 /// MXFP4 or 2-bit words and block scales (kernels/sm120a.cu)
 struct W {
     q: Buf,
@@ -80,6 +90,7 @@ pub(super) struct Dspark {
     ids: Buf,
     /// every token's row of `markov`, bf16
     markov_host: Vec<u16>,
+    words: Option<Words>,
     /// [stage][RING][HD] bf16, positions `base` to below `next`
     rings: Buf,
     base: usize,
@@ -201,6 +212,19 @@ impl Dspark {
         let ids: Vec<u8> = st.bytes(st.get("ids")?).to_vec();
         let mut markov: Vec<u16> = ids.chunks_exact(4).flat_map(|b| { let t = u32::from_le_bytes(b.try_into().unwrap()) as usize; markov_host[t * RANK..(t + 1) * RANK].iter().copied() }).collect();
         markov.resize((v + 1) * RANK, 0);
+        let path = dir.join("words.safetensors");
+        let words = if path.exists() {
+            let all = crate::safetensors::SafeTensors::open_file(&path)?;
+            for (n, row) in [("head.q", d / 2), ("head.s", d / 32), ("markov_head", RANK * 2), ("order", 4)] {
+                anyhow::ensure!(all.get(n).map(|t| all.bytes(t).len()).is_ok_and(|b| b == c.vocab * row), "DSpark: words.safetensors: {n} is not {} rows of {row} bytes", c.vocab);
+            }
+            let u = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect() };
+            let order = u(all.bytes(all.get("order")?));
+            anyhow::ensure!(order.iter().all(|&t| (t as usize) < c.vocab), "DSpark: words.safetensors: `order` has tokens beyond the vocabulary");
+            Some(Words { st: all, order, rows: u(&ids) })
+        } else {
+            None
+        };
         // rows of the input: the newest token's embedding, then the noise token's
         let mut x0 = vec![0f32; ROWS * d];
         embed(n("noise")?, &mut x0[..d]);
@@ -233,6 +257,7 @@ impl Dspark {
             markov: g.upload(&markov)?,
             ids: g.upload(&ids)?,
             markov_host,
+            words,
             rings: g.alloc_zeroed(z * RING * HD * 2)?,
             base: 0,
             next: 0,
@@ -288,6 +313,23 @@ impl Dspark {
             return Ok(());
         }
         g.launch(self.k[name], grid, block, smem, args)
+    }
+
+    /// The tokens it can guess become those of `text` and, for the rows left, the most frequent ones
+    pub(super) fn words(&mut self, g: &Gpu, text: &[u32]) -> Result<()> {
+        let Some(w) = &mut self.words else { return Ok(()) };
+        let row = |n: &str, t: u32, bytes: usize| -> Result<&[u8]> { Ok(&w.st.bytes(w.st.get(n)?)[t as usize * bytes..(t as usize + 1) * bytes]) };
+        let (q, s, m) = (self.d / 2, self.d / 32, RANK * 2);
+        let swaps = crate::dspark::vocabulary_swaps(&w.rows, &w.order, text);
+        for &(r, t) in &swaps {
+            g.htod(self.head.q.ptr + (r * q) as u64, row("head.q", t, q)?)?;
+            g.htod(self.head.s.ptr + (r * s) as u64, row("head.s", t, s)?)?;
+            g.htod(self.markov_head.ptr + (r * m) as u64, row("markov_head", t, m)?)?;
+            g.htod(self.markov.ptr + (r * m) as u64, &self.markov_host[t as usize * RANK..(t as usize + 1) * RANK])?;
+            g.htod(self.ids.ptr + (r * 4) as u64, &[t])?;
+        }
+        swaps.iter().for_each(|&(r, t)| w.rows[r] = t);
+        g.sync()
     }
 
     /// bytes a row of features takes
@@ -511,6 +553,17 @@ mod tests {
         let used = g.mem_info().unwrap().0;
         let mut n = Dspark::load(&g, &c, &dir, |_, x| x.copy_from_slice(&noise)).unwrap().expect("compute capability 12.0");
         println!("{} MB of VRAM", (used - g.mem_info().unwrap().0) / 1_000_000);
+        if n.words.is_some() {
+            // other words in and out again: the rows are the pack's
+            let bytes = |n: &Dspark| [&n.head.q, &n.head.s, &n.markov_head, &n.markov, &n.ids].map(|b| g.download::<u8>(b.ptr, b.bytes).unwrap());
+            let (pack, rare) = (bytes(&n), n.words.as_ref().unwrap().order[n.v..n.v + 3000].to_vec());
+            let t0 = std::time::Instant::now();
+            n.words(&g, &rare).unwrap();
+            println!("3000 words replaced: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+            assert!(rare.iter().all(|t| n.words.as_ref().unwrap().rows.contains(t)) && bytes(&n)[0] != pack[0]);
+            n.words(&g, &[]).unwrap();
+            assert!(bytes(&n) == pack, "the pack's rows did not come back");
+        }
         let (feats, tok, embed, ids, p) = (bf("feats"), u("tok"), f("embed"), u("ids3"), f("p3"));
         let (first, w, d) = (172, n.row() / 4, c.dim);
         // rows 172 .. 300 as a prompt's end, then one by one

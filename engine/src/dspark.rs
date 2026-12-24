@@ -285,3 +285,42 @@ impl Dspark {
         y
     }
 }
+
+/// A draft vocabulary that follows the conversation: its rows hold the tokens `rows`; [(row, token)] to replace so that they hold
+/// `text`'s (the latest, where it has more than there are rows) and otherwise the first of `order`, which lists every token.
+pub fn vocabulary_swaps(rows: &[u32], order: &[u32], text: &[u32]) -> Vec<(usize, u32)> {
+    let (mut want, mut left) = (vec![false; order.len()], rows.len());
+    for &t in text.iter().rev().chain(order) {
+        if left == 0 {
+            break;
+        }
+        if let Some(w) = want.get_mut(t as usize).filter(|w| !**w) {
+            *w = true;
+            left -= 1;
+        }
+    }
+    let free: Vec<usize> = (0..rows.len()).filter(|&r| !std::mem::take(&mut want[rows[r] as usize])).collect();
+    free.into_iter().zip((0..order.len() as u32).filter(|&t| want[t as usize])).collect()
+}
+
+#[cfg(test)]
+mod tests {    #[test]
+    fn vocabulary_follows_the_text() {
+        let order = [5, 1, 7, 0, 3, 2, 6, 4];
+        let mut rows = vec![0, 1, 5, 7];
+        let mut take = |text: &[u32]| {
+            super::vocabulary_swaps(&rows, &order, text).into_iter().for_each(|(r, t)| rows[r] = t);
+            rows.clone()
+        };
+        // the rarest rows go, those the text needs stay (a token beyond the vocabulary is none)
+        assert_eq!(take(&[4, 0, 4, 900]), [0, 1, 5, 4]);
+        // the next text's words replace the last one's, nothing else moves
+        assert_eq!(take(&[6]), [6, 1, 5, 7]);
+        // more words than rows: the latest
+        assert_eq!(take(&[1, 2, 3, 4, 6, 2]), [6, 2, 3, 4]);
+        // and back
+        let mut end = take(&[]);
+        end.sort();
+        assert_eq!(end, [0, 1, 5, 7]);
+    }
+}

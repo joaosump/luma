@@ -234,7 +234,8 @@ conversation.
 
 - **Only guesses.** The passes above check them, so replies stay the ones single steps give, whatever the draft model
   computes. It can therefore be cut down freely: a pack keeps the experts and the tokens that matter most, its experts at 2
-  bits, the rest at 4 ([formats](formats.md#dspark-draft-model)).
+  bits, the rest at 4 ([formats](formats.md#dspark-draft-model)). The tokens it can guess follow the conversation: at each
+  request, words of the prompt it does not know replace the least frequent of those it does.
 - **Tensor cores on both sides.** Activations are cut into two MXFP4 columns, the values and what the first cut leaves of
   them, and multiplied on the FP4 tensor cores of compute capability 12.0; the 2-bit weights are expanded to MXFP4 in
   registers. A call takes 0.7 ms on an RTX 5090.
