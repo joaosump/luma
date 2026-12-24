@@ -4,6 +4,8 @@
 //! Each drafted place is judged on its own: by how long the match behind it is, and by how many of the earlier places the
 //! text matched agree on it. How often such drafts turned out right is learned as the replies go (`rates`), what a pass of
 //! T tokens costs next to a step is measured (`timed`), and the drafts sent are those that make the most tokens per time.
+//! A draft model's guesses at the same places are judged together with the copies (`SHARED`): a token both name is far surer than
+//! either makes it, one the other source contradicts less sure.
 //! Right or wrong, drafts change the speed alone: the caller compares them with the tokens it picks.
 
 /// most tokens of a pass
@@ -27,8 +29,17 @@ const COST: [f32; PASS_T + 1] = [0.0, 1.0, 1.48, 1.95, 2.43];
 
 /// A draft model's guesses count by their place and the probability it gave them
 const PROBS: [f32; 11] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.985];
+/// The chance of a place, in log-odds: a constant, by the log-odds of the copy's and the guess's own rates, what it is past the
+/// first place. Fitted by logistic regression of whether drafts were right.
+type Fit = [f32; 4];
+/// both sources name the token; they differ: the copy, the guess
+const SHARED: [Fit; 3] = [[1.1, 0.35, 0.95, -0.4], [-1.45, 0.85, -0.25, -0.1], [-0.6, -0.25, 0.8, -0.8]];
+/// one source alone, or behind a place where they differed: the copy, the guess
+const ALONE: [Fit; 2] = [[-0.1, 0.9, 0.0, 0.0], [-0.05, 0.0, 0.95, -0.2]];
 /// where asking the draft model has not paid lately, it is asked once in so many times all the same
 const PROBE: u32 = 16;
+/// a call may lose so many tokens by `worth` and is made all the same: what it teaches the rates is not counted there
+const LOSS: f32 = 0.04;
 
 /// what a draft's outcome counts for
 #[derive(Clone, Copy)]
@@ -49,14 +60,19 @@ pub struct Drafter {
     guesses: [[(f32, f32); PROBS.len() + 1]; PASS_T - 1],
     /// what asking the draft model costs, in steps
     asked: f32,
-    /// by the first copied token's chance (0: none, then tenths): the tokens asking gained beyond those its time was worth, the
-    /// times not asked
-    worth: [(f32, u32); 12],
-    /// tokens per step the plans have promised lately
+    /// The tokens asking gained beyond those its time was worth: by the rate of the first copied token (0: none, then tenths),
+    /// and what the conversation's last token adds to that. The times not asked.
+    worth: [f32; 11],
+    behind: Vec<f32>,
+    skipped: u32,
+    /// tokens per step made lately; tokens since the last `timed`, whether the draft model was asked for them
     pace: f32,
-    /// tokens per step of the drafts in `out`, their first one's chance
-    speed: f32,
-    first: f32,
+    got: usize,
+    called: bool,
+    /// the copied tokens, what their outcome counts for, their rates
+    copied: Vec<(u32, Key, f32)>,
+    /// what the copies alone promise beyond their time's worth
+    copies: f32,
     /// ms of a step (0: none yet); a pass's cost in steps by its tokens
     step: f32,
     cost: [f32; PASS_T + 1],
@@ -81,12 +97,23 @@ fn agreement(agree: usize, of: usize) -> usize {
     }
 }
 
+fn odds(p: f32) -> f32 {
+    let p = p.clamp(0.005, 0.995);
+    (p / (1.0 - p)).ln()
+}
+
+/// the chance `fit` gives a place, `later` than the first or not
+fn chance(fit: &Fit, copy: f32, guess: f32, later: bool) -> f32 {
+    let x = fit[0] + fit[1] * copy + fit[2] * guess + if later { fit[3] } else { 0.0 };
+    1.0 / (1.0 + (-x).exp())
+}
+
 impl Default for Drafter {
     fn default() -> Self {
         // (every rate begins as if a few such drafts had been seen)
         let rates = std::array::from_fn(|l| std::array::from_fn(|a| (4.0 * (RIGHT[l] * AGREE[a]).min(0.97), 4.0)));
         let guesses = std::array::from_fn(|_| std::array::from_fn(|b| (2.0 * (if b > 0 { PROBS[b - 1] } else { 0.0 } + PROBS.get(b).unwrap_or(&1.0)), 4.0)));
-        Drafter { toks: vec![], head: vec![0; BUCKETS], prev: vec![], rates, guesses, asked: 0.06, worth: [(0.05, 0); 12], pace: 1.15, speed: 1.0, first: 0.0, step: 0.0, cost: COST, open: Default::default(), out: vec![] }
+        Drafter { toks: vec![], head: vec![0; BUCKETS], prev: vec![], rates, guesses, asked: 0.06, worth: [0.05; 11], behind: vec![0.0; BUCKETS], skipped: 0, pace: 1.15, got: 0, called: false, copied: vec![], copies: 0.0, step: 0.0, cost: COST, open: Default::default(), out: vec![] }
     }
 }
 
@@ -102,6 +129,7 @@ impl Drafter {
         }
         self.open = Default::default();
         toks[same..].iter().for_each(|&t| self.push(t));
+        (self.got, self.called) = (0, false);
     }
 
     /// The conversation's next token; also how the last draft of it turned out
@@ -120,6 +148,7 @@ impl Drafter {
                 open.clear();
             }
         }
+        self.got += 1;
         self.toks.push(t);
         let i = self.toks.len() - 1;
         self.prev.push(std::mem::replace(&mut self.head[bucket(t)], i as u32 + 1));
@@ -127,12 +156,17 @@ impl Drafter {
 
     /// The tokens worth sending with the conversation's last one, for a pass of at most `most` tokens; empty: a step
     pub fn draft(&mut self, most: usize) -> &[u32] {
-        self.out.clear();
-        self.open.iter_mut().for_each(Vec::clear);
-        (self.speed, self.first) = (1.0 / self.cost[1], 0.0);
+        self.copy(most);
+        self.copies = self.plan(most, &[]);
+        &self.out
+    }
+
+    /// `copied`: what followed the conversation's last tokens where they came before
+    fn copy(&mut self, most: usize) {
+        self.copied.clear();
         let n = self.toks.len();
         if most < 2 || n <= MIN {
-            return &self.out;
+            return;
         }
         // the longest `PLACES` matches among up to `WALK` latest places the last tokens came before: (length, end)
         let last = n - 1;
@@ -166,7 +200,6 @@ impl Drafter {
             at = &mut at[..n];
         }
         // per place: what followed the longest match (on a tie the token more of them have, then the latest one's)
-        let (mut tokens, mut chance, mut best, mut sent) = (1.0f32, 1.0f32, 1.01 / self.cost[1], 1);
         for j in 0..most.min(PASS_T) - 1 {
             // (a match that ends here has nothing after it yet)
             let next = |m: &(usize, usize)| (m.1 + 1 + j < n).then(|| self.toks[m.1 + 1 + j]);
@@ -193,25 +226,54 @@ impl Drafter {
             at = &mut at[..agree];
             let key = (LENGTHS.iter().filter(|&&l| top + j >= l).count(), agreement(agree, of));
             let (right, seen) = self.rates[key.0][key.1];
-            chance *= right / seen;
-            tokens += chance;
-            if j == 0 {
-                self.first = chance;
-            }
-            self.out.push(t);
-            self.open[0].push((Key::Copy(key.0, key.1), t));
-            let speed = tokens / (self.cost[j + 2] + 0.005);
-            if speed > best {
-                (best, sent) = (speed, j + 2);
+            self.copied.push((t, Key::Copy(key.0, key.1), right / seen));
+        }
+    }
+
+    /// The drafts for `out` from the copies and a draft model's guesses: of each source's chain the length that brings the most
+    /// tokens beyond those its time is worth at the pace of late; how many those are
+    fn plan(&mut self, most: usize, guesses: &[(u32, f32)]) -> f32 {
+        let over = |tokens: f32, t: usize| tokens - self.pace * (self.cost[t] + if t > 1 { 0.005 } else { 0.0 });
+        let mut best = (over(1.0, 1), 0, 0);
+        let mut chains = [(1.0f32, 1.0f32); 2];
+        self.open.iter_mut().for_each(Vec::clear);
+        // (places up to which the sources say the same)
+        let mut same = 0;
+        for j in 0..most.clamp(1, PASS_T) - 1 {
+            let copy = self.copied.get(j).map(|&(t, key, rate)| (t, key, odds(rate)));
+            let guess = guesses.get(j).map(|&(t, p)| {
+                let b = PROBS.iter().filter(|&&x| p >= x).count();
+                let (right, seen) = self.guesses[j][b];
+                (t, Key::Guess(j, b), odds(right / seen))
+            });
+            let fits = match (copy, guess) {
+                (Some(c), Some(g)) if same == j && c.0 == g.0 => {
+                    same += 1;
+                    [&SHARED[0]; 2]
+                }
+                (Some(_), Some(_)) if same == j => [&SHARED[1], &SHARED[2]],
+                _ => [&ALONE[0], &ALONE[1]],
+            };
+            let odds = [copy, guess].map(|x| x.map_or(0.0, |x| x.2));
+            for (w, x) in [copy, guess].into_iter().enumerate() {
+                let Some((t, key, _)) = x else { continue };
+                let (tokens, chain) = &mut chains[w];
+                *chain *= chance(fits[w], odds[0], odds[1], j > 0);
+                *tokens += *chain;
+                self.open[w].push((key, t));
+                let v = over(*tokens, j + 2);
+                if v > best.0 {
+                    best = (v, j + 1, w);
+                }
             }
         }
-        self.out.truncate(sent - 1);
-        if sent > 1 {
-            self.speed = best;
-        }
-        // drafts held back tell as much, but only the first one's chance was not a guess about guesses
-        self.open[0].truncate((sent - 1).max(1));
-        &self.out
+        let (gain, sent, w) = best;
+        self.out.clear();
+        self.out.extend(self.open[w][..sent].iter().map(|x| x.1));
+        // what the pass will tell: of the drafts sent and of the first one held back
+        self.open[w].truncate(sent.max(1));
+        self.open[1 - w].truncate(same.min(sent).max(1));
+        gain
     }
 
     /// The drafts chosen last
@@ -219,50 +281,33 @@ impl Drafter {
         &self.out
     }
 
-    /// After `draft`: whether to ask a draft model as well
-    pub fn ask(&mut self) -> bool {
-        let (worth, skipped) = &mut self.worth[(self.first * 10.0).ceil() as usize];
-        if *worth > 0.0 {
-            return true;
-        }
-        *skipped += 1;
-        *skipped % PROBE == 0
+    /// where `worth` and `behind` count now
+    fn here(&self) -> (usize, usize) {
+        (self.copied.first().map_or(0, |c| (c.2 * 10.0).ceil() as usize), self.toks.last().map_or(0, |&t| bucket(t)))
     }
 
-    /// After `draft`: a draft model's guesses at the same places and their probabilities, which took `ms`. They replace the
-    /// copied drafts where they promise more tokens per time.
+    /// After `draft`: whether to ask a draft model as well
+    pub fn ask(&mut self) -> bool {
+        let (w, b) = self.here();
+        if self.worth[w] + self.behind[b] > -LOSS {
+            return true;
+        }
+        self.skipped += 1;
+        self.skipped % PROBE == 0
+    }
+
+    /// After `draft`: a draft model's guesses at the same places and their probabilities, which took `ms`. The drafts are
+    /// chosen anew from both.
     pub fn guessed(&mut self, most: usize, guesses: &[(u32, f32)], ms: f32) {
         if self.step > 0.0 {
             self.asked += 0.03 * ((ms / self.step).min(0.3) - self.asked);
         }
-        // tokens beyond those the time is worth at the pace of late (the call is paid whatever is sent now)
-        let over = |tokens: f32, cost: f32| tokens - self.pace * cost;
-        let cost = if self.out.is_empty() { self.cost[1] } else { self.cost[self.out.len() + 1] + 0.005 };
-        let copied = over(if self.out.is_empty() { 1.0 } else { self.speed * cost }, cost);
-        let mut best = copied;
-        let (mut tokens, mut chance, mut sent) = (1.0f32, 1.0f32, 0);
-        for (j, &(t, p)) in guesses.iter().take(most.min(PASS_T) - 1).enumerate() {
-            let b = PROBS.iter().filter(|&&x| p >= x).count();
-            let (right, seen) = self.guesses[j][b];
-            chance *= right / seen;
-            tokens += chance;
-            self.open[1].push((Key::Guess(j, b), t));
-            let gain = over(tokens, self.cost[j + 2] + 0.005);
-            if gain > best {
-                (best, sent) = (gain, j + 1);
-            }
-        }
-        let worth = &mut self.worth[(self.first * 10.0).ceil() as usize].0;
-        *worth += 0.05 * (best - copied - self.pace * self.asked - *worth);
-        // (`over` turned round: what the plan promises per step, the call's time with it)
-        let cost = if sent > 0 { self.cost[sent + 1] + 0.005 } else { cost };
-        self.pace += 0.01 * ((best + self.pace * cost) / (cost + self.asked) - self.pace);
-        self.open[1].truncate(sent.max(1));
-        if sent > 0 {
-            self.open[0].truncate(1);
-            self.out.clear();
-            self.out.extend(guesses[..sent].iter().map(|g| g.0));
-        }
+        self.called = true;
+        let gain = self.plan(most, guesses) - self.copies - self.pace * self.asked;
+        let (w, b) = self.here();
+        let off = gain - self.worth[w] - self.behind[b];
+        self.worth[w] += 0.01 * off;
+        self.behind[b] += 0.1 * off;
     }
 
     /// A step (1) or a pass of `t` tokens took `ms`
@@ -273,6 +318,9 @@ impl Drafter {
             let c = (ms / self.step).clamp(0.7 * COST[t], 1.5 * COST[t]);
             self.cost[t] += 0.03 * (c - self.cost[t]);
         }
+        let cost = self.cost[t] + if self.called { self.asked } else { 0.0 };
+        self.pace += 0.01 * (self.got as f32 - self.pace * cost);
+        (self.got, self.called) = (0, false);
     }
 }
 
@@ -373,6 +421,37 @@ mod tests {
             d.guessed(PASS_T, &[(40, 0.2), (50, 0.2), (60, 0.2)], 0.8);
         }
         assert_eq!((0..2 * PROBE).filter(|_| d.ask()).count(), 2);
+    }
+
+    #[test]
+    fn two_sources_naming_a_token_are_surer() {
+        let mut d = Drafter::default();
+        d.sync(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3]);
+        d.rates = [[(2.0, 4.0); 6]; RIGHT.len()];
+        // neither is enough alone, nor are they where they differ
+        assert!(d.draft(PASS_T).is_empty());
+        d.guessed(PASS_T, &[(40, 0.45), (50, 0.45), (60, 0.45)], 0.8);
+        assert!(d.drafts().is_empty());
+        d.guessed(PASS_T, &[(4, 0.45), (50, 0.45), (60, 0.45)], 0.8);
+        assert_eq!(d.drafts(), [4]);
+    }
+
+    #[test]
+    fn asks_by_the_last_token() {
+        let mut d = Drafter::default();
+        for _ in 0..60 {
+            for (last, p) in [(1000, 0.99), (2000, 0.05)] {
+                d.sync(&[last]);
+                d.draft(PASS_T);
+                d.guessed(PASS_T, &[(40, p), (50, p), (60, p)], 0.8);
+            }
+        }
+        let mut asks = |last| {
+            d.sync(&[last]);
+            d.draft(PASS_T);
+            (0..PROBE).filter(|_| d.ask()).count()
+        };
+        assert_eq!((asks(1000), asks(2000)), (PROBE as usize, 1));
     }
 
     #[test]

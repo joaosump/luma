@@ -17,6 +17,12 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## unreleased
+
+- DeepSeek: drafts copied from the conversation and the draft model's guesses (`LUMA_DSPARK`) are judged together: a token both
+  name is sent sooner, one the other source contradicts later. The draft model is asked by what that brought after the same
+  token before. 1.1% more tokens a second on replayed replies; drafts change no reply.
+
 ## v1.8.0 - 2026-12-24
 
 DeepSeek V4.1 Flash decodes several tokens at once where it can guess them. On the reference machine (RTX 3090 24 GB + RTX

@@ -234,8 +234,10 @@ conversation.
   them, and multiplied on the FP4 tensor cores of compute capability 12.0; the 2-bit weights are expanded to MXFP4 in
   registers. A call takes 0.7 ms on an RTX 5090.
 - **When it is asked.** Before each pass the copied drafts are looked up. The draft model is asked as well where that has
-  paid lately, by how likely the first copied token is, and now and then where it has not. How often a guess is right is
-  learned by its place and the probability it came with; whichever source promises more tokens for the time is sent.
+  paid lately, by how likely the first copied token is and by the conversation's last token, and now and then where it has
+  not. How often a guess is right is learned by its place and the probability it came with. The two sources are judged
+  together: a token both name is surer than either makes it, one the other contradicts less sure. The drafts that promise
+  the most tokens for the time are sent.
 - **What it reads** is kept from every step, pass and prompt end (the last 128 rows), and enters its key and value rings
   when it is next asked, or when 8 rows wait.
 
