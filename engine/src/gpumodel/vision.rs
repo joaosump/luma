@@ -153,7 +153,7 @@ pub fn encode_image(g: &Gpu, k: &HashMap<&'static str, Kernel>, vw: &VisionWeigh
     let bf = |count: usize| g.alloc(count * 2);
     let f4 = |count: usize| g.alloc(count * 4);
     // ---- patch embedding
-    let patches_bf: Vec<u16> = im.patches.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+    let patches_bf: Vec<u16> = im.patches()?.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
     let xp = g.upload(&patches_bf)?;
     let wbuf = bf((2 * INTER * D).max(3 * D * D))?; // the largest block matrix (mlp w1)
     let bbuf = f4(3 * D)?;

@@ -73,7 +73,9 @@ and Messages. `stop` (chat completions) and `stop_sequences` (Messages) end the 
 ### Images
 
 DeepSeek V4.1 Flash takes images as data URLs or inline bytes when its vision weights are loaded (`vision.safetensors`
-beside the model, or `--vision`); they are expanded into their spans in the prompt.
+beside the model, or `--vision`); they are expanded into their spans in the prompt. The server remembers the size and content
+hash of the last 1,024 images, so a conversation that sends its images again with every turn has only those decoded that the
+KV cache does not hold.
 
 The Qwen models take images when `--mmproj` and `--vision-encoder` are given (else 400):
 
@@ -84,7 +86,7 @@ The Qwen models take images when `--mmproj` and `--vision-encoder` are given (el
 - At most 1,024 image tokens per picture by default (`--vision-max-tokens`; 300 with `--vision-cpu`).
 - Remote URLs and file paths are refused: the server downloads nothing and reads no files. Send images inline.
 - The encoded rows of recent images are cached by content (up to 64 images or 1 GiB), so a conversation that sends its
-  pictures again with every turn encodes each once.
+  pictures again with every turn encodes each once, and decodes none of those again.
 
 ## Responses
 

@@ -10,10 +10,15 @@
 //! Every position of that span carries the image token id; the token type tells them apart. IMAGE slots take the
 //! aligner rows in reading order, the delimiters take learned embeddings.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
+use sha2::{Digest, Sha256};
 
 pub const PATCH: usize = 14;
 pub const DOWNSAMPLE: usize = 3;
@@ -27,13 +32,21 @@ pub const IMAGE: i8 = 1;
 pub const IMAGE_NEW_LINE: i8 = 2;
 pub const IMAGE_END: i8 = 3;
 
-/// One image, ready for the ViT, and where its span sits in the prompt.
+/// An image's pixels for the ViT.
+#[derive(Debug, Clone)]
+pub enum Pixels {
+    /// [n_vit_h * n_vit_w][3 * 14 * 14], channel-major within a patch, values in [-1, 1]
+    Patches(Vec<f32>),
+    /// an image seen before: its patches are made when they are asked for
+    Source(Source),
+}
+
+/// One image and where its span sits in the prompt.
 #[derive(Debug, Clone)]
 pub struct ImageInput {
     /// first prompt position of the span
     pub start: usize,
-    /// [n_vit_h * n_vit_w][3 * 14 * 14], channel-major within a patch, values in [-1, 1]
-    pub patches: Vec<f32>,
+    pub pixels: Pixels,
     pub n_vit_h: usize,
     pub n_vit_w: usize,
     pub n_llm_h: usize,
@@ -50,6 +63,17 @@ impl ImageInput {
     }
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
+    }
+
+    /// The patches (`Pixels::Patches`), decoded now unless the image came with them.
+    pub fn patches(&self) -> Result<Cow<'_, [f32]>> {
+        match &self.pixels {
+            Pixels::Patches(p) => Ok(Cow::Borrowed(p)),
+            Pixels::Source(s) => match s.load(self.start)?.pixels {
+                Pixels::Patches(p) => Ok(Cow::Owned(p)),
+                Pixels::Source(_) => unreachable!("load makes patches"),
+            },
+        }
     }
 }
 
@@ -280,28 +304,103 @@ pub fn load(bytes: &[u8], start: usize) -> Result<ImageInput> {
     }
     // FNV-1a over the canvas: identical images share a cache key, different ones don't
     let hash = canvas.as_raw().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    Ok(ImageInput { start, patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w, types: token_types(n_llm_h, n_llm_w), hash })
+    Ok(ImageInput { start, pixels: Pixels::Patches(patches), n_vit_h, n_vit_w, n_llm_h, n_llm_w, types: token_types(n_llm_h, n_llm_w), hash })
 }
 
-/// Expand each placeholder in `ids` into its image span. Returns the expanded ids, one [`ImageInput`] per image
-/// (with `start` set), in order.
-pub fn expand(ids: &[u32], images: Vec<Vec<u8>>) -> Result<(Vec<u32>, Vec<ImageInput>)> {
-    let n_ph = ids.iter().filter(|&&t| t == IMAGE_TOKEN_ID).count();
-    if n_ph != images.len() {
-        bail!("prompt has {n_ph} image placeholders for {} images", images.len());
-    }
-    let (mut out, mut inputs) = (Vec::with_capacity(ids.len()), Vec::with_capacity(images.len()));
-    let mut it = images.into_iter();
-    for &t in ids {
-        if t != IMAGE_TOKEN_ID {
-            out.push(t);
-            continue;
+/// An image as a request brings it.
+#[derive(Debug, Clone)]
+pub enum Source {
+    DataUrl(String),
+    Bytes(Vec<u8>),
+}
+
+impl Source {
+    fn load(&self, start: usize) -> Result<ImageInput> {
+        match self {
+            Source::DataUrl(u) => load(&data_url_bytes(u)?, start),
+            Source::Bytes(b) => load(b, start),
         }
-        let im = load(&it.next().unwrap(), out.len())?;
-        out.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, im.len()));
-        inputs.push(im);
     }
-    Ok((out, inputs))
+
+    fn key(&self) -> [u8; 32] {
+        let (kind, b) = match self {
+            Source::DataUrl(u) => (0u8, u.as_bytes()),
+            Source::Bytes(b) => (1, &b[..]),
+        };
+        Sha256::new().chain_update([kind]).chain_update(b).finalize().into()
+    }
+}
+
+/// what a prompt needs of an image whose pixels it does not: the ViT grid and the content hash
+#[derive(Clone, Copy)]
+struct Known {
+    n_vit_h: usize,
+    n_vit_w: usize,
+    hash: u64,
+}
+
+/// images remembered: about 100 bytes each
+const KNOWN: usize = 1024;
+
+/// The images seen lately, by the SHA-256 of what the request sent for them. A conversation sends all its images again
+/// with every turn, and nearly all of them are in the KV cache by then: those are not decoded again.
+#[derive(Default)]
+pub struct Images {
+    /// with the time of the last use, counted in uses
+    known: Mutex<(HashMap<[u8; 32], (Known, u64)>, u64)>,
+}
+
+impl Images {
+    fn get(&self, key: &[u8; 32]) -> Option<Known> {
+        let (known, now) = &mut *self.known.lock().unwrap();
+        *now += 1;
+        let (k, used) = known.get_mut(key)?;
+        *used = *now;
+        Some(*k)
+    }
+
+    fn put(&self, key: [u8; 32], k: Known) {
+        let (known, now) = &mut *self.known.lock().unwrap();
+        *now += 1;
+        if known.len() >= KNOWN && !known.contains_key(&key) {
+            let oldest = *known.iter().min_by_key(|(_, (_, used))| *used).unwrap().0;
+            known.remove(&oldest);
+        }
+        known.insert(key, (k, *now));
+    }
+
+    /// One image for a span starting at `start`; one not seen lately comes with its patches.
+    fn input(&self, src: Source, start: usize) -> Result<ImageInput> {
+        let key = src.key();
+        if let Some(Known { n_vit_h, n_vit_w, hash }) = self.get(&key) {
+            let (n_llm_h, n_llm_w) = llm_grid(n_vit_h * PATCH, n_vit_w * PATCH);
+            return Ok(ImageInput { start, pixels: Pixels::Source(src), n_vit_h, n_vit_w, n_llm_h, n_llm_w, types: token_types(n_llm_h, n_llm_w), hash });
+        }
+        let im = src.load(start)?;
+        self.put(key, Known { n_vit_h: im.n_vit_h, n_vit_w: im.n_vit_w, hash: im.hash });
+        Ok(im)
+    }
+
+    /// Expand each placeholder in `ids` into its image span. Returns the expanded ids, one [`ImageInput`] per image
+    /// (with `start` set), in order.
+    pub fn expand(&self, ids: &[u32], images: Vec<Source>) -> Result<(Vec<u32>, Vec<ImageInput>)> {
+        let n_ph = ids.iter().filter(|&&t| t == IMAGE_TOKEN_ID).count();
+        if n_ph != images.len() {
+            bail!("prompt has {n_ph} image placeholders for {} images", images.len());
+        }
+        let (mut out, mut inputs) = (Vec::with_capacity(ids.len()), Vec::with_capacity(images.len()));
+        let mut it = images.into_iter();
+        for &t in ids {
+            if t != IMAGE_TOKEN_ID {
+                out.push(t);
+                continue;
+            }
+            let im = self.input(it.next().unwrap(), out.len())?;
+            out.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, im.len()));
+            inputs.push(im);
+        }
+        Ok((out, inputs))
+    }
 }
 
 /// The prompt as a cache key: every image position carries the same token id, so those positions are
@@ -393,7 +492,7 @@ mod tests {
         let mut manual_png = std::io::Cursor::new(vec![]);
         manual.write_to(&mut manual_png, image::ImageFormat::Png).unwrap();
         let expected = load(manual_png.get_ref(), 0).unwrap();
-        assert_eq!(rotated.patches, expected.patches);
+        assert_eq!(rotated.patches().unwrap(), expected.patches().unwrap());
         assert_eq!(rotated.hash, expected.hash);
     }
 
@@ -405,8 +504,9 @@ mod tests {
             b.into_inner()
         };
         let ids = [1, IMAGE_TOKEN_ID, 2];
-        let (pa, ia) = expand(&ids, vec![png(10)]).unwrap();
-        let (pb, ib) = expand(&ids, vec![png(200)]).unwrap();
+        let expand = |v| Images::default().expand(&ids, vec![Source::Bytes(png(v))]).unwrap();
+        let (pa, ia) = expand(10);
+        let (pb, ib) = expand(200);
         assert_eq!(pa, pb);
         assert_eq!(ia[0].start, 1);
         assert_eq!(pa.len(), 2 + ia[0].len());
@@ -414,6 +514,18 @@ mod tests {
         assert_eq!(ka[0], 1);
         assert_eq!(ka.last(), Some(&2));
         assert_ne!(ka[1..pa.len() - 1], kb[1..pb.len() - 1]);
-        assert_eq!(ka, cache_key(&pa, &expand(&ids, vec![png(10)]).unwrap().1));
+        assert_eq!(ka, cache_key(&pa, &expand(10).1));
+    }
+
+    #[test]
+    fn remembered_images_are_bounded_and_the_latest() {
+        let im = Images::default();
+        let key = |i: usize| Source::Bytes(i.to_le_bytes().to_vec()).key();
+        (0..KNOWN).for_each(|i| im.put(key(i), Known { n_vit_h: i, n_vit_w: 1, hash: 0 }));
+        assert_eq!(im.get(&key(0)).unwrap().n_vit_h, 0);
+        im.put(key(KNOWN), Known { n_vit_h: KNOWN, n_vit_w: 1, hash: 0 });
+        assert_eq!(im.known.lock().unwrap().0.len(), KNOWN);
+        assert!(im.get(&key(1)).is_none());
+        assert!([0, 2, KNOWN].iter().all(|&i| im.get(&key(i)).unwrap().n_vit_h == i));
     }
 }

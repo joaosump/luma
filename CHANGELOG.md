@@ -22,6 +22,8 @@ prints the version and commit a binary was built from.
 - DeepSeek: drafts copied from the conversation and the draft model's guesses (`LUMA_DSPARK`) are judged together: a token both
   name is sent sooner, one the other source contradicts later. The draft model is asked by what that brought after the same
   token before. 1.1% more tokens a second on replayed replies; drafts change no reply.
+- Images a conversation sends again with every turn are no longer decoded each time. DeepSeek decodes and resizes only new ones
+  and those the KV cache does not hold; the Qwen models only those whose encoded rows are not cached.
 
 ## v1.8.0 - 2026-12-24
 

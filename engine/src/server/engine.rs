@@ -972,7 +972,7 @@ mod tests {
         let prompt: Vec<u32> = (0..10_000).collect();
         let with = |hash: u64| {
             let (mut j, rx) = job(prompt.clone());
-            let im = crate::vision::ImageInput { start: 100, patches: vec![], n_vit_h: 0, n_vit_w: 0, n_llm_h: 0, n_llm_w: 0, types: vec![0; 50], hash };
+            let im = crate::vision::ImageInput { start: 100, pixels: crate::vision::Pixels::Patches(vec![]), n_vit_h: 0, n_vit_w: 0, n_llm_h: 0, n_llm_w: 0, types: vec![0; 50], hash };
             j.params.images = Arc::new(vec![im]);
             (j, rx)
         };

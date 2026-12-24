@@ -2,7 +2,8 @@
 //! is normalized (JPEG, PNG, BMP and GIF pass through, anything else becomes PNG), hashed, and encoded by Strata's
 //! `strata-vision` (llama.cpp mtmd and Unsloth's mmproj GGUF), a separate process that answers one `ENC` line at a
 //! time with a file of nx * ny rows of the model's width. The rows are cached by the hash of the normalized bytes, so
-//! a conversation that sends its pictures again with every turn encodes each once.
+//! a conversation that sends its pictures again with every turn encodes each once, and normalizes each once while its rows
+//! are cached.
 //!
 //! The encoder is an `Encoder`: the process (`Process`) in the server, a stand-in in the tests.
 
@@ -30,6 +31,8 @@ const ENCODE_TIMEOUT: Duration = Duration::from_secs(300);
 /// limit of 1024 tokens are 671 MB)
 const CACHE_ENTRIES: usize = 64;
 const CACHE_BYTES: usize = 1 << 30;
+/// sources whose normalized hash is remembered: one picture may come as several
+const SOURCES: usize = 256;
 /// lines the encoder prints on its output that are not an answer, logged before the rest are only counted
 const STRAY_LOG: usize = 20;
 /// the SVE1 file's magic, 'SVE1'
@@ -74,6 +77,8 @@ pub struct Vision {
     encoder: Mutex<Box<dyn Encoder>>,
     /// least recently used first
     cache: Mutex<Vec<([u8; 32], Encoded)>>,
+    /// (sha256 of a source as requests send it, that of its normalized bytes), oldest first
+    sources: Mutex<Vec<([u8; 32], [u8; 32])>>,
     /// the encoder's --max-tokens (0: none), for `warn_if_over_limit`
     max_tokens: usize,
     /// the text model's embedding width (2560 for Qwen3.8, 2048 for Qwen4-35B)
@@ -86,7 +91,7 @@ impl Vision {
     }
 
     pub fn with_dim(encoder: Box<dyn Encoder>, max_tokens: usize, n_embd: usize) -> Self {
-        Self { encoder: Mutex::new(encoder), cache: Mutex::new(vec![]), max_tokens, n_embd }
+        Self { encoder: Mutex::new(encoder), cache: Mutex::new(vec![]), sources: Mutex::new(vec![]), max_tokens, n_embd }
     }
 
     pub fn n_embd(&self) -> usize {
@@ -101,8 +106,20 @@ impl Vision {
 
     /// One image: from the cache, or through the encoder.
     pub fn encode(&self, source: &str) -> Result<Encoded, VisionError> {
+        let sent: [u8; 32] = Sha256::digest(source).into();
+        let known = self.sources.lock().unwrap().iter().find(|s| s.0 == sent).map(|s| s.1);
+        if let Some(e) = known.and_then(|h| self.cached(&h)) {
+            return Ok(e);
+        }
         let data = normalize(load(source).map_err(VisionError::Image)?).map_err(VisionError::Image)?;
         let hash: [u8; 32] = Sha256::digest(&data).into();
+        if known.is_none() {
+            let mut sources = self.sources.lock().unwrap();
+            if sources.len() >= SOURCES {
+                sources.remove(0);
+            }
+            sources.push((sent, hash));
+        }
         if let Some(e) = self.cached(&hash) {
             return Ok(e);
         }
@@ -593,6 +610,39 @@ fn run_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One row a picture, its values the picture's first pixel; counts the calls
+    struct Pixel(Arc<AtomicUsize>);
+    impl Encoder for Pixel {
+        fn encode(&mut self, _: &str, data: &[u8]) -> Result<Rows, VisionError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let p = image::load_from_memory(data).unwrap().to_rgb8().get_pixel(0, 0)[0];
+            Ok(Rows { nx: 1, ny: 1, rows: vec![p as f32; 4] })
+        }
+    }
+
+    #[test]
+    fn known_sources_give_their_own_rows() {
+        let url = |v: u8| {
+            let mut b = Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(8, 8, image::Rgb([v; 3])).write_to(&mut b, ImageFormat::WebP).unwrap();
+            format!("data:image/webp;base64,{}", base64::engine::general_purpose::STANDARD.encode(b.get_ref()))
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let v = Vision::with_dim(Box::new(Pixel(calls.clone())), 0, 4);
+        let ask = |p: &[u8]| -> Vec<(u64, f32)> { v.encode_all(&p.iter().map(|&p| url(p)).collect::<Vec<_>>()).unwrap().iter().map(|e| (e.key, e.rows[0])).collect() };
+        let first = ask(&[10, 20]);
+        assert_eq!(first.iter().map(|e| e.1).collect::<Vec<_>>(), [10.0, 20.0]);
+        // the second picture exchanged in place
+        let next = ask(&[10, 99]);
+        assert_eq!((next[0], next[1].1), (first[0], 99.0));
+        assert_ne!(next[1].0, first[1].0);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        // a source whose rows have left the cache is encoded again, to the same
+        v.cache.lock().unwrap().clear();
+        assert_eq!(ask(&[10, 20]), first);
+        assert_eq!((calls.load(Ordering::Relaxed), v.sources.lock().unwrap().len()), (5, 3));
+    }
 
     #[test]
     fn reap_stale_removes_only_dead_pid_dirs() {

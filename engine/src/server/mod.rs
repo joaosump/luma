@@ -98,6 +98,8 @@ pub struct AppState {
     pub tok: Arc<Tokenizer>,
     /// `tok` for whole prompts, earlier ones' text kept with its ids (LUMA_TOK_CACHE_MB)
     prompt_tok: stretches::PromptTokenizer,
+    /// the images of earlier requests, without their pixels
+    images: crate::vision::Images,
     pub cfg: ServerConfig,
     stop_ids: Vec<u32>,
     /// single-token spellings of HESITATION_WORDS, and the reasoning delimiters
@@ -154,7 +156,7 @@ impl AppState {
         // (the Qwen models' tokenizer keeps its own)
         let cache = if qwen.is_some() { 0 } else { std::env::var("LUMA_TOK_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16) << 20 };
         let prompt_tok = stretches::PromptTokenizer::new(tok.clone(), cache)?;
-        Ok(Self { engine, tok, prompt_tok, cfg, stop_ids, hes_ids: Arc::new(hes), think, dsml_id, qwen })
+        Ok(Self { engine, tok, prompt_tok, images: Default::default(), cfg, stop_ids, hes_ids: Arc::new(hes), think, dsml_id, qwen })
     }
 }
 
@@ -274,7 +276,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ConversionError> {
 /// DeepSeek's image placeholder spelled out in request text (a tool result showing this server's source,
 /// for one) breaks the request, and every later request of that conversation with it: deepseek-recipe rejects the
 /// template's `<｜image｜>`, and the tokenizer's own spelling (1017: `<｜deepseek_image｜>`) would encode to the image
-/// token, which `vision::expand` then rejects as a placeholder without an image. Text never carries a real
+/// token, which `vision::Images::expand` then rejects as a placeholder without an image. Text never carries a real
 /// placeholder (the adapters insert one per attached image), so both are rewritten with ASCII bars before conversion.
 fn image_token_rewrites(st: &AppState) -> Vec<(String, String)> {
     let mut v = vec![IMAGE_SPECIAL_TOKEN.to_string()];
@@ -579,16 +581,16 @@ pub fn encode(st: &AppState, conv: &ConversationRequest) -> Result<(Vec<u32>, Ve
         rendered.prompt
     };
     let ids = st.prompt_tok.encode(&prompt).map_err(|e| ConversionError::internal(format!("tokenizer: {e}")))?;
-    let bytes = rendered
+    let sources = rendered
         .image_sources
-        .iter()
+        .into_iter()
         .map(|s| match s {
-            ImageSource::DataUrl { data_url, .. } => crate::vision::data_url_bytes(data_url).map_err(|e| ConversionError::bad_request(e.to_string())),
-            ImageSource::Bytes { data, .. } => Ok(data.clone()),
+            ImageSource::DataUrl { data_url, .. } => Ok(crate::vision::Source::DataUrl(data_url)),
+            ImageSource::Bytes { data, .. } => Ok(crate::vision::Source::Bytes(data)),
             ImageSource::Url { .. } => Err(ConversionError::bad_request("remote image URLs are not fetched by this server; send the image as a data URL (base64)")),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    crate::vision::expand(&ids, bytes).map_err(|e| ConversionError::bad_request(e.to_string()))
+    st.images.expand(&ids, sources).map_err(|e| ConversionError::bad_request(e.to_string()))
 }
 
 async fn run<T>(
@@ -1203,6 +1205,40 @@ mod tests {
         assert_eq!(actual, reference);
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].start, images[0].len()), (at, count));
+    }
+
+    /// A turn's images from the turns before are not decoded again unless asked for, and one that changed in place (the
+    /// same size, the same tokens) is the new one: the cache key differs from its first token on.
+    #[test]
+    fn a_turns_old_images_are_remembered_by_content() {
+        use crate::vision::{Pixels, cache_key};
+        use base64::Engine as _;
+        let url = |v: u8| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_fn(60, 40, |x, y| image::Rgb([v, x as u8, y as u8])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.get_ref()))
+        };
+        let turn = |st: &AppState, images: &[u8]| {
+            let messages: Vec<_> = images.iter().map(|&v| json!({"role":"user","content":[{"type":"image_url","image_url":{"url":url(v)}},{"type":"text","text":"look"}]})).collect();
+            let (req, _) = parse_generation::<ChatCompletionRequest>(st, &serde_json::to_vec(&json!({"messages":messages})).unwrap()).unwrap();
+            encode(st, &req.convert(ConversionOptions::default()).unwrap()).unwrap()
+        };
+        let st = prep_state();
+        let (first, a) = turn(&st, &[10, 20]);
+        let old = cache_key(&first, &a);
+        // the next turn, its second image exchanged, another behind it
+        let ((ids, b), (fresh_ids, f)) = (turn(&st, &[10, 99, 30]), turn(&prep_state(), &[10, 99, 30]));
+        assert_eq!(ids, fresh_ids);
+        assert!(matches!(b[0].pixels, Pixels::Source(_)) && b[1..].iter().all(|i| matches!(i.pixels, Pixels::Patches(_))));
+        let key = cache_key(&ids, &b);
+        assert_eq!(key, cache_key(&ids, &f));
+        assert_eq!(key.iter().zip(&old).position(|(x, y)| x != y), Some(b[1].start));
+        // the turn after knows all of them, and gives what a server that never saw them gives
+        for (k, n) in turn(&st, &[10, 99, 30]).1.iter().zip(&f) {
+            assert!(matches!(k.pixels, Pixels::Source(_)));
+            assert_eq!((k.start, k.n_vit_h, k.n_vit_w, k.n_llm_h, k.n_llm_w, &k.types, k.hash), (n.start, n.n_vit_h, n.n_vit_w, n.n_llm_h, n.n_llm_w, &n.types, n.hash));
+            assert_eq!(k.patches().unwrap(), n.patches().unwrap());
+        }
     }
 
     /// A conversation whose tool call and tool result quote both image-token spellings (raw UTF-8 and JSON-escaped)
