@@ -415,6 +415,13 @@ impl PrefillBufs {
 const MAX_STAGES: usize = 16;
 /// prestaged experts per layer at most (GpuModel::prestage)
 const MAX_PRESTAGE: usize = 192;
+/// LUMA_PF_EXACT_CONE (read once; default on, 0 off): from layer 20 on, a prompt's last chunk runs each layer in full only on
+/// the rows the next layer reads (the last layer: the row of the logits). The rows before them leave what later tokens read
+/// of the layer, its window KV. 0: one window of rows more, and layer 20 from a pass border on
+fn pf_exact_cone() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_EXACT_CONE").is_ok_and(|v| v == "0"));
+    *ON
+}
 /// LUMA_PF_PRESTAGE_AHEAD (read once; default on, 0 = off): a pass of at most `sub` rows prestages the experts the next
 /// layer's router picks for this layer's FFN input (`route_ahead`)
 fn pf_prestage_ahead() -> bool {
@@ -1955,16 +1962,37 @@ impl GpuModel<'_> {
         Ok(())
     }
 
-    /// `route_ahead`'s guess for layer `li`: rows per expert over the last `n` of its rows
-    fn ahead_counts(&self, li: usize, n: usize) -> Result<Option<Vec<u32>>> {
-        let Some((_, m)) = self.ahead.get().filter(|a| a.0 == li && a.1 >= n) else { return Ok(None) };
+    /// `route_ahead`'s guess for layer `li`: the picks of its rows
+    fn ahead_picks(&self, li: usize) -> Result<Option<&[i32]>> {
+        let Some((_, m)) = self.ahead.get().filter(|a| a.0 == li) else { return Ok(None) };
         self.g.event_sync(self.ev_ahead)?;
         let k = self.m.cfg.top_k;
         // SAFETY: `route_ahead`'s copy, done
-        let sh = unsafe { std::slice::from_raw_parts((self.route_host.as_ref().expect("route_host_for").0.host_ptr() as *const i32).add(m * k), m * k) };
+        Ok(Some(unsafe { std::slice::from_raw_parts((self.route_host.as_ref().expect("route_host_for").0.host_ptr() as *const i32).add(m * k), m * k) }))
+    }
+
+    /// `ahead_picks`: rows per expert over the last `n` of its rows
+    fn ahead_counts(&self, li: usize, n: usize) -> Result<Option<Vec<u32>>> {
+        let n = n * self.m.cfg.top_k;
+        let Some(picks) = self.ahead_picks(li)?.filter(|p| p.len() >= n) else { return Ok(None) };
         let mut cnt = vec![0; self.m.cfg.n_experts];
-        sh[(m - n) * k..].iter().for_each(|&e| cnt[e as usize] += 1);
+        picks[picks.len() - n..].iter().for_each(|&e| cnt[e as usize] += 1);
         Ok(Some(cnt))
+    }
+
+    /// LUMA_LEND_PREFILL_TAIL's rows of a layer that routes only its last `n` of `rows` (pf_exact_cone): the others are
+    /// counted by their guessed picks, or the last layers would weigh less in the lent tail
+    fn lend_ahead(&self, li: usize, rows: usize, n: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let want = lend_prefill_tail().min(rows);
+        if want <= n || lend_prefill_counts() || self.lend_recent().is_none_or(|r| r.is_empty()) {
+            return Ok(());
+        }
+        if let Some(picks) = self.ahead_picks(li)? {
+            let back = |rows: usize| picks.len().saturating_sub(rows * c.top_k);
+            picks[back(want)..back(n)].iter().for_each(|&e| self.lend_prompt_pick(li * c.n_experts + e as usize));
+        }
+        Ok(())
     }
 
     /// The routing's pinned host copy (sel, wts) and its event, kept across layers; grown here to `k` values, only at a
@@ -2719,6 +2747,22 @@ impl GpuModel<'_> {
                 reported = t;
             }
         };
+        // the rows, up to the chunk's end, that layer `li` runs in full: from layer 20 on none in a chunk that does not end the
+        // prompt, else those the next layer reads (pf_exact_cone)
+        let full = |li: usize| {
+            let cone = |layers: usize| tn.min((layers * w).max(1));
+            if li < c.cand_layer || all_logits {
+                tn
+            } else if !last {
+                0
+            } else if pf_exact_cone() {
+                cone(c.n_layers - 1 - li)
+            } else if li == c.cand_layer {
+                tn - (tn - cone(c.n_layers - li)) / pb.sub * pb.sub
+            } else {
+                cone(c.n_layers - li)
+            }
+        };
         for li in 0..c.n_layers {
             report(li);
             // and where the pass is (the dashboard's chunk, layer and pass timing): two relaxed stores
@@ -2732,15 +2776,16 @@ impl GpuModel<'_> {
             // eval (logits at every position) needs the decoder on every row
             let n = if enc || all_logits { tn } else { tn.min((c.n_layers - li) * w) };
             let r0 = tn - n;
-            // layer 20 (cand_layer) outside the decoder cone: the decoder layers read those rows only
-            // through its window KV, compressed latents and index keys, so they run just that (kv_only, after
-            // project-maya 9bfebb5). The full layer starts at a pass boundary at or before the cone (the passes keep
-            // their shapes); a chunk that does not end the prompt needs none of it.
-            let kv_end = if li == c.cand_layer && !all_logits {
-                let full = if last { tn.min((c.n_layers - li) * w) } else { 0 };
-                if full == 0 { tn } else { (tn - full) / pb.sub * pb.sub }
+            // rows r0..kv_end leave only what later layers and tokens read of them: window KV, and layer 20's (cand_layer)
+            // compressed latents and index keys (after project-maya 9bfebb5)
+            let kv_end = tn - full(li);
+            // the attention's passes, pb.sub rows at most: one pass may hold rows of both kinds, else the full rows start a
+            // pass of their own (GPU1 and the MoE tail count passes from kv_end)
+            let passes: Vec<(usize, usize)> = if tn - r0 <= pb.sub {
+                vec![(r0, tn - r0)]
             } else {
-                r0
+                let cut = |lo: usize, hi: usize| (lo..hi).step_by(pb.sub).map(move |a| (a, pb.sub.min(hi - a)));
+                cut(r0, kv_end).chain(cut(kv_end, tn)).collect()
             };
             if let Some(eidx) = c.engram_layers.iter().position(|&x| x == li) {
                 if let Some(mut t) = tail.take() {
@@ -2788,7 +2833,7 @@ impl GpuModel<'_> {
             // GPU1's batches of this layer's expert rows; LUMA_PF_G1_EARLY: with several, the router runs behind each
             // attention pass and its picks go to the host batch by batch (prefill_moe starts GPU1 on them)
             let fuse_hc = pf_attn_fuse() && d <= 6144;
-            let fuse_ffn_in = fuse_hc && tn > kv_end && (kv_end == r0 || (kv_end > r0 && (kv_end - r0) % pb.sub == 0));
+            let fuse_ffn_in = fuse_hc && tn > kv_end;
             let ship_in_attn = pf_ship_overlap() && fuse_ffn_in && self.g1p.is_some();
             let g1_rows = if self.g1p.is_some() && tn > kv_end { self.g1_batch(tn - kv_end) } else { 0 };
             let routed = ship_in_attn && pf_g1_early() && route_early() && g1_rows < tn - kv_end;
@@ -2796,6 +2841,9 @@ impl GpuModel<'_> {
             // LUMA_PREFILL_PRESTAGE / LUMA_PF_PRESTAGE_SLAB: copy top arena experts during attention
             if tn > kv_end {
                 self.prestage(pb, li, tn, tn - kv_end, p0, tail_done_ev)?;
+                if last && !all_logits {
+                    self.lend_ahead(li, tn - r0, tn - kv_end)?;
+                }
             }
             // attention half, pb.sub rows per pass: a pass reads the earlier passes' rows only through the
             // window rows (pb.wins) and the compressed caches, which every pass appends to in row order
@@ -2805,14 +2853,16 @@ impl GpuModel<'_> {
                 self.route_host_for(pb, (tn - kv_end) * c.top_k)?;
             }
             anyhow::ensure!(!pb.narrow || fuse_ffn_in || tn == kv_end, "prefill: bf16 rows need the fused attention tail");
-            for a0 in (r0..tn).step_by(pb.sub) {
-                let na = pb.sub.min(tn - a0);
+            for (a0, na) in passes {
                 if let Some(t) = tail.as_mut() {
                     self.moe_tail(pb, t, a0 + na)?;
                 }
                 let arow = |base: u64, width: usize| base + (a0 * width * 4) as u64;
                 let l = &self.layers[li];
-                let kv_only = a0 + na <= kv_end;
+                // the pass's full rows: f0..f0 + nf
+                let f0 = kv_end.clamp(a0, a0 + na);
+                let nf = a0 + na - f0;
+                let frow = |base: u64, width: usize| base + (f0 * width * 4) as u64;
                 if let Some((n, i)) = self.ds.as_ref().filter(|_| last).and_then(|n| Some((n, n.layers.iter().position(|&x| x == li)?))) {
                     // LUMA_DSPARK: the rows of the draft model's window
                     let from = tn - n.window().min(tn);
@@ -2821,8 +2871,8 @@ impl GpuModel<'_> {
                         n.feature(&self.g, self.h_row(pb, at), self.pf_hb, i, a0 + na - at, n.tail(at - from))?;
                     }
                 }
-                if !kv_only {
-                    self.hc_mixes_rows(&l.hc_attn, self.h_row(pb, a0), arow(pb.mix_a.ptr, 24), na)?;
+                if nf > 0 {
+                    self.hc_mixes_rows(&l.hc_attn, self.h_row(pb, f0), frow(pb.mix_a.ptr, 24), nf)?;
                 }
                 if fuse_hc {
                     self.g.launch(
@@ -2836,41 +2886,41 @@ impl GpuModel<'_> {
                     self.g.launch(self.hk("hc_pre", "hc_pre_hb"), (na as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, a0)), Arg::P(arow(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(arow(pb.x.ptr, d)), Arg::I(d as i32)])?;
                     self.rms_rows(arow(pb.x.ptr, d), &l.attn_norm, arow(pb.x.ptr, d), d, na, true)?;
                 }
-                self.prefill_attention(pb, li, a0, na, tn, p0, a0 == r0, kv_only, attn_w16.as_ref())?;
-                if !kv_only {
-                    if fuse_ffn_in && a0 >= kv_end {
+                self.prefill_attention(pb, li, a0, na, tn, p0, a0 == r0, f0, attn_w16.as_ref())?;
+                if nf > 0 {
+                    if fuse_ffn_in {
                         let abl_ptr = self.ablate.get(li).and_then(|s| s[ABL_ATTN].as_ref()).filter(|_| self.ablate_on).map_or(0u64, |v| v.ptr);
                         let l = &self.layers[li];
                         self.g.launch(
                             self.hk("attn_tail_fused", pb.xk("attn_tail_fused_hb", "attn_tail_fused_xb")),
-                            (na as u32, 1, 1),
+                            (nf as u32, 1, 1),
                             1024,
                             0,
                             &[
-                                Arg::P(self.h_row(pb, a0)),
-                                Arg::P(arow(pb.a.ptr, d)),
-                                Arg::P(arow(pb.mix_a.ptr, 24)),
+                                Arg::P(self.h_row(pb, f0)),
+                                Arg::P(frow(pb.a.ptr, d)),
+                                Arg::P(frow(pb.mix_a.ptr, 24)),
                                 Arg::P(abl_ptr),
                                 Arg::P(l.ffn_norm.ptr),
-                                Arg::P(pb.x_row(a0, d)),
+                                Arg::P(pb.x_row(f0, d)),
                                 Arg::I(d as i32),
                                 Arg::F(c.eps),
                             ],
                         )?;
-                        let (s0, n) = (a0 - kv_end, tn - kv_end);
+                        let (s0, n) = (f0 - kv_end, tn - kv_end);
                         if ship_in_attn {
-                            self.ship_x_gpu1(pb, pb.x_row(a0, d), n, g1_rows, s0, na)?;
+                            self.ship_x_gpu1(pb, pb.x_row(f0, d), n, g1_rows, s0, nf)?;
                         }
                         if routed {
-                            self.route_rows(pb, li, kv_end, s0, na)?;
+                            self.route_rows(pb, li, kv_end, s0, nf)?;
                             // (the last batch's picks end the pass: prefill_moe copies them)
-                            if (s0 + na) % g1_rows == 0 && s0 + na < n {
-                                self.route_to_host(pb, s0 + na - g1_rows, s0 + na, self.g1p.as_ref().unwrap().ev_route[s0 / g1_rows])?;
+                            if (s0 + nf) % g1_rows == 0 && s0 + nf < n {
+                                self.route_to_host(pb, s0 + nf - g1_rows, s0 + nf, self.g1p.as_ref().unwrap().ev_route[s0 / g1_rows])?;
                             }
                         }
                     } else {
-                        self.ablate_rows(li, ABL_ATTN, arow(pb.a.ptr, d), na, d, false, false)?;
-                        self.g.launch(self.hk("hc_post", "hc_post_hb"), (na as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, a0)), Arg::P(arow(pb.a.ptr, d)), Arg::P(arow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
+                        self.ablate_rows(li, ABL_ATTN, frow(pb.a.ptr, d), nf, d, false, false)?;
+                        self.g.launch(self.hk("hc_post", "hc_post_hb"), (nf as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, f0)), Arg::P(frow(pb.a.ptr, d)), Arg::P(frow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
                     }
                 }
             }
@@ -2881,7 +2931,7 @@ impl GpuModel<'_> {
                 self.g.sync()?;
                 *self.prof.as_mut().unwrap().entry("prefill attention+indexer").or_default() += tq.elapsed().as_secs_f64();
             }
-            // ffn half (layer 20: the rows past kv_end; the hybrid decides on the untrimmed row count)
+            // ffn half, the rows past kv_end (the hybrid decides on the untrimmed row count)
             let untrimmed = n;
             let (r0, n) = (kv_end, tn - kv_end);
             if n == 0 {
@@ -3151,24 +3201,26 @@ impl GpuModel<'_> {
     }
 
     /// Chunk rows r0..r0+n of layer `li` (`first`: the layer's first pass in this chunk).
-    /// `kv_only`: just what later layers read of these rows (window KV, compressed latents, index keys)
+    /// The rows before `f0` get just what later layers and tokens read of them (window KV, compressed latents, index keys);
+    /// the rows from it on, which may be none, the attention too
     #[allow(clippy::too_many_arguments)]
-    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, p0: usize, first: bool, kv_only: bool, aw: Option<&AttnW16>) -> Result<()> {
+    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, p0: usize, first: bool, f0: usize, aw: Option<&AttnW16>) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (d, hd, nh, w) = (c.dim, c.head_dim, c.n_heads, c.window);
         let ratio = m.layers[li].ratio;
         let compressed = ratio > 0;
-        let rowp = |base: u64, width: usize, bytes: usize| base + (r0 * width * bytes) as u64;
+        let nf = r0 + n - f0;
+        let rowf = |base: u64, width: usize| base + (f0 * width * 4) as u64;
         let x = pb.attn_x(r0, d);
-        let posr = rowp(pb.pos.ptr, 1, 4);
+        let xf = x + ((f0 - r0) * d * 4) as u64;
+        let (posr, posf) = (pb.pos.ptr + (r0 * 4) as u64, rowf(pb.pos.ptr, 1));
         let l = &self.layers[li];
         // LUMA_PF_Q_BF16: q_b output stays bf16 when the fast attention kernel (single bf16 q) will read it.
-        let q_bf16 = !kv_only
+        let q_bf16 = nf > 8
             && pf_q_bf16()
             && pf_t16_fuse()
             && pb.attn_tc.fast
-            && n > 8
             && ds_pf_fp16_acc() >= 2
             && l.q_b.m1.as_ref().is_some_and(|m1| {
                 m1.batch == 1
@@ -3181,36 +3233,36 @@ impl GpuModel<'_> {
                     && c.rope_dim % 4 == 0
                     && c.rope_dim <= hd
                     && (hd - c.rope_dim) % 4 == 0
-                    && n * m1.n * 2 <= pb.tmp.bytes
+                    && nf * m1.n * 2 <= pb.tmp.bytes
             });
-        if !kv_only {
+        if nf > 0 {
             if let Some(wc) = aw {
-                self.gemm_w16(pb, &l.q_a, 0, wc.q_a, x, l.q_a.cols, pb.qr.ptr, l.q_a.rows, n)?;
+                self.gemm_w16(pb, &l.q_a, 0, wc.q_a, xf, l.q_a.cols, pb.qr.ptr, l.q_a.rows, nf)?;
             } else {
-                self.gemm(pb, &l.q_a, x, pb.qr.ptr, n)?;
+                self.gemm(pb, &l.q_a, xf, pb.qr.ptr, nf)?;
             }
-            self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
+            self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, nf, true)?;
             if dense_i8(&l.q_b, I8_QOB) {
                 let (y, ldy) = (pb.q.ptr, l.q_b.rows);
-                let out = if q_bf16 { DenseOut::Q { y, ldy, pos: posr, compressed } } else { DenseOut::F32 { y, ldy } };
-                self.gemm_m1_i8(pb, &l.q_b, 0, aw.map(|a| a.q_b), "pack_t16_pre_i8", pb.qr.ptr, l.q_b.cols, out, n)?;
+                let out = if q_bf16 { DenseOut::Q { y, ldy, pos: posf, compressed } } else { DenseOut::F32 { y, ldy } };
+                self.gemm_m1_i8(pb, &l.q_b, 0, aw.map(|a| a.q_b), "pack_t16_pre_i8", pb.qr.ptr, l.q_b.cols, out, nf)?;
                 if !q_bf16 {
-                    self.rope_rows(y, nh, hd, compressed, posr, n, false)?;
+                    self.rope_rows(y, nh, hd, compressed, posf, nf, false)?;
                 }
             } else if q_bf16 {
                 let m1 = l.q_b.m1.as_ref().unwrap();
                 if let Some(wc) = aw {
-                    self.gemm_w16_q_bf16(pb, &l.q_b, m1, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n, posr, compressed)?;
+                    self.gemm_w16_q_bf16(pb, &l.q_b, m1, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf, posf, compressed)?;
                 } else {
-                    self.gemm_m1_q_bf16(pb, &l.q_b, m1, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n, posr, compressed)?;
+                    self.gemm_m1_q_bf16(pb, &l.q_b, m1, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf, posf, compressed)?;
                 }
             } else {
                 if let Some(wc) = aw {
-                    self.gemm_w16(pb, &l.q_b, 0, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n)?;
+                    self.gemm_w16(pb, &l.q_b, 0, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf)?;
                 } else {
-                    self.gemm8(pb, I8_QB, &l.q_b, 0, l.q_b.rows, l.q_b.cols, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, n)?;
+                    self.gemm8(pb, I8_QB, &l.q_b, 0, l.q_b.rows, l.q_b.cols, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf)?;
                 }
-                self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
+                self.rope_rows(pb.q.ptr, nh, hd, compressed, posf, nf, false)?;
             }
         }
         let l = &self.layers[li];
@@ -3283,13 +3335,13 @@ impl GpuModel<'_> {
                 }
                 self.comp_src = li;
             }
-            // index keys from this chunk's latents (owners), then queries for the n rows
+            // index keys from this chunk's latents (owners), then queries for the full rows
             if c.index_sources.contains(&li) {
                 let tq = std::time::Instant::now();
-                if kv_only {
+                if nf == 0 {
                     self.prefill_index_keys(pb, li, new_lat, lat_lin, &lat_pos, aw)?;
                 } else {
-                    self.prefill_indexer(pb, li, r0, n, tn, p0, new_lat, lat_lin, &lat_pos, aw)?;
+                    self.prefill_indexer(pb, li, xf, f0, nf, tn, p0, new_lat, lat_lin, &lat_pos, aw)?;
                 }
                 if self.prof.is_some() {
                     self.g.sync()?;
@@ -3303,26 +3355,25 @@ impl GpuModel<'_> {
             }
             kcomp = c.idx_topk;
         }
-        if kv_only {
+        if nf == 0 {
             return Ok(());
         }
-        let _ = tn;
         let l = &self.layers[li];
         let comp_ptr = if kcomp > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
-        let cidx = rowp(pb.compidx.ptr, c.idx_topk, 4);
+        let cidx = rowf(pb.compidx.ptr, c.idx_topk);
         if self.prof.is_some() {
             self.g.sync()?;
         }
         let tq = std::time::Instant::now();
-        if n > 8 {
+        if nf > 8 {
             // many queries: tensor-core kernel (5x the CUDA-core one at 4K tokens, same results to a bf16 step)
             if q_bf16 {
-                pb.attn_tc.launch_bf16q(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, n, nh, hd)?;
+                pb.attn_tc.launch_bf16q(&self.g, pb.q.ptr, pb.wins.ptr, rowf(pb.winidx.ptr, w), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, nf, nh, hd)?;
             } else {
-                pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, n, nh, hd)?;
+                pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowf(pb.winidx.ptr, w), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, nf, nh, hd)?;
             }
         } else {
-            self.sparse_attn_small(n, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr)?;
+            self.sparse_attn_small(nf, pb.q.ptr, pb.wins.ptr, rowf(pb.winidx.ptr, w), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr)?;
         }
         if self.prof.is_some() {
             self.g.sync()?;
@@ -3330,47 +3381,47 @@ impl GpuModel<'_> {
         }
         let gsz = nh * hd / c.o_groups;
         let fuse_oa_fp8 = pf_attn_fuse() && pf_t16_fuse() && l.o_a.m1.as_ref().is_some_and(|m1| m1.k == gsz && gsz % 128 == 0);
-        self.rope_rows(pb.o.ptr, nh, hd, compressed, posr, n, true)?;
+        self.rope_rows(pb.o.ptr, nh, hd, compressed, posf, nf, true)?;
         if !fuse_oa_fp8 {
-            self.fake_fp8(pb.o.ptr, n * nh * hd)?;
+            self.fake_fp8(pb.o.ptr, nf * nh * hd)?;
         }
         // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
         for gi in 0..c.o_groups {
             let (xin, yout) = (pb.o.ptr + (gi * gsz * 4) as u64, pb.r.ptr + (gi * c.o_lora * 4) as u64);
             if dense_i8(&l.o_a, I8_OSH) {
                 let pack = if fuse_oa_fp8 { "pack_t16_pre_fp8_i8" } else { "pack_t16_pre_i8" };
-                self.gemm_m1_i8(pb, &l.o_a, gi, aw.map(|a| a.o_a[gi]), pack, xin, nh * hd, DenseOut::F32 { y: yout, ldy: c.o_groups * c.o_lora }, n)?;
+                self.gemm_m1_i8(pb, &l.o_a, gi, aw.map(|a| a.o_a[gi]), pack, xin, nh * hd, DenseOut::F32 { y: yout, ldy: c.o_groups * c.o_lora }, nf)?;
             } else if fuse_oa_fp8 {
                 let m1 = l.o_a.m1.as_ref().unwrap();
                 if let Some(wc) = aw {
-                    self.gemm_w16_m1_pack(pb, &l.o_a, m1, gi, wc.o_a[gi], xin, nh * hd, yout, c.o_groups * c.o_lora, n, "pack_t16_pre_fp8")?;
+                    self.gemm_w16_m1_pack(pb, &l.o_a, m1, gi, wc.o_a[gi], xin, nh * hd, yout, c.o_groups * c.o_lora, nf, "pack_t16_pre_fp8")?;
                 } else {
-                    self.gemm_m1_pack(pb, &l.o_a, m1, gi, xin, nh * hd, yout, c.o_groups * c.o_lora, n, "pack_t16_pre_fp8")?;
+                    self.gemm_m1_pack(pb, &l.o_a, m1, gi, xin, nh * hd, yout, c.o_groups * c.o_lora, nf, "pack_t16_pre_fp8")?;
                 }
             } else if let Some(wc) = aw {
-                self.gemm_w16(pb, &l.o_a, gi, wc.o_a[gi], xin, nh * hd, yout, c.o_groups * c.o_lora, n)?;
+                self.gemm_w16(pb, &l.o_a, gi, wc.o_a[gi], xin, nh * hd, yout, c.o_groups * c.o_lora, nf)?;
             } else {
                 // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
-                self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, xin, nh * hd, yout, c.o_groups * c.o_lora, n)?;
+                self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, xin, nh * hd, yout, c.o_groups * c.o_lora, nf)?;
             }
         }
         let fuse_ob_bf16 = pf_attn_fuse() && pf_t16_fuse() && l.o_b.m1.as_ref().is_some_and(|m1| m1.k % 128 == 0);
         if dense_i8(&l.o_b, I8_QOB) {
-            self.gemm_m1_i8(pb, &l.o_b, 0, aw.map(|a| a.o_b), "pack_t16_pre_bf16_i8", pb.r.ptr, l.o_b.cols, DenseOut::F32 { y: rowp(pb.a.ptr, d, 4), ldy: l.o_b.rows }, n)
+            self.gemm_m1_i8(pb, &l.o_b, 0, aw.map(|a| a.o_b), "pack_t16_pre_bf16_i8", pb.r.ptr, l.o_b.cols, DenseOut::F32 { y: rowf(pb.a.ptr, d), ldy: l.o_b.rows }, nf)
         } else if fuse_ob_bf16 {
             let m1 = l.o_b.m1.as_ref().unwrap();
             if let Some(wc) = aw {
-                self.gemm_w16_m1_pack(pb, &l.o_b, m1, 0, wc.o_b, pb.r.ptr, l.o_b.cols, rowp(pb.a.ptr, d, 4), l.o_b.rows, n, "pack_t16_pre_bf16")
+                self.gemm_w16_m1_pack(pb, &l.o_b, m1, 0, wc.o_b, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf, "pack_t16_pre_bf16")
             } else {
-                self.gemm_m1_pack(pb, &l.o_b, m1, 0, pb.r.ptr, l.o_b.cols, rowp(pb.a.ptr, d, 4), l.o_b.rows, n, "pack_t16_pre_bf16")
+                self.gemm_m1_pack(pb, &l.o_b, m1, 0, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf, "pack_t16_pre_bf16")
             }
         } else {
-            let nr = n * c.o_groups * c.o_lora;
+            let nr = nf * c.o_groups * c.o_lora;
             self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.r.ptr), Arg::I(nr as i32)])?;
             if let Some(wc) = aw {
-                self.gemm_w16(pb, &l.o_b, 0, wc.o_b, pb.r.ptr, l.o_b.cols, rowp(pb.a.ptr, d, 4), l.o_b.rows, n)
+                self.gemm_w16(pb, &l.o_b, 0, wc.o_b, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf)
             } else {
-                self.gemm8(pb, I8_OB, &l.o_b, 0, l.o_b.rows, l.o_b.cols, pb.r.ptr, l.o_b.cols, rowp(pb.a.ptr, d, 4), l.o_b.rows, n)
+                self.gemm8(pb, I8_OB, &l.o_b, 0, l.o_b.rows, l.o_b.cols, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf)
             }
         }
     }
@@ -3444,15 +3495,15 @@ impl GpuModel<'_> {
         Ok(())
     }
 
+    /// `x`: the attention's input rows r0..r0 + n, the queries (`new_lat`: the latents of the whole pass, which may start earlier)
     #[allow(clippy::too_many_arguments)]
-    fn prefill_indexer(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, p0: usize, new_lat: usize, lat_lin: (i32, i32), lat_pos: &[i32], aw: Option<&AttnW16>) -> Result<()> {
+    fn prefill_indexer(&mut self, pb: &PrefillBufs, li: usize, x: u64, r0: usize, n: usize, tn: usize, p0: usize, new_lat: usize, lat_lin: (i32, i32), lat_pos: &[i32], aw: Option<&AttnW16>) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let ratio = m.layers[li].ratio;
-        let (id, nhh, d) = (c.idx_dim, c.idx_heads, c.dim);
+        let (id, nhh) = (c.idx_dim, c.idx_heads);
         self.prefill_index_keys(pb, li, new_lat, lat_lin, lat_pos, aw)?;
         let l = &self.layers[li];
-        let x = pb.attn_x(r0, d);
         let iqb = l.idx_q_b.as_ref().unwrap();
         if let Some(wc) = aw {
             self.gemm_w16(pb, iqb, 0, wc.idx_q_b, pb.qr.ptr, iqb.cols, pb.iq.ptr, iqb.rows, n)?;

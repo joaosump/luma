@@ -352,6 +352,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PREFILL_PIN_IO` | O_DIRECT | `mapping`: the staging threads copy file-tier experts from the mapping after `MADV_WILLNEED`, through the page cache, instead of O_DIRECT reads |
 | `LUMA_PREFILL_PRESTAGE` | off | *Experimental.* `1`: before a layer's attention, copy its first streamed arena experts into the idle tail of a buffer, so the copy engine works during attention |
 | `LUMA_PF_PRESTAGE_SLAB` | on | Pre-stage the hottest non-resident arena experts into the unused elastic-KV prefill slab tail (and `pb.h` tail on partial chunks) on a background stream during attention, after the previous layer's MoE tail H2D finishes (bit-exact); `0` = off |
+| `LUMA_PF_EXACT_CONE` | on | From the candidate layer on, a prompt's last chunk runs each layer in full only on the rows the next layer reads, and the last layer on the row of the logits; the rows before them leave their keys and values. `0` = one window of rows more a layer |
 | `LUMA_PF_PRESTAGE_AHEAD` | on | A prefill pass of at most `LUMA_PREFILL_SUB` rows copies experts to GPU0 before each layer is routed: those the layer's router picks for the previous layer's input, corrected by `LUMA_LOOKAHEAD_P`. The same outputs; `0` = off |
 | `LUMA_PF_G0_FIRST` | `4` | GPU0's expert copies issued before GPU1's experts of a layer are enqueued. The same outputs; `0` = none |
 | `LUMA_PF_PRESTAGE_MAX_MB` | auto | Cap on pre-staged expert bytes per layer in MiB (default: `16 KB/token` on chunk 0, `42 KB/token` on later chunks) |
