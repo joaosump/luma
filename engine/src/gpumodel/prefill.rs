@@ -250,13 +250,8 @@ impl Gpu1Prefill {
 }
 
 pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [queries][positions] score matrix)
-
-/// LUMA_PF_IDX_ROWS: indexer queries scored at once in buffers sized to the prompt (default: `SUB` up to 512K positions, half
-/// as many above, where their scores would take 1 GB of what chunks could be longer by)
-fn idx_rows(score_ctx: usize) -> usize {
-    static V: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_IDX_ROWS").ok().and_then(|v| v.parse().ok()).filter(|n| (16..=SUB).contains(n)));
-    V.unwrap_or(if score_ctx > 1 << 19 { SUB / 2 } else { SUB })
-}
+/// the same in buffers sized to the prompt: as fast, and half the scores' memory lets a chunk be longer
+const SUB_SIZED: usize = SUB / 2;
 
 /// The bytes `new`'s allocations take from a slab on `g` (`Gpu::with_carve`), one more behind them included: the same ones
 /// carved at an address nothing reads. Free VRAM before and after real ones would count the driver's 2 MiB blocks too, which
@@ -290,7 +285,7 @@ impl PrefillBufs {
         anyhow::ensure!(c.idx_heads == 32 && c.idx_dim == 128, "indexer_score_i8 is built for 32 heads x 128");
         anyhow::ensure!(3 * c.inter * c.dim <= max_w && c.top_k <= 8, "prefill buffers: unexpected expert shape");
         let nb = if narrow { score_ctx } else { max_ctx } / c.cand_block + 1;
-        let qrows = if narrow { idx_rows(score_ctx) } else { SUB };
+        let qrows = if narrow { SUB_SIZED } else { SUB };
         let e = if narrow { 2 } else { 4 };
         anyhow::ensure!((!prefill_i8() && pf_m1_i8() == 0) || sub % 4 == 0, "LUMA_PREFILL_I8 / LUMA_PF_M1_I8 need LUMA_PREFILL_SUB % 4 == 0 (int8 GEMM rows)");
         Ok(PrefillBufs {
