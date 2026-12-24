@@ -17,6 +17,33 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.8.0 - 2026-12-24
+
+DeepSeek V4.1 Flash decodes several tokens at once where it can guess them. On the reference machine (RTX 3090 24 GB + RTX
+5090 32 GB, a 16-core desktop CPU, 128 GB DDR5), 27,605 tokens of replies in agentic coding conversations, the same tokens in
+every run:
+
+| | Tokens/s | |
+|---|---:|---:|
+| One token at a time (as v1.7.0) | 91.5 | |
+| Drafts copied from the conversation | 100.5 | +9.9% |
+| With the checkpoint's draft model as well | 106.8 | +16.8% |
+
+- DeepSeek: drafts copied from the conversation (`LUMA_DRAFT`, on by default; one slot, the EXL3 6-bit dense half). Where a
+  reply's last tokens occurred earlier, what followed them there is checked with the next token, up to 4 tokens in one pass.
+  Every row is computed as its own step computes it and goes through the request's own sampling, so replies are the ones
+  single steps give. Needs no memory of its own.
+- DeepSeek: `LUMA_DSPARK=DIR` adds the checkpoint's own draft model (DSpark, the `mtp.*` layers) on an RTX 50 GPU. It guesses
+  the next 3 tokens in 0.7 ms on the FP4 tensor cores, and is asked where that has paid lately. Drafts never change a reply,
+  but the model's 1.1 GB of VRAM comes out of the experts, and another placement can change outputs at rounding level.
+  `quant/dspark_pack.py` makes the pack from the checkpoint; `LUMA_DSPARK_COUNTS` records which of its experts are worth
+  keeping.
+- DeepSeek: 1.5 GB less RAM. The image encoder's weights, the routers and the hyper-connection matrices have no copy in host
+  memory any more (the first image after a start takes about 0.05 s longer), and prefill stages less.
+- DeepSeek: the memory lent to experts between prompts is sized by the buffers in it, on both GPUs, instead of by free VRAM
+  before and after a trial allocation. Its size, and with it the outputs' last digits, could differ from one start to the
+  next. This moves the placement slightly against v1.7.0.
+
 ## v1.7.0 - 2026-12-23
 
 - DeepSeek: the first Engram layer's scales are held in RAM at 2 bits per value (`LUMA_ENGRAM_SCALE_PACK`, on by
