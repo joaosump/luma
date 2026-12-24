@@ -22,6 +22,7 @@ pub mod qwen_kvdisk;
 #[cfg(feature = "cuda")]
 pub mod real;
 pub mod sample;
+pub mod stretches;
 
 use std::collections::VecDeque;
 use std::pin::{Pin, pin};
@@ -95,6 +96,8 @@ impl Default for ServerConfig {
 pub struct AppState {
     pub engine: EngineHandle,
     pub tok: Arc<Tokenizer>,
+    /// `tok` for whole prompts, earlier ones' text kept with its ids (LUMA_TOK_CACHE_MB)
+    prompt_tok: stretches::PromptTokenizer,
     pub cfg: ServerConfig,
     stop_ids: Vec<u32>,
     /// single-token spellings of HESITATION_WORDS, and the reasoning delimiters
@@ -118,17 +121,17 @@ impl AppState {
             .iter()
             .map(|t| tok.token_to_id(t).ok_or_else(|| anyhow::anyhow!("tokenizer has no {t} token: not a DeepSeek V4.1 tokenizer?")))
             .collect::<anyhow::Result<_>>()?;
-        Ok(Arc::new(Self::build(engine, tok, cfg, stop_ids, None)))
+        Self::build(engine, tok, cfg, stop_ids, None).map(Arc::new)
     }
 
     /// The Qwen3.8 family: chat completions rendered, parsed and stopped (`<|im_end|>`, `<|endoftext|>`) its way.
     pub fn new_qwen(engine: EngineHandle, qwen: Arc<qwen::Qwen>, cfg: ServerConfig) -> anyhow::Result<Arc<Self>> {
         let tok = qwen.tok.hf.clone();
         let stop_ids = qwen.stop_ids.clone();
-        Ok(Arc::new(Self::build(engine, tok, cfg, stop_ids, Some(qwen))))
+        Self::build(engine, tok, cfg, stop_ids, Some(qwen)).map(Arc::new)
     }
 
-    fn build(engine: EngineHandle, tok: Arc<Tokenizer>, cfg: ServerConfig, stop_ids: Vec<u32>, qwen: Option<Arc<qwen::Qwen>>) -> Self {
+    fn build(engine: EngineHandle, tok: Arc<Tokenizer>, cfg: ServerConfig, stop_ids: Vec<u32>, qwen: Option<Arc<qwen::Qwen>>) -> anyhow::Result<Self> {
         let mut hes: Vec<u32> = vec![];
         for w in HESITATION_WORDS {
             let lw = w.to_lowercase();
@@ -148,7 +151,10 @@ impl AppState {
         if cfg.hesitation_penalty > 0.0 {
             tracing::info!(tokens = hes.len(), penalty = cfg.hesitation_penalty, "hesitation penalty");
         }
-        Self { engine, tok, cfg, stop_ids, hes_ids: Arc::new(hes), think, dsml_id, qwen }
+        // (the Qwen models' tokenizer keeps its own)
+        let cache = if qwen.is_some() { 0 } else { std::env::var("LUMA_TOK_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16) << 20 };
+        let prompt_tok = stretches::PromptTokenizer::new(tok.clone(), cache)?;
+        Ok(Self { engine, tok, prompt_tok, cfg, stop_ids, hes_ids: Arc::new(hes), think, dsml_id, qwen })
     }
 }
 
@@ -572,7 +578,7 @@ pub fn encode(st: &AppState, conv: &ConversationRequest) -> Result<(Vec<u32>, Ve
     } else {
         rendered.prompt
     };
-    let enc = st.tok.encode(prompt.as_str(), false).map_err(|e| ConversionError::internal(format!("tokenizer: {e}")))?;
+    let ids = st.prompt_tok.encode(&prompt).map_err(|e| ConversionError::internal(format!("tokenizer: {e}")))?;
     let bytes = rendered
         .image_sources
         .iter()
@@ -582,7 +588,7 @@ pub fn encode(st: &AppState, conv: &ConversationRequest) -> Result<(Vec<u32>, Ve
             ImageSource::Url { .. } => Err(ConversionError::bad_request("remote image URLs are not fetched by this server; send the image as a data URL (base64)")),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    crate::vision::expand(enc.get_ids(), bytes).map_err(|e| ConversionError::bad_request(e.to_string()))
+    crate::vision::expand(&ids, bytes).map_err(|e| ConversionError::bad_request(e.to_string()))
 }
 
 async fn run<T>(

@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +19,7 @@ use tokenizers::{
 };
 
 use crate::gguf::Value;
+use crate::server::stretches::Stretches;
 
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN35` (src/llama-vocab.cpp): QWEN3's split with `\p{M}` beside `\p{L}`.
 pub const QWEN35_PATTERN: &str = concat!(
@@ -36,47 +36,6 @@ pub const QWEN35_PATTERN: &str = concat!(
 pub const TYPE_CONTROL: u32 = 3;
 pub const TYPE_USER_DEFINED: u32 = 4;
 
-/// stretches shorter than this are BPE'd every time (a lookup costs about what they do)
-const STRETCH_MIN: usize = 256;
-
-/// The stretches between literals (`QwenTokenizer::encode`) of earlier prompts with their ids, up to `cap` bytes of
-/// text (QW_TOK_CACHE_MB, 64; 0: none), the least recently used dropped first. A stretch is BPE'd on its own, a pure
-/// function of its text, so a kept one's ids are the ids it gets again: an agent's next turn, which sends the whole
-/// conversation again, BPEs only its new messages.
-struct Stretches {
-    map: HashMap<Box<str>, (Box<[u32]>, u64)>,
-    bytes: usize,
-    cap: usize,
-    clock: u64,
-}
-
-impl Stretches {
-    fn insert(&mut self, text: &str, ids: &[u32], stamp: u64) {
-        if text.len() > self.cap || self.map.contains_key(text) {
-            return;
-        }
-        self.bytes += text.len();
-        self.map.insert(text.into(), (ids.into(), stamp));
-        if self.bytes <= self.cap {
-            return;
-        }
-        // the least recently used down to 3/4 of the cap
-        let mut by: Vec<(u64, usize)> = self.map.iter().map(|(k, e)| (e.1, k.len())).collect();
-        by.sort_unstable();
-        let need = self.bytes - self.cap * 3 / 4;
-        let (mut freed, mut upto) = (0, 0);
-        for (s, n) in by {
-            if freed >= need {
-                break;
-            }
-            freed += n;
-            upto = s;
-        }
-        self.map.retain(|_, e| e.1 > upto);
-        self.bytes = self.map.keys().map(|k| k.len()).sum();
-    }
-}
-
 pub struct QwenTokenizer {
     /// The same vocabulary as a `tokenizers::Tokenizer` (BPE, pre-tokenizer, the literals as added tokens): what the
     /// rest of the server (mock engine, hesitation ids) reads, and the plain BPE of `encode`.
@@ -90,7 +49,7 @@ pub struct QwenTokenizer {
     pub controls: Vec<String>,
     ids: HashMap<String, u32>,
     /// earlier prompts' long stretches and their ids (None: QW_TOK_CACHE_MB=0)
-    stretches: Option<Mutex<Stretches>>,
+    stretches: Option<Stretches>,
 }
 
 /// GPT-2's byte -> printable character map.
@@ -234,10 +193,10 @@ impl QwenTokenizer {
         Ok(t)
     }
 
-    /// Keep up to `bytes` of earlier prompts' stretch text and their ids (`Stretches`); 0: none, every stretch BPE'd
+    /// Keep up to `bytes` of earlier prompts' stretches and their ids (`Stretches`); 0: none, every stretch BPE'd
     /// each time. Either way the same ids.
     pub fn set_stretch_cache(&mut self, bytes: usize) {
-        self.stretches = (bytes > 0).then(|| Mutex::new(Stretches { map: HashMap::new(), bytes: 0, cap: bytes, clock: 0 }));
+        self.stretches = Stretches::new(bytes);
     }
 
     pub fn token_id(&self, s: &str) -> Option<u32> {
@@ -272,12 +231,7 @@ impl QwenTokenizer {
         let mut plain_end = 0usize;
         let mut out = vec![];
         let mut pos = 0;
-        // the cache's clock: one tick a prompt
-        let stamp = self.stretches.as_ref().map_or(0, |c| {
-            let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
-            c.clock += 1;
-            c.clock
-        });
+        let stamp = self.stretches.as_ref().map_or(0, |c| c.tick());
         for m in self.literals.find_iter(text) {
             let start = m.start();
             while next < spans.len() && spans[next].0 <= start {
@@ -301,17 +255,10 @@ impl QwenTokenizer {
 
     /// `encode_plain` of a stretch, or its kept ids (`Stretches`)
     fn stretch(&self, text: &str, stamp: u64, out: &mut Vec<u32>) -> Result<()> {
-        let Some(c) = self.stretches.as_ref().filter(|_| text.len() >= STRETCH_MIN) else { return self.encode_plain(text, out) };
-        if let Some(e) = c.lock().unwrap_or_else(|e| e.into_inner()).map.get_mut(text) {
-            e.1 = stamp;
-            out.extend_from_slice(&e.0);
-            return Ok(());
+        match &self.stretches {
+            Some(c) => c.ids(text, stamp, out, |t, out| self.encode_plain(t, out)),
+            None => self.encode_plain(text, out),
         }
-        // BPE'd outside the lock (other requests encode meanwhile)
-        let n = out.len();
-        self.encode_plain(text, out)?;
-        c.lock().unwrap_or_else(|e| e.into_inner()).insert(text, &out[n..], stamp);
-        Ok(())
     }
 
     /// Byte-level BPE of a stretch with no literal in it (the pre-tokenizer splits it, the model merges each piece).

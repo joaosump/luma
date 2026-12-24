@@ -449,7 +449,7 @@ the template's form.
   another GPU and leave the model's VRAM to experts.
 - Not ported from Strata: logprobs, logit_bias, constrained JSON schema grammar, reasoning-loop recovery.
 - The tokenizer keeps the text of earlier prompts' stretches between special tokens with their ids
-  (`QW_TOK_CACHE_MB`), so a conversation's next turn tokenizes only its new messages; the same ids.
+  (`QW_TOK_CACHE_MB`; DeepSeek: `LUMA_TOK_CACHE_MB`), so a conversation's next turn tokenizes only its new messages; the same ids.
 
 ### Decode
 

@@ -418,6 +418,7 @@ Conversations displaced by others are parked in host memory.
 | `LUMA_PARK_SLOTS` | `8` | Other conversations parked in host memory at most |
 | `LUMA_PARK_GB` | `4` | Host memory, GB, for parked conversations and checkpoints |
 | `LUMA_MARK_GAP` | `8192` | Tokens between checkpoints at earlier prompt ends; `0` = no checkpoints |
+| `LUMA_TOK_CACHE_MB` | `16` | MB of earlier prompts' text between special tokens, with its token ids, kept so that a conversation's next turn tokenizes only its new messages; `0` tokenizes every prompt whole. The same ids |
 | `LUMA_MARK_RECENT` | `8` | Newest prompt ends kept as checkpoints whatever the gap (as many as `LUMA_PARK_GB` holds); `0` = gap-spaced only |
 | `LUMA_MID_CKPT` | on | A prefill of several chunks also keeps checkpoints at its own chunk ends, so a prompt that shares only part of it resumes there, with the same values as a cold prefill unless `LUMA_PF_CHUNK_ADAPT` sizes the chunks; `0` = off |
 | `LUMA_MID_CKPT_MIN` | the decoder cone (19 windows) | Mid-prompt checkpoints at least this many tokens before the prompt's end (never less than the cone) |
@@ -452,7 +453,7 @@ last message boundary.
 | `QW_PARK_MTP_TRIM` | on | Parking trims a short conversation's MTP ring to the positions it holds; `0` parks and restores the full ring |
 | `QW_SNAP_ASYNC` | on | A prompt's snapshot copies its recurrent states on a copy stream of their own beside the next pass; `0` copies on the main stream before the next pass. The same snapshot bytes |
 | `QW_WARM` | on | The first requests' one-time costs (with `--kv-floor`: the expert reserve, the prefill buffers and plans, the CPU shares' pools, the GEMM library's kernels, every verify window's graph and the drafter's, two snapshot buffers) are paid at load; `0` pays them at first use. The same outputs |
-| `QW_TOK_CACHE_MB` | `64` | MB of earlier prompts' text between special tokens kept with their token ids, so a conversation's next turn tokenizes only its new messages; `0` tokenizes every prompt whole. The same ids |
+| `QW_TOK_CACHE_MB` | `64` | MB of earlier prompts' text between special tokens, with its token ids, kept so that a conversation's next turn tokenizes only its new messages; `0` tokenizes every prompt whole. The same ids |
 | `QW_COST_LEARN` | on | Each request's speculative cost rule starts from the round times earlier requests measured, per context bucket; `0` starts from the fixed seed times. The same tokens |
 | `QW_FIRST_EARLY` | on | The first token is streamed before the prompt's end-of-prompt work, and the drafter's cells of the last verify window are enqueued after the first pick; `0` restores the earlier order. The same tokens |
 
