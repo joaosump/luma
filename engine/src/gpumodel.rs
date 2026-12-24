@@ -392,8 +392,10 @@ pub struct GpuModel<'m> {
     pre_plan: Vec<(usize, u64, usize)>,
     /// some of them are in the staging buffers
     pre_estage: bool,
-    /// the layer `route_ahead` guessed the picks of and its rows, and the event behind their copy to `route_host`
-    ahead: std::cell::Cell<Option<(usize, usize)>>,
+    /// they were chosen by `route_ahead`'s guess
+    pre_guess: bool,
+    /// the layer `route_ahead` guessed picks of, where they are in `route_host` and how many, and the event behind their copy
+    ahead: std::cell::Cell<Option<(usize, usize, usize)>>,
     ev_ahead: crate::gpu::Event,
     /// Per-layer non-GPU0/non-GPU1 arena expert order (hottest first from --rank), used by prestage_slab.
     pre_order: Vec<Vec<usize>>,
@@ -1434,6 +1436,7 @@ impl<'m> GpuModel<'m> {
             gu_stream: if prefill::gu_par_on() { Some(g.hi_stream()?) } else { None },
             pre_plan: Vec::new(),
             pre_estage: false,
+            pre_guess: false,
             ahead: Default::default(),
             ev_ahead: g.event()?,
             pre_order: Vec::new(),

@@ -422,18 +422,18 @@ fn pf_exact_cone() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_EXACT_CONE").is_ok_and(|v| v == "0"));
     *ON
 }
-/// LUMA_PF_PRESTAGE_AHEAD (read once; default on, 0 = off): a pass of at most `sub` rows prestages the experts the next
+/// LUMA_PF_PRESTAGE_AHEAD (read once; default 16384, 0 = off): a pass of at most so many rows prestages the experts the next
 /// layer's router picks for this layer's FFN input (`route_ahead`)
-fn pf_prestage_ahead() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_PRESTAGE_AHEAD").is_ok_and(|v| v == "0"));
-    *ON
+fn pf_prestage_ahead() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_PRESTAGE_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(16384));
+    *N
 }
 /// The bytes `prestage` copies for a pass of `n` rows it has a guess for: about what GPU0's link carries until the layer's
-/// first expert copy (0.7 ms and 2.9 us a row to the picks on an RTX 5090, 28 GB/s)
+/// first expert copy (0.7 ms and 2.9 us a row to the picks on an RTX 5090, 28 GB/s; past 2,048 rows measured: 80 KB a row copies no faster)
 fn ahead_bytes(n: usize) -> usize {
-    30_000_000 + 80_000 * n
+    30_000_000 + 80_000 * n.min(2048) + 45_000 * n.saturating_sub(2048)
 }
-/// the rows an expert must be guessed for: one or two are often wrong
+/// the (sampled) rows an expert must be guessed for: one or two are often wrong
 const AHEAD_ROWS: u32 = 3;
 /// LUMA_PF_G0_FIRST (read once; default 4, 0 = off): so many of GPU0's expert copies are issued before GPU1's experts, whose
 /// few hundred calls keep the host for up to a millisecond a layer
@@ -1932,51 +1932,61 @@ impl GpuModel<'_> {
         Ok(())
     }
 
-    /// The `n` rows of layer `li`'s FFN input that `route_rows` just routed (chunk rows from r0 on, one pass) through layer
-    /// `li + 1`'s router too, with the decode lookahead's correction (LaPred): a guess of its picks, copied behind this
-    /// layer's own in `route_host` for `prestage` to count
-    fn route_ahead(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize) -> Result<()> {
+    /// The `n` rows of layer `li`'s FFN input that `route_rows` just routed (chunk rows from r0 on) through layer `li + 1`'s
+    /// router too, with the decode lookahead's correction (LaPred): a guess of its picks, copied behind this layer's own in
+    /// `route_host` for `prestage` to count. More rows than a pass: as many as one from four places of the last `next`, those
+    /// the next layer will route.
+    fn route_ahead(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, next: usize) -> Result<()> {
         let c = &self.m.cfg;
-        let (d, ne, k) = (c.dim, c.n_experts, n * c.top_k);
+        let (d, ne) = (c.dim, c.n_experts);
         let ln = &self.layers[li + 1];
-        // x as bf16, the logits, V x behind them, and U (V x)
-        let xb = if pb.narrow { pb.x_row(r0, d) } else { pb.act16.ptr };
-        let lg = pb.tmp.ptr;
-        self.g.gemm_bf16(xb, ln.gate_w.buf.ptr, lg, n, d, ne, ne)?;
-        if let Some(lp) = self.la_pred.as_ref() {
-            let (vx, uvx) = (lg + (n * ne * 4) as u64, lg + (n * (ne + lp.r) * 4) as u64);
-            // (h16 is free until the shared expert)
-            self.g.gemm_bf16(xb, lp.v[li].buf.ptr, vx, n, d, lp.r, lp.r)?;
-            self.g.launch(self.k["to_bf16"], (((n * lp.r) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(vx), Arg::P(pb.h16.ptr), Arg::I((n * lp.r) as i32)])?;
-            self.g.gemm_bf16(pb.h16.ptr, lp.u[li].buf.ptr, uvx, n, lp.r, ne, ne)?;
-            self.g.launch(self.k["add_inplace"], (((n * ne) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(lg), Arg::P(uvx), Arg::I((n * ne) as i32)])?;
+        let (m, parts, span) = if n <= pb.sub { (n, 1, n) } else { (next.min(pb.sub), if next > pb.sub { 4 } else { 1 }, next) };
+        let ns = m / parts;
+        for i in 0..parts {
+            // x as bf16, the logits, V x behind them, and U (V x)
+            let xs = pb.x_row(r0 + n - span + (i + 1) * span / parts - ns, d);
+            let xb = if pb.narrow { xs } else { pb.act16.ptr };
+            if !pb.narrow && n > pb.sub {
+                self.g.launch(self.k["to_bf16"], (((ns * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(xb), Arg::I((ns * d) as i32)])?;
+            }
+            let lg = pb.tmp.ptr;
+            self.g.gemm_bf16(xb, ln.gate_w.buf.ptr, lg, ns, d, ne, ne)?;
+            if let Some(lp) = self.la_pred.as_ref() {
+                let (vx, uvx) = (lg + (ns * ne * 4) as u64, lg + (ns * (ne + lp.r) * 4) as u64);
+                // (h16 is free until the shared expert)
+                self.g.gemm_bf16(xb, lp.v[li].buf.ptr, vx, ns, d, lp.r, lp.r)?;
+                self.g.launch(self.k["to_bf16"], (((ns * lp.r) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(vx), Arg::P(pb.h16.ptr), Arg::I((ns * lp.r) as i32)])?;
+                self.g.gemm_bf16(pb.h16.ptr, lp.u[li].buf.ptr, uvx, ns, lp.r, ne, ne)?;
+                self.g.launch(self.k["add_inplace"], (((ns * ne) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(lg), Arg::P(uvx), Arg::I((ns * ne) as i32)])?;
+            }
+            // (rows and wrow are free until the host has grouped this layer's picks)
+            let at = (i * ns * c.top_k * 4) as u64;
+            self.g.launch(self.k["router_topk"], (ns as u32, 1, 1), 32, 0, &[Arg::P(lg), Arg::P(ln.gate_bias.ptr), Arg::P(pb.rows.ptr + at), Arg::P(pb.wrow.ptr + at), Arg::I(ne as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li + 1))])?;
         }
-        // (rows and wrow are free until the host has grouped this layer's picks)
-        self.g.launch(self.k["router_topk"], (n as u32, 1, 1), 32, 0, &[Arg::P(lg), Arg::P(ln.gate_bias.ptr), Arg::P(pb.rows.ptr), Arg::P(pb.wrow.ptr), Arg::I(ne as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li + 1))])?;
         let (s, _, _) = self.route_host.as_ref().expect("route_host_for");
-        // SAFETY: 2 k values (route_host_for), written by this copy and read after the event
-        let sh = unsafe { std::slice::from_raw_parts_mut((s.host_ptr() as *mut i32).add(k), k) };
+        let (at, k) = (n * c.top_k, parts * ns * c.top_k);
+        // SAFETY: at + k values (route_host_for), written by this copy and read after the event
+        let sh = unsafe { std::slice::from_raw_parts_mut((s.host_ptr() as *mut i32).add(at), k) };
         self.g.dtoh(sh, pb.rows.ptr)?;
         self.g.record(self.ev_ahead, false)?;
-        self.ahead.set(Some((li + 1, n)));
+        self.ahead.set(Some((li + 1, at, k)));
         Ok(())
     }
 
     /// `route_ahead`'s guess for layer `li`: the picks of its rows
     fn ahead_picks(&self, li: usize) -> Result<Option<&[i32]>> {
-        let Some((_, m)) = self.ahead.get().filter(|a| a.0 == li) else { return Ok(None) };
+        let Some((_, at, k)) = self.ahead.get().filter(|a| a.0 == li) else { return Ok(None) };
         self.g.event_sync(self.ev_ahead)?;
-        let k = self.m.cfg.top_k;
         // SAFETY: `route_ahead`'s copy, done
-        Ok(Some(unsafe { std::slice::from_raw_parts((self.route_host.as_ref().expect("route_host_for").0.host_ptr() as *const i32).add(m * k), m * k) }))
+        Ok(Some(unsafe { std::slice::from_raw_parts((self.route_host.as_ref().expect("route_host_for").0.host_ptr() as *const i32).add(at), k) }))
     }
 
-    /// `ahead_picks`: rows per expert over the last `n` of its rows
+    /// `ahead_picks`: rows per expert over the last `n` of its rows, or over all of them where it is a sample of more
     fn ahead_counts(&self, li: usize, n: usize) -> Result<Option<Vec<u32>>> {
         let n = n * self.m.cfg.top_k;
-        let Some(picks) = self.ahead_picks(li)?.filter(|p| p.len() >= n) else { return Ok(None) };
+        let Some(picks) = self.ahead_picks(li)? else { return Ok(None) };
         let mut cnt = vec![0; self.m.cfg.n_experts];
-        picks[picks.len() - n..].iter().for_each(|&e| cnt[e as usize] += 1);
+        picks[picks.len().saturating_sub(n)..].iter().for_each(|&e| cnt[e as usize] += 1);
         Ok(Some(cnt))
     }
 
@@ -2949,7 +2959,7 @@ impl GpuModel<'_> {
             let tq = std::time::Instant::now();
             let tail_n = if last { lend_prefill_tail() } else { 0 };
             let tail_from = if tail_n > 0 { Some(n.saturating_sub(tail_n)) } else { None };
-            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn, routed.then_some(g1_rows), tail_from)?);
+            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn, routed.then_some(g1_rows), tail_from, if li + 1 < c.n_layers { full(li + 1) } else { 0 })?);
             let dt = tq.elapsed();
             self.ptimes.moe_total += dt;
             if dt > self.ptimes.moe_max {
@@ -3663,11 +3673,11 @@ impl GpuModel<'_> {
     /// non-resident arena experts into the unused `pb_slab` tail (and `pb.h` tail when `tn < pb.tmax`) on `pre_stream`
     /// so the PCIe H2D Copy Engine works during attention instead of idling until routing. Bit-exact (Class E):
     /// prefill_moe runs the exact same experts in the exact same order, reading pre-staged ones straight from VRAM.
-    /// A pass of at most `sub` rows takes the experts `route_ahead` guessed, those of the most rows first (as prefill_moe's
+    /// A pass with a guess (LUMA_PF_PRESTAGE_AHEAD) takes the experts `route_ahead` guessed, those of the most rows first (as prefill_moe's
     /// split gives them to GPU0), into the staging buffers too: the ring then has `o` alone.
     fn prestage(&mut self, pb: &PrefillBufs, li: usize, tn: usize, n_active: usize, p0: usize, tail_done_ev: Option<crate::gpu::Event>) -> Result<()> {
         self.pre_plan.clear();
-        self.pre_estage = false;
+        (self.pre_estage, self.pre_guess) = (false, false);
         let (Some(s), Some(arena)) = (self.pre_stream.as_ref(), self.arena) else { return Ok(()) };
         if self.skip_experts || pb.ev_pre.is_empty() {
             return Ok(());
@@ -3677,7 +3687,8 @@ impl GpuModel<'_> {
         if !slab_mode && (tn >= pb.tmax || self.g1p.is_some()) {
             return Ok(());
         }
-        let counts = if n_active <= pb.sub { self.ahead_counts(li, n_active)? } else { None };
+        let counts = self.ahead_counts(li, n_active)?;
+        self.pre_guess = counts.is_some();
         if slab_mode && n_active < 1024 && counts.is_none() {
             return Ok(());
         }
@@ -3799,9 +3810,9 @@ impl GpuModel<'_> {
 
     /// `untrimmed`: the layer's row count before layer 20's cone trim, which decides the hybrid (as it did untrimmed)
     /// `shipped_g1`: x is on its way to GPU1; `routed`: the router has run (LUMA_PF_G1_EARLY), the picks of all but the last
-    /// batch of so many rows are on their way to the host
+    /// batch of so many rows are on their way to the host; `next`: the rows the next layer will route
     #[allow(clippy::too_many_arguments)]
-    fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, untrimmed: usize, hybrid: Option<&mut Hybrid>, shipped_g1: bool, routed: Option<usize>, tail_from: Option<usize>) -> Result<MoeTail> {
+    fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, untrimmed: usize, hybrid: Option<&mut Hybrid>, shipped_g1: bool, routed: Option<usize>, tail_from: Option<usize>, next: usize) -> Result<MoeTail> {
         let m = self.m;
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
@@ -3809,10 +3820,10 @@ impl GpuModel<'_> {
         if pin_on() && self.pin.is_none() {
             self.pin_alloc()?;
         }
-        // one pass of a layer: the next one's picks are guessed too
-        let ahead = pf_prestage_ahead() && self.pre_stream.is_some() && route_early() && routed.is_none() && n <= pb.sub && li + 1 < c.n_layers;
+        // the next layer's picks are guessed too
+        let ahead = if self.pre_stream.is_some() && route_early() && routed.is_none() && n <= pf_prestage_ahead() { next } else { 0 };
         if route_early() && routed.is_none() {
-            self.route_host_for(pb, n * c.top_k * if ahead { 2 } else { 1 })?;
+            self.route_host_for(pb, (n + if ahead > 0 { n.min(pb.sub) } else { 0 }) * c.top_k)?;
         }
         let t_moe = std::time::Instant::now();
         let l = &self.layers[li];
@@ -3926,8 +3937,8 @@ impl GpuModel<'_> {
                 let (sh, wh) = unsafe { (std::slice::from_raw_parts_mut(sp, k), std::slice::from_raw_parts_mut(wp, k)) };
                 // (under `routed` the batches before the last are on their way already)
                 self.route_to_host(pb, routed.map_or(0, |b| (n - 1) / b * b), n, ev)?;
-                if ahead {
-                    self.route_ahead(pb, li, r0, n)?;
+                if ahead > 0 {
+                    self.route_ahead(pb, li, r0, n, ahead)?;
                 }
                 if sh_cached {
                     let bit = if dense_i8(&l.sh_gate, I8_OSH) && dense_i8(&l.sh_up, I8_OSH) && dense_i8(sd, I8_OSH) { I8_OSH } else { 0 };
@@ -4135,8 +4146,8 @@ impl GpuModel<'_> {
                     let x = &ml.experts[e];
                     (x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len()) as f64
                 };
-                // (a short pass's prestaged experts are GPU0's too: its link has carried them by now)
-                let resident = |e: usize| self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_some() || n <= sub && self.pre_plan.iter().any(|p| p.0 == e);
+                // (the prestaged experts of a pass with a guess are GPU0's too: its link has carried them by now)
+                let resident = |e: usize| self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_some() || (n <= sub || self.pre_guess) && self.pre_plan.iter().any(|p| p.0 == e);
                 let gpu_bps = hybrid.as_deref().map_or(21.0e9, |h| h.gpu_bps);
                 let mut rem_bytes: f64 = spans.iter().filter(|s| !resident(s.0)).map(|s| bytes(s.0)).sum::<f64>();
                 let mut cand: Vec<(usize, usize, usize)> = spans.iter().cloned().filter(|s| !resident(s.0) && arena.get(li, s.0).is_some()).collect();
