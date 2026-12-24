@@ -387,6 +387,11 @@ pub struct GpuModel<'m> {
     /// LUMA_PREFILL_GU_PAR=1: the stream prefill's up GEMM runs on beside the gate's (prefill.rs)
     gu_stream: Option<crate::gpu::BgStream>,
     pre_plan: Vec<(usize, u64, usize)>,
+    /// some of them are in the staging buffers
+    pre_estage: bool,
+    /// the layer `route_ahead` guessed the picks of and its rows, and the event behind their copy to `route_host`
+    ahead: std::cell::Cell<Option<(usize, usize)>>,
+    ev_ahead: crate::gpu::Event,
     /// Per-layer non-GPU0/non-GPU1 arena expert order (hottest first from --rank), used by prestage_slab.
     pre_order: Vec<Vec<usize>>,
     /// LUMA_PREFILL_PIN (default on): pinned host slots the file-tier experts of a prefill layer are staged through
@@ -1459,6 +1464,9 @@ impl<'m> GpuModel<'m> {
             dq_stream: if prefill::dq_ahead_mode() != 0 { Some(g.bg_stream()?) } else { None },
             gu_stream: if prefill::gu_par_on() { Some(g.hi_stream()?) } else { None },
             pre_plan: Vec::new(),
+            pre_estage: false,
+            ahead: Default::default(),
+            ev_ahead: g.event()?,
             pre_order: Vec::new(),
             pin: None,
             prof_host: std::env::var("LUMA_PROF").is_ok_and(|v| v == "host"),

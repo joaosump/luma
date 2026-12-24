@@ -291,6 +291,9 @@ impl PrefillBufs {
         let max_w = (32768 * 1280).max(c.dim * 8192).max(c.n_experts * c.dim).max(if tmax > sub { 25600 * 6144 } else { 0 });
         anyhow::ensure!(c.idx_heads == 32 && c.idx_dim == 128, "indexer_score_i8 is built for 32 heads x 128");
         anyhow::ensure!(3 * c.inter * c.dim <= max_w && c.top_k <= 8, "prefill buffers: unexpected expert shape");
+        // two Q8_0 experts; half as large again where a chunk is one pass (`prestage` fills them)
+        let stage = 3 * c.inter * c.dim / 32 * 34 + 4096;
+        let stage = if tmax > sub { stage } else { stage / 2 * 3 };
         let nb = score_ctx / c.cand_block + 1;
         let qrows = if narrow { SUB_SIZED } else { SUB };
         let e = if narrow { 2 } else { 4 };
@@ -340,7 +343,7 @@ impl PrefillBufs {
             keep: g.alloc(qrows * nb)?,
             keep_tail: g.alloc((c.n_layers - 1 - c.cand_layer) * c.window * nb)?,
             topk_scratch: g.alloc(crate::gpumodel::topk_scratch_bytes(c, score_ctx, qrows))?,
-            estage: [g.alloc(3 * c.inter * c.dim / 32 * 34 + 4096)?, g.alloc(3 * c.inter * c.dim / 32 * 34 + 4096)?],
+            estage: [g.alloc(stage)?, g.alloc(stage)?],
             ev_ready: (0..MAX_STAGES).map(|_| g.event()).collect::<Result<_>>()?,
             ev_free: (0..MAX_STAGES).map(|_| g.event()).collect::<Result<_>>()?,
             ev_moe: g.event()?,
@@ -369,12 +372,14 @@ impl PrefillBufs {
     /// most LUMA_PREFILL_STAGES (default and cap MAX_STAGES). With two slots the copy of the expert after next waited
     /// for the current one's kernels, so each few-token expert stalled the main stream on its copy even when the
     /// layer's kernels took longer than its copies; a deeper ring lets the side stream copy ahead through them.
-    fn stage_slots(&self, eb: usize) -> Vec<u64> {
+    ///
+    /// `o_only`: the two buffers hold the layer's prestaged experts (`prestage`)
+    fn stage_slots(&self, eb: usize, o_only: bool) -> Vec<u64> {
         static N: std::sync::LazyLock<usize> =
             std::sync::LazyLock::new(|| std::env::var("LUMA_PREFILL_STAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_STAGES).clamp(2, MAX_STAGES));
         let n = *N;
         let eb = eb.div_ceil(256) * 256;
-        [&self.estage[0], &self.estage[1], &self.o].iter().flat_map(|b| (0..b.bytes / eb).map(move |i| b.ptr + (i * eb) as u64)).take(n).collect()
+        [&self.estage[0], &self.estage[1], &self.o].iter().skip(if o_only { 2 } else { 0 }).flat_map(|b| (0..b.bytes / eb).map(move |i| b.ptr + (i * eb) as u64)).take(n).collect()
     }
 
     /// chunk row `t` of `x`, and the attention's f32 input rows of the pass starting there
@@ -410,6 +415,25 @@ impl PrefillBufs {
 const MAX_STAGES: usize = 16;
 /// prestaged experts per layer at most (GpuModel::prestage)
 const MAX_PRESTAGE: usize = 192;
+/// LUMA_PF_PRESTAGE_AHEAD (read once; default on, 0 = off): a pass of at most `sub` rows prestages the experts the next
+/// layer's router picks for this layer's FFN input (`route_ahead`)
+fn pf_prestage_ahead() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_PRESTAGE_AHEAD").is_ok_and(|v| v == "0"));
+    *ON
+}
+/// The bytes `prestage` copies for a pass of `n` rows it has a guess for: about what GPU0's link carries until the layer's
+/// first expert copy (0.7 ms and 2.9 us a row to the picks on an RTX 5090, 28 GB/s)
+fn ahead_bytes(n: usize) -> usize {
+    30_000_000 + 80_000 * n
+}
+/// the rows an expert must be guessed for: one or two are often wrong
+const AHEAD_ROWS: u32 = 3;
+/// LUMA_PF_G0_FIRST (read once; default 4, 0 = off): so many of GPU0's expert copies are issued before GPU1's experts, whose
+/// few hundred calls keep the host for up to a millisecond a layer
+fn pf_g0_first() -> usize {
+    static V: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_G0_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
+    *V
+}
 /// LUMA_PREFILL_PRESTAGE=1 (read once; default off): legacy single-GPU prestage into pb.h tail
 pub(crate) fn prestage_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LUMA_PREFILL_PRESTAGE").is_ok_and(|v| v == "1"));
@@ -1901,6 +1925,48 @@ impl GpuModel<'_> {
         Ok(())
     }
 
+    /// The `n` rows of layer `li`'s FFN input that `route_rows` just routed (chunk rows from r0 on, one pass) through layer
+    /// `li + 1`'s router too, with the decode lookahead's correction (LaPred): a guess of its picks, copied behind this
+    /// layer's own in `route_host` for `prestage` to count
+    fn route_ahead(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (d, ne, k) = (c.dim, c.n_experts, n * c.top_k);
+        let ln = &self.layers[li + 1];
+        // x as bf16, the logits, V x behind them, and U (V x)
+        let xb = if pb.narrow { pb.x_row(r0, d) } else { pb.act16.ptr };
+        let lg = pb.tmp.ptr;
+        self.g.gemm_bf16(xb, ln.gate_w.buf.ptr, lg, n, d, ne, ne)?;
+        if let Some(lp) = self.la_pred.as_ref() {
+            let (vx, uvx) = (lg + (n * ne * 4) as u64, lg + (n * (ne + lp.r) * 4) as u64);
+            // (h16 is free until the shared expert)
+            self.g.gemm_bf16(xb, lp.v[li].buf.ptr, vx, n, d, lp.r, lp.r)?;
+            self.g.launch(self.k["to_bf16"], (((n * lp.r) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(vx), Arg::P(pb.h16.ptr), Arg::I((n * lp.r) as i32)])?;
+            self.g.gemm_bf16(pb.h16.ptr, lp.u[li].buf.ptr, uvx, n, lp.r, ne, ne)?;
+            self.g.launch(self.k["add_inplace"], (((n * ne) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(lg), Arg::P(uvx), Arg::I((n * ne) as i32)])?;
+        }
+        // (rows and wrow are free until the host has grouped this layer's picks)
+        self.g.launch(self.k["router_topk"], (n as u32, 1, 1), 32, 0, &[Arg::P(lg), Arg::P(ln.gate_bias.ptr), Arg::P(pb.rows.ptr), Arg::P(pb.wrow.ptr), Arg::I(ne as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li + 1))])?;
+        let (s, _, _) = self.route_host.as_ref().expect("route_host_for");
+        // SAFETY: 2 k values (route_host_for), written by this copy and read after the event
+        let sh = unsafe { std::slice::from_raw_parts_mut((s.host_ptr() as *mut i32).add(k), k) };
+        self.g.dtoh(sh, pb.rows.ptr)?;
+        self.g.record(self.ev_ahead, false)?;
+        self.ahead.set(Some((li + 1, n)));
+        Ok(())
+    }
+
+    /// `route_ahead`'s guess for layer `li`: rows per expert over the last `n` of its rows
+    fn ahead_counts(&self, li: usize, n: usize) -> Result<Option<Vec<u32>>> {
+        let Some((_, m)) = self.ahead.get().filter(|a| a.0 == li && a.1 >= n) else { return Ok(None) };
+        self.g.event_sync(self.ev_ahead)?;
+        let k = self.m.cfg.top_k;
+        // SAFETY: `route_ahead`'s copy, done
+        let sh = unsafe { std::slice::from_raw_parts((self.route_host.as_ref().expect("route_host_for").0.host_ptr() as *const i32).add(m * k), m * k) };
+        let mut cnt = vec![0; self.m.cfg.n_experts];
+        sh[(m - n) * k..].iter().for_each(|&e| cnt[e as usize] += 1);
+        Ok(Some(cnt))
+    }
+
     /// The routing's pinned host copy (sel, wts) and its event, kept across layers; grown here to `k` values, only at a
     /// prompt's first layer, when the buffers' size changes with the prefill buffers
     fn route_host_for(&mut self, pb: &PrefillBufs, k: usize) -> Result<()> {
@@ -2448,6 +2514,7 @@ impl GpuModel<'_> {
         let tn = tokens.len();
         assert!(tn <= pb.tmax);
         self.pre_plan.clear();
+        self.ahead.set(None);
         let p0 = self.pos;
         // LUMA_PREFILL_PIN: its ring (once)
         if pin_on() && self.pin.is_none() {
@@ -3545,8 +3612,11 @@ impl GpuModel<'_> {
     /// non-resident arena experts into the unused `pb_slab` tail (and `pb.h` tail when `tn < pb.tmax`) on `pre_stream`
     /// so the PCIe H2D Copy Engine works during attention instead of idling until routing. Bit-exact (Class E):
     /// prefill_moe runs the exact same experts in the exact same order, reading pre-staged ones straight from VRAM.
+    /// A pass of at most `sub` rows takes the experts `route_ahead` guessed, those of the most rows first (as prefill_moe's
+    /// split gives them to GPU0), into the staging buffers too: the ring then has `o` alone.
     fn prestage(&mut self, pb: &PrefillBufs, li: usize, tn: usize, n_active: usize, p0: usize, tail_done_ev: Option<crate::gpu::Event>) -> Result<()> {
         self.pre_plan.clear();
+        self.pre_estage = false;
         let (Some(s), Some(arena)) = (self.pre_stream.as_ref(), self.arena) else { return Ok(()) };
         if self.skip_experts || pb.ev_pre.is_empty() {
             return Ok(());
@@ -3556,7 +3626,8 @@ impl GpuModel<'_> {
         if !slab_mode && (tn >= pb.tmax || self.g1p.is_some()) {
             return Ok(());
         }
-        if slab_mode && n_active < 1024 {
+        let counts = if n_active <= pb.sub { self.ahead_counts(li, n_active)? } else { None };
+        if slab_mode && n_active < 1024 && counts.is_none() {
             return Ok(());
         }
         // Build up to two free VRAM regions: (1) unused pb_slab tail (when not in LUMA_LEND_KEEP sub-carve),
@@ -3582,6 +3653,19 @@ impl GpuModel<'_> {
                 regions.push((base, (end - base) as usize));
             }
         }
+        let size = |x: &[&[u8]; 3]| x.iter().map(|b| b.len()).sum::<usize>().next_multiple_of(256);
+        if counts.is_some() && regions.iter().map(|r| r.1).sum::<usize>() < 2 * ahead_bytes(n_active) {
+            let most = (0..c.n_experts).filter_map(|e| arena.get(li, e)).map(|x| size(&x)).max().unwrap_or(0);
+            if pb.o.bytes >= 4 * most {
+                let [a, b] = pb.estage.each_ref().map(|b| (b.ptr, b.ptr + b.bytes as u64));
+                if a.1.next_multiple_of(512) == b.0 {
+                    regions.push((a.0, (b.1 - a.0) as usize)); // carved side by side
+                } else {
+                    regions.extend([a, b].map(|r| (r.0, (r.1 - r.0) as usize)));
+                }
+                self.pre_estage = true;
+            }
+        }
         if regions.is_empty() {
             return Ok(());
         }
@@ -3589,7 +3673,9 @@ impl GpuModel<'_> {
         // attention is ~2.5x shorter than later chunks). Override via LUMA_PF_PRESTAGE_MAX_MB.
         let env_cap = std::env::var("LUMA_PF_PRESTAGE_MAX_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|mb| mb << 20);
         let budget = env_cap.unwrap_or_else(|| {
-            if slab_mode {
+            if counts.is_some() {
+                ahead_bytes(n_active)
+            } else if slab_mode {
                 let bpt = if p0 == 0 { 16_000 } else { 42_000 };
                 n_active.saturating_mul(bpt)
             } else {
@@ -3597,28 +3683,26 @@ impl GpuModel<'_> {
             }
         });
         let mut rem_budget = budget;
-        // Order candidates: hottest-first from pre_order[li] (non-GPU0/non-GPU1 arena experts), else expert index order.
-        let mut cand: Vec<(usize, [&[u8]; 3])> = Vec::new();
-        if slab_mode && li < self.pre_order.len() && !self.pre_order[li].is_empty() {
-            for &e in &self.pre_order[li] {
-                if !self.g1_pick.contains(&e)
+        // Order candidates: by guessed rows, else hottest-first from pre_order[li] (non-GPU0/non-GPU1 arena experts), else by
+        // expert index
+        let order: Vec<usize> = match (counts, self.pre_order.get(li)) {
+            (Some(n), _) => {
+                let mut v: Vec<usize> = (0..c.n_experts).filter(|&e| n[e] >= AHEAD_ROWS).collect();
+                v.sort_by_key(|&e| std::cmp::Reverse(n[e]));
+                v
+            }
+            (None, Some(v)) if slab_mode && !v.is_empty() => v.clone(),
+            _ => (0..c.n_experts).collect(),
+        };
+        let cand: Vec<(usize, [&[u8]; 3])> = order
+            .into_iter()
+            .filter(|&e| {
+                !self.g1_pick.contains(&e)
                     && self.exp0.as_ref().and_then(|s0| s0.slot_ptrs_live(li, e)).is_none()
                     && !self.exp1.as_ref().is_some_and(|s1| s1.has_live(li, e))
-                    && let Some(x) = arena.get(li, e)
-                {
-                    cand.push((e, x));
-                }
-            }
-        } else {
-            for e in 0..c.n_experts {
-                if self.exp0.as_ref().and_then(|s0| s0.slot_ptrs_live(li, e)).is_none()
-                    && !self.exp1.as_ref().is_some_and(|s1| s1.has_live(li, e))
-                    && let Some(x) = arena.get(li, e)
-                {
-                    cand.push((e, x));
-                }
-            }
-        }
+            })
+            .filter_map(|e| Some((e, arena.get(li, e)?)))
+            .collect();
         if cand.is_empty() {
             return Ok(());
         }
@@ -3631,7 +3715,7 @@ impl GpuModel<'_> {
             if self.pre_plan.len() >= max_k {
                 break;
             }
-            let sz = (g.len() + u.len() + dn.len()).next_multiple_of(256);
+            let sz = size(&[g, u, dn]);
             if sz == 0 || sz > rem_budget {
                 break;
             }
@@ -3674,8 +3758,10 @@ impl GpuModel<'_> {
         if pin_on() && self.pin.is_none() {
             self.pin_alloc()?;
         }
+        // one pass of a layer: the next one's picks are guessed too
+        let ahead = pf_prestage_ahead() && self.pre_stream.is_some() && route_early() && routed.is_none() && n <= pb.sub && li + 1 < c.n_layers;
         if route_early() && routed.is_none() {
-            self.route_host_for(pb, n * c.top_k)?;
+            self.route_host_for(pb, n * c.top_k * if ahead { 2 } else { 1 })?;
         }
         let t_moe = std::time::Instant::now();
         let l = &self.layers[li];
@@ -3789,6 +3875,9 @@ impl GpuModel<'_> {
                 let (sh, wh) = unsafe { (std::slice::from_raw_parts_mut(sp, k), std::slice::from_raw_parts_mut(wp, k)) };
                 // (under `routed` the batches before the last are on their way already)
                 self.route_to_host(pb, routed.map_or(0, |b| (n - 1) / b * b), n, ev)?;
+                if ahead {
+                    self.route_ahead(pb, li, r0, n)?;
+                }
                 if sh_cached {
                     let bit = if dense_i8(&l.sh_gate, I8_OSH) && dense_i8(&l.sh_up, I8_OSH) && dense_i8(sd, I8_OSH) { I8_OSH } else { 0 };
                     self.dequant_dmat(&l.sh_gate, 0, pb.w16.ptr, bit)?;
@@ -4173,7 +4262,7 @@ impl GpuModel<'_> {
         };
         let resident = |e: usize| self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)).is_some();
         let eb = spans.iter().filter(|s| !resident(s.0)).map(|s| src(s.0)).map(|(g, u, dn)| g.len() + u.len() + dn.len()).max().unwrap_or(0);
-        let slots = if eb > 0 { pb.stage_slots(eb) } else { vec![] };
+        let slots = if eb > 0 { pb.stage_slots(eb, self.pre_estage) } else { vec![] };
         anyhow::ensure!(eb == 0 || slots.len() >= 2, "prefill staging: {eb}-byte experts need two slots");
         let mut nstaged = 0usize;
         // LUMA_PREFILL_PIN: this layer's file-tier streamed experts in `place` order (the cold ones go last,
@@ -4328,13 +4417,6 @@ impl GpuModel<'_> {
         let readers = (nthr > 0).then(reader_pool);
         let caller = has_cpu.then(caller_pool);
         let mut body = || -> Result<()> {
-        // [DS-P36 / DS-P38] enqueue GPU1 (its last batch under LUMA_PF_G1_EARLY) after CPU MoE + GPU0 rows/compact gather are in flight
-        if use_g1 {
-            let streams: Vec<usize> = if routed.is_some() { std::mem::take(&mut g1_early_streams) } else { g1_stream_spans.iter().map(|s| s.0).collect() };
-            for b in g1_done..n.div_ceil(g1_rows) {
-                self.gpu1_rows(li, n, b, g1_rows, pb.sub, &sel, &wts, &streams)?;
-            }
-        }
         // the copy threads give up waiting once this scope's body returns (an error before their last job)
         struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for Stop<'_> {
@@ -4345,14 +4427,10 @@ impl GpuModel<'_> {
         let _stop = Stop(&pin_stop);
         // an expert's weights on the device (gate, up, down pointers, their type ids, its staging slot):
         // GPU0 store, the prestage region, else copied on the side stream into the next staging slot while the main
-        // stream computes the experts before it. `on`: the stream that uses them (None: the main stream;
-        // LUMA_PREFILL_DQ_AHEAD: its dequant stream)
-        let mut place = |e: usize, on: Option<&crate::gpu::BgStream>| -> Result<(u64, u64, u64, i32, i32, Option<usize>)> {
+        // stream computes the experts before it. Last: the event the stream that uses them waits for
+        type Placed = (u64, u64, u64, i32, i32, Option<usize>, Option<crate::gpu::Event>);
+        let mut place = |e: usize| -> Result<Placed> {
             let ex = &ml.experts[e];
-            let wait = |ev: crate::gpu::Event| match on {
-                Some(s) => self.g.wait_bg(ev, s),
-                None => self.g.wait(ev, false),
-            };
             let pre = self.pre_plan.iter().find(|p| p.0 == e).map(|p| (p.1, p.2));
             // LUMA_PREFILL_PIN: finished DMAs free their slots for the reader threads
             if let Some(p) = pin {
@@ -4362,13 +4440,12 @@ impl GpuModel<'_> {
                 }
             }
             Ok(match self.exp0.as_ref().and_then(|s| s.slot_ptrs_live(li, e)) {
-                Some((gp, up, dp, gt, dt)) => (gp, up, dp, gt, dt, None),
+                Some((gp, up, dp, gt, dt)) => (gp, up, dp, gt, dt, None, None),
                 // LUMA_PREFILL_PRESTAGE: copied during the attention, into the prestage region
                 None if pre.is_some() => {
                     let (base, j) = pre.unwrap();
                     let (gb, ub, _) = src(e);
-                    wait(pb.ev_pre[j])?;
-                    (base, base + gb.len() as u64, base + (gb.len() + ub.len()) as u64, type_id(ex.gate.ty), type_id(ex.down.ty), None)
+                    (base, base + gb.len() as u64, base + (gb.len() + ub.len()) as u64, type_id(ex.gate.ty), type_id(ex.down.ty), None, Some(pb.ev_pre[j]))
                 }
                 None => {
                     let (gb, ub, db) = src(e);
@@ -4413,11 +4490,29 @@ impl GpuModel<'_> {
                         self.g.htod_side(base + (gb.len() + ub.len()) as u64, db)?;
                     }
                     self.g.record(pb.ev_ready[b], true)?;
-                    wait(pb.ev_ready[b])?;
-                    (base, base + gb.len() as u64, base + (gb.len() + ub.len()) as u64, type_id(ex.gate.ty), type_id(ex.down.ty), Some(b))
+                    (base, base + gb.len() as u64, base + (gb.len() + ub.len()) as u64, type_id(ex.gate.ty), type_id(ex.down.ty), Some(b), Some(pb.ev_ready[b]))
                 }
             })
         };
+        // LUMA_PF_G0_FIRST: up to so many copies into the ring (which the main stream has not freed a slot of yet) come first
+        let mut first = std::collections::VecDeque::new();
+        let mut left = pf_g0_first().min(slots.len().saturating_sub(2));
+        for &(e, _, _) in &spans {
+            if is_cold(e) || left == 0 {
+                break;
+            }
+            let p = place(e)?;
+            left -= p.5.is_some() as usize;
+            first.push_back(p);
+        }
+        // [DS-P36 / DS-P38] enqueue GPU1 (its last batch under LUMA_PF_G1_EARLY) after CPU MoE + GPU0 rows/compact gather are in flight
+        if use_g1 {
+            let streams: Vec<usize> = if routed.is_some() { std::mem::take(&mut g1_early_streams) } else { g1_stream_spans.iter().map(|s| s.0).collect() };
+            for b in g1_done..n.div_ceil(g1_rows) {
+                self.gpu1_rows(li, n, b, g1_rows, pb.sub, &sel, &wts, &streams)?;
+            }
+        }
+        let mut place = |e: usize| first.pop_front().map_or_else(|| place(e), Ok);
         // [from dsx] T16: y = had128(had128(x * suh) @ W_inner) * svh on the activations around one f16
         // GEMM per matrix (t16_pre, gemm_f16 on W_inner^T from dequant_t16_f16, t16_post), in both prefill modes.
         // suh / svh are read from the weight bytes, so a staging buffer is released after the expert's last pass;
@@ -4613,8 +4708,11 @@ impl GpuModel<'_> {
             for ev in &pb.ev_w16free {
                 self.g.record(*ev, false)?;
             }
-            let mut prep = |i: usize| -> Result<(u64, u64, u64, i32, i32, Option<usize>)> {
-                let p = place(spans[i].0, Some(ds))?;
+            let mut prep = |i: usize| -> Result<Placed> {
+                let p = place(spans[i].0)?;
+                if let Some(ev) = p.6 {
+                    self.g.wait_bg(ev, ds)?;
+                }
                 self.g.wait_bg(pb.ev_w16free[i % 2], ds)?;
                 self.g.set_bg(Some(ds));
                 let r = dq3(p.0, p.1, p.2, p.3, p.4, w(i));
@@ -4625,7 +4723,7 @@ impl GpuModel<'_> {
             };
             let mut next = if spans.is_empty() { None } else { Some(prep(0)?) };
             for i in 0..spans.len() {
-                let (gp, up, dp, gt, dt, staged) = next.take().expect("the expert's dequantization was enqueued");
+                let (gp, up, dp, gt, dt, staged, _) = next.take().expect("the expert's dequantization was enqueued");
                 if i + 1 < spans.len() {
                     next = Some(prep(i + 1)?);
                 }
@@ -4640,7 +4738,10 @@ impl GpuModel<'_> {
         }
         let loop_spans: &[(usize, usize, usize)] = if ahead.is_some() { &[] } else { &spans };
         for &(e, off, nt) in loop_spans {
-            let (gp, up, dp, gt, dt, staged) = place(e, None)?;
+            let (gp, up, dp, gt, dt, staged, ready) = place(e)?;
+            if let Some(ev) = ready {
+                self.g.wait(ev, false)?;
+            }
             if t16(gt, dt) {
                 dq3(gp, up, dp, gt, dt, wg16)?;
                 passes(gp, up, dp, gt, dt, wg16, off, nt)?;
