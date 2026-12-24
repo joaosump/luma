@@ -1721,17 +1721,16 @@ impl<'m> GpuModel<'m> {
                     let g1_tmax = pl.prefill_chunk.max(pf_chunk_adapt());
                     let g1_batch = g1_batch_rows(g1_tmax, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub);
                     let has_any_ffn_abl = gm.ablate.iter().any(|s| s[ABL_FFN].is_some());
-                    let g1_free_pre = g1.mem_info()?.0;
-                    let g1p = prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl)?;
-                    let g1p_vram = g1_free_pre.saturating_sub(g1.mem_info()?.0);
-                    if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 && g1p_vram > (64 << 20) {
-                        drop(g1p);
-                        let slab = g1.alloc(g1p_vram)?;
-                        gm.g1p = Some(g1.with_carve(slab.ptr, slab.bytes, || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl))?);
+                    let new = || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl);
+                    gm.g1p = Some(if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 {
+                        // the slab is exactly the buffers' size, so the tail it lends to holds the same experts at every start
+                        let slab = g1.alloc(prefill::extent(&g1, new)?.next_multiple_of(2 << 20))?;
+                        let g1p = g1.with_carve(slab.ptr, slab.bytes, new)?;
                         g1_slab_init = Some(slab);
+                        g1p
                     } else {
-                        gm.g1p = Some(g1p);
-                    }
+                        new()?
+                    });
                 }
                 // LUMA_G1_SPIN (default on; 0 off): in one-token decode GPU1's streams wait for the route in a one-thread
                 // kernel spinning on it (spin_wait) instead of cuStreamWaitValue32, whose polling of host memory starts

@@ -248,18 +248,23 @@ impl Gpu1Prefill {
 
 pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [queries][positions] score matrix)
 
+/// The bytes `new`'s allocations take from a slab on `g` (`Gpu::with_carve`), one more behind them included: the same ones
+/// carved at an address nothing reads. Free VRAM before and after real ones would count the driver's 2 MiB blocks too, which
+/// depend on every allocation made earlier.
+pub(super) fn extent<T>(g: &Gpu, new: impl FnOnce() -> Result<T>) -> Result<usize> {
+    const DRY: u64 = 1 << 44;
+    g.with_carve(DRY, 1 << 40, || {
+        let bufs = new()?;
+        let end = g.alloc(1)?.ptr;
+        drop(bufs);
+        Ok((end - DRY) as usize + 4096)
+    })
+}
+
 impl PrefillBufs {
-    /// The bytes `new` takes from a slab (`Gpu::with_carve`), one more allocation behind it included: the same
-    /// allocations carved at an address nothing reads. Free VRAM before and after real ones would count the driver's
-    /// 2 MiB blocks too, which depend on every allocation made earlier.
+    /// `extent` of the buffers `new` makes
     pub(super) fn extent(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, score_ctx: usize, narrow: bool) -> Result<usize> {
-        const DRY: u64 = 1 << 44;
-        g.with_carve(DRY, 1 << 40, || {
-            let pb = PrefillBufs::new(g, m, tmax, max_ctx, score_ctx, narrow)?;
-            let end = g.alloc(1)?.ptr;
-            drop(pb);
-            Ok((end - DRY) as usize + 4096)
-        })
+        extent(g, || PrefillBufs::new(g, m, tmax, max_ctx, score_ctx, narrow))
     }
 
     /// `score_ctx`: the positions the indexer's score rows and top-k scratch hold (max_ctx, or for
