@@ -4,7 +4,7 @@
 //! codebook layers, a layer that the tail makes mixed, layers whose experts mix T16 and EXL3 mul1 roles
 //! (T16 gate / up with an EXL3 down and the reverse), picks resident nowhere); with the tail uploaded but not switched
 //! on, and after it is dropped, exactly what the store without it computes.
-use luma::experts::{ExpCfg, GpuExperts, RawExpert};
+use luma::experts::{ExpCfg, GpuExperts, RawExpert, Trade};
 use luma::gguf::GType;
 use luma::gpu::*;
 use luma::t16;
@@ -216,7 +216,7 @@ fn tail_swap_equals_one_store() {
             assert_eq!(d, 0, "{what}: layer {l} T = {t}");
         }
     };
-    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &leaving, &ri(&entering), &[], false, None).unwrap();
+    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &leaving, &ri(&entering), &[], false, None, &[]).unwrap();
     assert!(extra_leaving.is_empty());
     assert_eq!(placed, vec![(0, 8), (0, 9), (2, 4)], "every entering expert fits a freed region");
     assert!(st.tail_swap_poll(&g).unwrap().is_none(), "nothing uploaded yet");
@@ -299,7 +299,7 @@ fn tail_keep_evict_refill_equals_one_store() {
     g.sync().unwrap();
     cmp(&st, &mid, "region overwritten");
     let back: Vec<&((usize, usize), Mats)> = tail.iter().filter(|(k, _)| gone.contains(k)).collect();
-    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &[], &ri(back.iter().copied()), &[(low, (hi - low) as usize)], false, None).unwrap();
+    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &[], &ri(back.iter().copied()), &[(low, (hi - low) as usize)], false, None, &[]).unwrap();
     assert!(extra_leaving.is_empty());
     assert_eq!(placed.len(), gone.len(), "the region holds every evicted expert again");
     let t0 = std::time::Instant::now();
@@ -351,7 +351,7 @@ fn tail_swap_defrag_equals_one_store() {
     st.tail_wait(&g, &bg).unwrap();
     // Leave two adjacent 1.5-bit experts; together their coalesced hole fits one 3-bit expert that fits neither alone.
     let leaving = vec![(1, 1), (1, 2)];
-    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &leaving, &ri(&entering), &[], true, None).unwrap();
+    let (placed, extra_leaving) = st.tail_swap_begin(&g, &bg, &leaving, &ri(&entering), &[], true, None, &[]).unwrap();
     assert!(extra_leaving.is_empty());
     assert_eq!(placed, vec![(0, 3)], "coalesced 2x1.5-bit hole fits 3-bit entering expert");
     let t0 = std::time::Instant::now();
@@ -375,4 +375,68 @@ fn tail_swap_defrag_equals_one_store() {
             assert_eq!(p, q, "defrag swap layer {l} T={t}");
         }
     }
+}
+
+/// LUMA_TRADE: experts of the store that change places with others of their types, in their own layer and across layers, while
+/// the tail is picked again: at each stage the store computes what one store built with the experts it has then computes; also
+/// after the tail has gone, and where it goes with a trade's uploads still to come
+#[test]
+fn traded_store_equals_one_store() {
+    let g = Gpu::new(0).unwrap();
+    let c = ExpCfg { n_layers: 3, n_experts: 12, inter: 2304, dim: 5120, lim: 10.0 };
+    let mut seed = 0x7a4d_e000_0000_0003u64;
+    let mut t16e = || {
+        let (gu, dn, seed) = (GType::T16K15, GType::T16K2, &mut seed);
+        Mats { gu, dn, gate: t16_matrix(gu, c.dim, c.inter, seed), up: t16_matrix(gu, c.dim, c.inter, seed), down: t16_matrix(dn, c.inter, c.dim, seed) }
+    };
+    type Item = ((usize, usize), Mats);
+    let base: Vec<Item> = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (2, 0)].map(|k| (k, t16e())).into();
+    let tail: Vec<Item> = [(0, 4), (1, 5), (2, 6)].map(|k| (k, t16e())).into();
+    // (0, 1) for (0, 7), (1, 2) for (2, 9), then (0, 7) for (1, 8); the tail's (1, 5) for (0, 5)
+    let inn: Vec<Item> = [(0, 7), (2, 9), (1, 8)].map(|k| (k, t16e())).into();
+    let entering: Vec<Item> = vec![((0, 5), t16e())];
+    fn ri<'a>(v: impl IntoIterator<Item = &'a Item>) -> Vec<((usize, usize), RawExpert<'a>)> {
+        v.into_iter().map(|(k, m)| (*k, raw(m))).collect()
+    }
+    let all = || base.iter().chain(&tail).chain(&inn).chain(&entering);
+    let with = |keys: &[(usize, usize)]| GpuExperts::build(&g, c, &ri(all().filter(|x| keys.contains(&x.0))), true).unwrap();
+    let k = 6;
+    let mut cs = vec![];
+    for l in 0..3 {
+        for t in [1usize, 2, 8] {
+            let sel: Vec<i32> = (0..t * k).map(|j| [0, 1, 2, 4, 5, 7, 8, 9, 6, 11, 0, 7][(j + 5 * (j / k) + l) % 12]).collect();
+            let wts: Vec<f32> = (0..t * k).map(|j| 0.05 + (j % 7) as f32 * 0.03).collect();
+            let x: Vec<f32> = (0..t * c.dim).map(|j| ((j * 7919 + l) % 2001) as f32 / 1000.0 - 1.0).collect();
+            cs.push((l, t, sel, wts, x));
+        }
+    }
+    let same = |st: &GpuExperts, keys: &[(usize, usize)], what: &str| {
+        let one = with(keys);
+        for (l, t, sel, wts, x) in &cs {
+            let (p, q) = (run(&g, st, *l, sel, wts, x, k, *t, c.dim), run(&g, &one, *l, sel, wts, x, k, *t, c.dim));
+            assert!(p == q, "{what}: layer {l} T = {t}");
+        }
+    };
+    let trade = |out, i: usize| (Trade { out, inn: inn[i].0 }, raw(&inn[i].1));
+    let mut st = GpuExperts::build(&g, c, &ri(&base), true).unwrap();
+    let bg = g.bg_stream().unwrap();
+    st.tail_begin(&g, &bg, &ri(&tail), 0, false).unwrap();
+    st.tail_wait(&g, &bg).unwrap();
+    st.tail_swap_begin(&g, &bg, &[(1, 5)], &ri(&entering), &[], true, None, &[trade((0, 1), 0), trade((1, 2), 1)]).unwrap();
+    assert!(st.trading() && !st.has(0, 1) && !st.has(1, 2) && !st.has(0, 7));
+    same(&st, &[(0, 0), (1, 0), (1, 1), (2, 0), (0, 4), (2, 6)], "begun");
+    st.tail_feed(&g, &bg, usize::MAX).unwrap();
+    g.sync_bg(&bg).unwrap();
+    st.tail_swap_poll(&g).unwrap().expect("uploaded");
+    assert!(!st.trading() && st.has(0, 7) && st.has(2, 9));
+    same(&st, &[(0, 0), (1, 0), (1, 1), (2, 0), (0, 7), (2, 9), (0, 4), (2, 6), (0, 5)], "in");
+    st.tail_end(&g, &bg).unwrap();
+    same(&st, &[(0, 0), (1, 0), (1, 1), (2, 0), (0, 7), (2, 9)], "without the tail");
+    // the tail again, and dropped with a trade begun and nothing of it uploaded
+    st.tail_begin(&g, &bg, &ri(&tail), 0, false).unwrap();
+    st.tail_wait(&g, &bg).unwrap();
+    st.tail_swap_begin(&g, &bg, &[], &[], &[], true, None, &[trade((0, 7), 2)]).unwrap();
+    st.tail_end(&g, &bg).unwrap();
+    assert!(st.has(1, 8) && !st.has(0, 7));
+    same(&st, &[(0, 0), (1, 0), (1, 1), (2, 0), (1, 8), (2, 9)], "dropped with a trade under way");
 }
