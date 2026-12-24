@@ -27,7 +27,7 @@ and the Qwen models (Qwen3.8-Flash-Next, Qwen4-35B-A3B), detected from the model
 | `engine/src/kernels/` | CUDA kernels, compiled by `engine/build.rs` into one fatbin |
 | `engine/tests/` | Integration and GPU tests; `tests/data/` holds the small fixtures |
 | `bench/` | Standalone hardware and kernel microbenchmarks |
-| `quant/` | Quantization and conversion tools (EXL3 mul1 splice, verifier, oracle) |
+| `quant/` | Quantization and conversion tools (EXL3 mul1 splice, verifier, oracle; the draft model's packer) |
 | `tools/check_docs.py` | Documentation checker (variables and links) |
 | `.github/` | Issue and pull request templates, CI workflow |
 

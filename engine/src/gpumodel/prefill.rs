@@ -2731,6 +2731,14 @@ impl GpuModel<'_> {
                 let arow = |base: u64, width: usize| base + (a0 * width * 4) as u64;
                 let l = &self.layers[li];
                 let kv_only = a0 + na <= kv_end;
+                if let Some((n, i)) = self.ds.as_ref().filter(|_| last).and_then(|n| Some((n, n.layers.iter().position(|&x| x == li)?))) {
+                    // LUMA_DSPARK: the rows of the draft model's window
+                    let from = tn - n.window().min(tn);
+                    let at = from.max(a0);
+                    if at < a0 + na {
+                        n.feature(&self.g, self.h_row(pb, at), self.pf_hb, i, a0 + na - at, n.tail(at - from))?;
+                    }
+                }
                 if !kv_only {
                     self.hc_mixes_rows(&l.hc_attn, self.h_row(pb, a0), arow(pb.mix_a.ptr, 24), na)?;
                 }
@@ -2832,6 +2840,10 @@ impl GpuModel<'_> {
         if !last {
             self.g.sync()?;
             return Ok(None);
+        }
+        if let Some(n) = self.ds.as_mut() {
+            let t = n.window().min(tn);
+            n.prompt(&self.g, p0 + tn - t, t)?;
         }
         let _ = all_logits;
         // logits of the final token (or of every token, `eval_logits`)

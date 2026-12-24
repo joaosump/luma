@@ -7,6 +7,7 @@ use crate::model::{Mat, Model, dot, matvec};
 use crate::numerics::{round_bf16, silu};
 use anyhow::{Result, bail};
 
+pub mod dspark;
 mod engram_io;
 mod pass;
 mod prefill;
@@ -237,6 +238,8 @@ pub struct GpuModel<'m> {
     pass_undo: Option<pass::Undo>,
     pass_rows: usize,
     pass_picks: std::sync::Arc<crate::handoff::PassPicks>,
+    /// LUMA_DSPARK (gpumodel/dspark.rs)
+    ds: Option<dspark::Dspark>,
     // work buffers (T = 1)
     h: Buf,
     x: Buf,
@@ -1435,6 +1438,7 @@ impl<'m> GpuModel<'m> {
             pass_undo: None,
             pass_rows: 0,
             pass_picks: std::sync::Arc::new(crate::handoff::PassPicks::new(c.n_layers, c.n_experts, c.top_k)),
+            ds: None,
             skip_experts,
             hybrid: None,
             route_host: None,
@@ -1588,6 +1592,12 @@ impl<'m> GpuModel<'m> {
         if draft_on() && pl.slots <= 1 {
             if let Some(why) = gm.pass_setup()? {
                 eprintln!("drafts: off, one token at a time ({why})");
+            }
+            if let Some(dir) = std::env::var_os("LUMA_DSPARK").filter(|d| !d.is_empty() && gm.pass.is_some()) {
+                gm.ds = dspark::Dspark::load(&gm.g, c, std::path::Path::new(&dir), |t, x| gm.m.embed.dequant(t, x))?;
+                if gm.ds.is_none() {
+                    eprintln!("LUMA_DSPARK: off, GPU {} has no FP4 tensor cores", gm.g.name);
+                }
             }
             vlog.stage(&gm.g, "several-token passes", &[])?;
         }
@@ -4359,16 +4369,41 @@ impl<'m> GpuModel<'m> {
         let t_enq = std::time::Instant::now();
         let r = (|| -> Result<()> {
             self.step_begin(token)?;
+            if let Some(n) = self.ds.as_mut() {
+                n.room(&self.g, self.pos, 1)?;
+            }
             let (mut collapsed, mut tm) = (0u8, std::time::Instant::now());
             for li in 0..self.m.cfg.n_layers {
+                self.ds_feature(li, self.h.ptr, 1)?;
                 collapsed = self.step_layer(li, collapsed, &mut tm)?;
             }
-            self.step_end_mode(t_enq, post, collapsed == 2)
+            self.step_end_mode(t_enq, post, collapsed == 2)?;
+            if let Some(n) = self.ds.as_mut() {
+                n.read(1);
+            }
+            Ok(())
         })();
         if r.is_err() {
             self.step_failed();
         }
         r
+    }
+
+    /// LUMA_DSPARK: what the draft model reads of `t` tokens where layer `li` is one it watches: h [t][4][dim], the layer's input
+    fn ds_feature(&self, li: usize, h: u64, t: usize) -> Result<()> {
+        let Some(n) = self.ds.as_ref() else { return Ok(()) };
+        n.layers.iter().position(|&l| l == li).map_or(Ok(()), |i| n.feature(&self.g, h, false, i, t, n.dst()))
+    }
+
+    pub fn has_dspark(&self) -> bool {
+        self.ds.is_some()
+    }
+
+    /// LUMA_DSPARK: guesses at the tokens after `next`, the one picked last (`Dspark::draft`)
+    pub fn guess(&mut self, next: u32) -> Result<Option<[dspark::Guess; dspark::GUESSES]>> {
+        let (m, pos) = (self.m, self.pos);
+        self.g.bind();
+        self.ds.as_mut().map_or(Ok(None), |n| n.draft(&self.g, pos, next, |x| m.embed.dequant(next as usize, x)))
     }
 
     /// A step that failed before its step_end: the CPU worker counts every route the step published (its own

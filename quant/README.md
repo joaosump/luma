@@ -38,3 +38,21 @@ exact integer sums per 256 inputs and one f32 epilogue, CPU and GPU bit for bit.
 Exactness: on 24 real matrices (layers 0 / 6 / 34 / 39, two experts, all roles, both K) the CPU decoder and the GPU
 prefill dequant (both layouts) equal exllamav3's `reconstruct` bit for bit, and the CPU and GPU GEMVs equal a GEMV built
 from exllamav3's decoded values alone bit for bit. dsx-t16 itself is unchanged: `luma gen` gives the 085f2c5 logits fnv.
+
+## DeepSeek's draft model
+
+`dspark_pack.py` writes the draft model of a DeepSeek V4.1 Flash checkpoint (`mtp.*`) as `LUMA_DSPARK` reads it
+([format](../docs/formats.md#dspark-draft-model)). It needs numpy, the shards that hold `mtp.*` and `head.weight`, and a file
+of token ids from text like what will be generated:
+
+```bash
+python quant/dspark_pack.py /path/to/DeepSeek-V4.1-Flash drafter-all --tokens tokens.txt
+```
+
+That keeps all 384 experts, 4.3 GB of VRAM. Most are hardly used: serve a while with `LUMA_DSPARK=drafter-all` and
+`LUMA_DSPARK_COUNTS=counts.json`, then keep the ones that were picked. 64 of them take 1.1 GB and guess nearly as well on
+the same kind of work; on another kind, count again.
+
+```bash
+python quant/dspark_pack.py /path/to/DeepSeek-V4.1-Flash drafter --tokens tokens.txt --counts counts.json --experts 32,20,12
+```

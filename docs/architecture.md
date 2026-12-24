@@ -219,6 +219,25 @@ the EXL3 6-bit dense half). Even a short prompt can use drafts: each row attends
   drafted token is judged by its match length and by how many of those places agree on it; how often such drafts were
   right, and what a pass costs next to a step, are learned while serving, and only drafts that pay are sent.
 
+### Drafts from the model's draft layers
+
+DeepSeek's checkpoint has a draft model of its own, DSpark (`mtp.*`; `dspark.rs` is its CPU reference): three stages with a
+window of 128 tokens and 128 experts each, which read what layers 37-39 take in and guess several tokens at once. With
+`LUMA_DSPARK` the server runs it (`gpumodel/dspark.rs`, `kernels/sm120a.cu`) beside the drafts copied from the
+conversation.
+
+- **Only guesses.** The passes above check them, so replies stay the ones single steps give, whatever the draft model
+  computes. It can therefore be cut down freely: a pack keeps the experts and the tokens that matter most, its experts at 2
+  bits, the rest at 4 ([formats](formats.md#dspark-draft-model)).
+- **Tensor cores on both sides.** Activations are cut into two MXFP4 columns, the values and what the first cut leaves of
+  them, and multiplied on the FP4 tensor cores of compute capability 12.0; the 2-bit weights are expanded to MXFP4 in
+  registers. A call takes 0.7 ms on an RTX 5090.
+- **When it is asked.** Before each pass the copied drafts are looked up. The draft model is asked as well where that has
+  paid lately, by how likely the first copied token is, and now and then where it has not. How often a guess is right is
+  learned by its place and the probability it came with; whichever source promises more tokens for the time is sent.
+- **What it reads** is kept from every step, pass and prompt end (the last 128 rows), and enters its key and value rings
+  when it is next asked, or when 8 rows wait.
+
 ### Route bias
 
 `LUMA_ROUTE_BIAS=X` adds a selection bonus X to GPU-resident experts in the router's top-k, steering picks toward

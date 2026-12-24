@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Config {
     pub vocab: usize,
     pub dim: usize,

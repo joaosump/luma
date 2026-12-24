@@ -36,6 +36,7 @@ Paths relative to `src/`.
 | `kernels/` | `luma.cu` (dense path, attention, compressor, indexer, router, prefill helpers), `moe.cuh`, `expert_fast.cuh` (repacked VRAM experts, int8 mma, T tokens), `t16.cuh` (T16 and EXL3), `topk.cuh`, `iq4.cuh`, `iq_tables.cuh`; the Qwen kernels `qwen.cuh` (decode), `qwen_attn.cuh` (full attention, QSA indexer), `qwen_gdn.cuh` (gated delta net), `qwen_prefill.cuh`, `qwen_moe_i8.cuh` (prefill experts, int8 tensor cores), `qwen_m1g.cuh` (prefill EXL3 experts), `qwen_mtp.cuh`, `qwen_dflash2.cuh`, `qwen_spec.cuh` (token picks) |
 | `gpumodel.rs` | DeepSeek GPU decode: dense half on GPU0, experts on GPU0 / GPU1 / CPU, sync-free per-layer handoff |
 | `gpumodel/prefill.rs` | DeepSeek prefill: encoder for every token, decoder dependency cone, grouped expert GEMMs, hybrid CPU share |
+| `gpumodel/dspark.rs` | DSpark on the GPU: guesses for several-token passes |
 | `gpumodel/engram_io.rs` | decode's Engram row reads on one io_uring thread |
 | `gpumodel/vision.rs` | DeepSeek V4.1 Flash's vision tower on GPU0 |
 | `experts.rs` | VRAM expert stores (residency table), the hugepage RAM arena, file-tier read-ahead |

@@ -297,6 +297,8 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | Variable | Default | Meaning |
 |---|---|---|
 | `LUMA_DRAFT` | on | Where a reply's last tokens occurred earlier in the conversation, the tokens that followed there are drafted and checked together, up to 4 tokens a pass: the same replies, faster on text that repeats. Uses one slot, the EXL3 6-bit dense half (`LUMA_DENSE_EXL3`) and the slot's existing decode memory, including at 1M context. `0` = off; `idle` = the same buffer layout but no drafts, to compare replies |
+| `LUMA_DSPARK` | off | `DIR`, written by [`quant/dspark_pack.py`](../quant/README.md#deepseeks-draft-model): the checkpoint's own draft model guesses the next 3 tokens where copying from the conversation (`LUMA_DRAFT`, which it needs) is not good enough. The same replies at the same placement; its 1.1 GB (64 experts) come out of the first GPU's experts. Compute capability 12.0 (RTX 50), otherwise ignored with a message |
+| `LUMA_DSPARK_COUNTS` | off | `FILE`: counts which experts the draft model's routers pick, those left out of the pack included, and rewrites FILE every 512 guesses (`[[stage, expert, picks], ...]`, most first; an existing file is continued), for `quant/dspark_pack.py --counts` |
 
 #### Decode
 

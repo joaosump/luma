@@ -346,6 +346,9 @@ impl GpuModel<'_> {
         }
         self.pos = q;
         self.engram_hist.truncate(u.hist + keep);
+        if let Some(n) = self.ds.as_mut() {
+            n.keep(keep, u.t);
+        }
         self.pass_picks.keep(keep, self.lend.as_ref().map(|l| &l.flag.recent[..]));
         self.lend_advance(keep - 1);
         self.engram_speculate_tok(next);
@@ -358,6 +361,9 @@ impl GpuModel<'_> {
         let (t, p0, d, w) = (tokens.len(), self.pos, c.dim, c.window);
         self.g.bind();
         self.tokp_ready_pos = usize::MAX;
+        if let Some(n) = self.ds.as_mut() {
+            n.room(&self.g, p0, t)?;
+        }
         let n0 = self.engram_hist.len();
         self.engram_hist.extend(tokens.iter().map(|&tk| c.engram_token_map[tk as usize] as i64));
         for (j, r) in p.readers.iter_mut().take(t).enumerate() {
@@ -388,7 +394,11 @@ impl GpuModel<'_> {
         self.g.htod(p.mix_f.ptr, mix)?;
         let mut collapsed = false;
         for li in 0..c.n_layers {
+            self.ds_feature(li, p.h.ptr, t)?;
             collapsed = self.pass_layer(p, li, t, collapsed)?;
+        }
+        if let Some(n) = self.ds.as_mut() {
+            n.read(t);
         }
         self.gemv_t(&self.head, p.x.ptr, p.logits.ptr, t)?;
         let v = c.vocab;

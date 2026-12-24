@@ -118,6 +118,22 @@ layer side by side (two residency tables, the two paths' sums added), and role-m
 original FP4, range-fetched from Unsloth's UD-Q4_K_XL, the rest T16) run on the same paths. Tests:
 `mixed_call_matches_parts` (CPU), `gpu_t16` `t16_mixed_layer_decode` and `mxfp4_prefill_dequant`.
 
+## DSpark draft model
+
+`LUMA_DSPARK` names a directory with `config.json` and `drafter.safetensors`, written by
+[`quant/dspark_pack.py`](../quant/README.md#deepseeks-draft-model) from the checkpoint's `mtp.*` tensors and output head.
+Every matrix has a power-of-two scale per 32 inputs, chosen for the least squared error:
+
+- **MXFP4** (`NAME.q`, `NAME.s`; everything but the routed experts): E2M1 nibbles, the first value low, and UE8M0 scale
+  bytes.
+- **2-bit** (`Z.gu`, `Z.dn`: a stage's experts, gate and up in one matrix, down in the other): a value is plus or minus one of
+  two E2M1 magnitudes. A block's byte names the pair in bits 6-7 (1 and 3, 1.5 and 4, 1 and 4, 2 and 6) and the scale's
+  exponent, less 64, in bits 0-5. 64 values are four 32-bit words; nibble `i` of word `w` holds value `8 w + i` of the first
+  32 in bits 0 (the larger magnitude) and 3 (negative), and that of the second 32 in bits 1 and 2.
+
+`Z.qkv` is `wq_a` above `wkv`, `ctx_kv` the three stages' `wkv`, `head` and `markov_head` the rows of the tokens in `ids`;
+`config.json`'s `experts` lists the experts of each stage in the order of `Z.gu` and `Z.dn`. Routers are whole (BF16).
+
 ## Qwen models
 
 The `qwen4exp` engine (`qwen/gpu.rs`) keeps the dense weights in VRAM: Q6_K as the 6-bit planes (lossless), Q8_0

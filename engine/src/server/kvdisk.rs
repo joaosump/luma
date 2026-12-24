@@ -1036,7 +1036,8 @@ fn digest_var_with_buf(h: &mut sha2::Sha256, k: &str, v: &str, buf: &mut Vec<u8>
     match k {
         // Neither output files nor page-cache eviction targets supply model data. If a served file is
         // also under an eviction root, its actual input path still contributes its usual digest.
-        "LUMA_ROUTE_COUNTS" | "LUMA_ROUTE_TRACE" | "LUMA_DROP_CACHE_DIRS" => {}
+        // The draft model's guesses never reach the KV.
+        "LUMA_ROUTE_COUNTS" | "LUMA_ROUTE_TRACE" | "LUMA_DROP_CACHE_DIRS" | "LUMA_DSPARK" | "LUMA_DSPARK_COUNTS" => {}
         "LUMA_RANK_COUNTS" => {
             // Placement sums these files and skips missing ones; bare names work just like absolute paths.
             for f in v.split(':').filter(|f| !f.is_empty()) {

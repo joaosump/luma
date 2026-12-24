@@ -895,7 +895,7 @@ pub fn real_engine(args: &RealEngineArgs, metrics: &Arc<Metrics>) -> Result<Box<
         if gm.gpu_topk_enabled() {
             extras.push(("GPU top-K".into(), format!("on (K={})", crate::gpumodel::GPU_TOPK_K)));
         }
-        extras.push(("Drafts".into(), if gm.drafts() { "copied from the conversation".into() } else { "off".into() }));
+        extras.push(("Drafts".into(), if !gm.drafts() { "off".into() } else if gm.has_dspark() { "copied from the conversation, DSpark".into() } else { "copied from the conversation".into() }));
         metrics.set_extras(extras);
     }
     let drafter = gm.drafts().then(Drafter::default);
@@ -1022,16 +1022,28 @@ impl Engine for Real {
             } else {
                 RowPost::Logits
             };
-            // passes, tokens drafted, drafts that were right
-            let (mut passes, mut drafted, mut right) = (0usize, 0usize, 0usize);
+            // passes, tokens drafted, drafts that were right; LUMA_DSPARK: calls
+            let (mut passes, mut drafted, mut right, mut asked) = (0usize, 0usize, 0usize, 0usize);
             let mut left = p.max_new;
             while left > 0 {
-                let t_it = Instant::now();
+                let mut t_it = Instant::now();
                 let most = self.gm.pass_most().min(left);
                 // the last token and the drafts behind it
                 let (mut toks, mut n) = ([0; PASS_T], 1);
                 if let (Some(prev), Some(d)) = (step_tok, self.drafter.as_mut()) {
-                    let drafts = d.draft(most);
+                    d.draft(most);
+                    if self.gm.has_dspark() && most > 1 && d.ask() {
+                        match self.gm.guess(prev) {
+                            Ok(Some(g)) => {
+                                asked += 1;
+                                d.guessed(most, &g.map(|g| (g.tok, g.p)), t_it.elapsed().as_secs_f32() * 1e3);
+                                t_it = Instant::now();
+                            }
+                            Ok(None) => {}
+                            Err(e) => return self.failed(e),
+                        }
+                    }
+                    let drafts = d.drafts();
                     n += drafts.len();
                     toks[0] = prev;
                     toks[1..n].copy_from_slice(drafts);
@@ -1162,7 +1174,7 @@ impl Engine for Real {
                 }
             }
             if passes > 0 {
-                tracing::info!(passes, drafted, right, "drafts");
+                tracing::info!(passes, drafted, right, asked, "drafts");
             }
             if let Some(last) = step_tok {
                 if use_topk {

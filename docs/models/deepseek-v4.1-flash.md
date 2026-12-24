@@ -184,6 +184,8 @@ in [Settings: DeepSeek V4.1 Flash](../settings.md#deepseek-v41-flash); the serve
   traffic (`LUMA_ROUTE_COUNTS` records them).
 - Lent prefill memory: `LUMA_LEND`, `LUMA_LEND_ADAPT`, `LUMA_LEND_RESELECT`: more experts on the GPU between
   prompts, faster decode; outputs change at rounding level, as with any placement change.
+- Draft model: `LUMA_DSPARK`, on an RTX 50: the checkpoint's own draft layers, packed by
+  [`quant/dspark_pack.py`](../../quant/README.md#deepseeks-draft-model); the same replies at the same placement.
 - Throughput: `--slots`, `--chunk`.
 - Conversation cache: `LUMA_PARK_SLOTS`, `LUMA_PARK_GB`, `LUMA_KV_DISK_DIR`, `LUMA_KV_DISK_GB`.
 - Options that change outputs, off by default: `LUMA_DEFER` (expert deferral), `LUMA_ROUTE_BIAS`, `LUMA_ABLATE`
