@@ -330,33 +330,25 @@ impl Drop for Tail {
 /// entries in its table as one table of every slot).
 fn slot_tables(c: &ExpCfg, maps: &[&HashMap<(usize, usize), Slot>], base: u64, fast: bool, t16: &[Option<(GType, GType)>], t16_b: &[Option<(GType, GType)>]) -> [Vec<u8>; 2] {
     let id = |t: GType| if fast { 2000 + t as u32 } else { t as u32 };
-    let table = |want16: bool| -> Vec<u8> {
-        let mut tab = vec![0u8; c.n_layers * c.n_experts * 32];
-        for l in 0..c.n_layers {
-            for e in 0..c.n_experts {
-                let o = (l * c.n_experts + e) * 32;
-                let keep = |sl: &&Slot| {
-                    if want16 {
-                        crate::t16::k2(sl.gu).is_some() && t16[l] == Some((sl.gu, sl.dn))
-                    } else {
-                        crate::t16::k2(sl.gu).is_none() || t16_b[l] == Some((sl.gu, sl.dn))
-                    }
-                };
-                match maps.iter().find_map(|s| s.get(&(l, e))).filter(keep) {
-                    Some(sl) => {
-                        tab[o..o + 8].copy_from_slice(&sl.gate.wrapping_sub(base).to_le_bytes());
-                        tab[o + 8..o + 16].copy_from_slice(&sl.up.wrapping_sub(base).to_le_bytes());
-                        tab[o + 16..o + 24].copy_from_slice(&sl.down.wrapping_sub(base).to_le_bytes());
-                        tab[o + 24..o + 28].copy_from_slice(&id(sl.gu).to_le_bytes());
-                        tab[o + 28..o + 32].copy_from_slice(&id(sl.dn).to_le_bytes());
-                    }
-                    None => tab[o..o + 8].copy_from_slice(&u64::MAX.to_le_bytes()),
-                }
-            }
+    let mut empty = [0u8; 32];
+    empty[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    let mut tabs = [empty.repeat(c.n_layers * c.n_experts), empty.repeat(c.n_layers * c.n_experts)];
+    // (the first map's slot counts: written last)
+    for (&(l, e), sl) in maps.iter().rev().flat_map(|m| m.iter()) {
+        let o = (l * c.n_experts + e) * 32;
+        let k16 = crate::t16::k2(sl.gu).is_some();
+        let keep = [!k16 || t16_b[l] == Some((sl.gu, sl.dn)), k16 && t16[l] == Some((sl.gu, sl.dn))];
+        let mut row = [0u8; 32];
+        for (i, p) in [sl.gate, sl.up, sl.down].into_iter().enumerate() {
+            row[i * 8..i * 8 + 8].copy_from_slice(&p.wrapping_sub(base).to_le_bytes());
         }
-        tab
-    };
-    [table(false), table(true)]
+        row[24..28].copy_from_slice(&id(sl.gu).to_le_bytes());
+        row[28..].copy_from_slice(&id(sl.dn).to_le_bytes());
+        for (tab, keep) in tabs.iter_mut().zip(keep) {
+            tab[o..o + 32].copy_from_slice(if keep { &row } else { &empty });
+        }
+    }
+    tabs
 }
 
 /// per layer: primary and optional secondary T16 / EXL3 mul1 (gate / up, down) types of `maps`' trellis slots,
@@ -1051,7 +1043,7 @@ impl GpuExperts {
     /// `extra`: free regions of the tail's buffer besides the leaving ones (LUMA_LEND_KEEP: where a short
     /// prompt's prefill buffers were), each split among as many entering experts as it holds.
     #[allow(clippy::type_complexity)]
-    pub fn tail_swap_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, leaving: &[(usize, usize)], entering: &[((usize, usize), RawExpert)], extra: &[(u64, usize)], defrag: bool, scores: Option<&HashMap<(usize, usize), f64>>, trades: &[(Trade, RawExpert)]) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    pub fn tail_swap_begin(&mut self, g: &Gpu, s: &crate::gpu::BgStream, leaving: &[(usize, usize)], entering: &[((usize, usize), RawExpert)], extra: &[(u64, usize)], defrag: bool, scores: Option<&[f64]>, trades: &[(Trade, RawExpert)]) -> Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
         let c = self.cfg;
         let al = |n: usize| n.next_multiple_of(256);
         let (mut base_a, mut base_b, mut trade_work) = (HashMap::new(), HashMap::new(), vec![]);
@@ -1132,10 +1124,11 @@ impl GpuExperts {
             // Adjacent-cold-evict: if a hot entering expert could not fit due to external fragmentation, displace at most
             // 2 colder surviving neighbors (total score < entering score) to create a contiguous span >= need.
             if let Some(sc) = scores && !unplaced.is_empty() {
+                let sc = |k: &(usize, usize)| sc[k.0 * c.n_experts + k.1];
                 unplaced.sort_by_key(|&(idx, _)| idx); // hottest first
                 for (idx, need) in unplaced {
                     let (k, x) = &entering[idx];
-                    let k_sc = sc.get(k).copied().unwrap_or(0.0);
+                    let k_sc = sc(k);
                     let mut items_s: Vec<((usize, usize), (u64, usize))> = regions.iter().map(|(&ek, &r)| (ek, r)).collect();
                     items_s.sort_unstable_by_key(|&(_, r)| r.0);
                     let mut runs: Vec<(u64, usize, Option<(usize, usize)>)> = Vec::with_capacity(items_s.len() * 2 + 1);
@@ -1162,7 +1155,7 @@ impl GpuExperts {
                                     break;
                                 }
                                 victims.push(ek);
-                                vscore += sc.get(&ek).copied().unwrap_or(0.0);
+                                vscore += sc(&ek);
                                 if victims.len() > 2 || vscore >= k_sc {
                                     break;
                                 }

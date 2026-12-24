@@ -650,45 +650,9 @@ impl G1Lend {
     }
 
     #[allow(clippy::type_complexity)]
-    fn choose(&self, n_layers: usize, n_experts: usize, recent: &[std::sync::atomic::AtomicU32], cur: Option<&std::collections::HashSet<(usize, usize)>>, exclude: &std::collections::HashSet<(usize, usize)>) -> (Vec<(usize, usize)>, std::collections::HashMap<(usize, usize), f64>) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if !self.adapt || recent.is_empty() {
-            let (mut items, mut used) = (vec![], 0usize);
-            for &(k, sz) in &self.cands {
-                if !exclude.contains(&k) && self.on_cpu.get(k.0, k.1) && used + sz <= self.cap {
-                    items.push(k);
-                    used += sz;
-                }
-            }
-            return (items, std::collections::HashMap::new());
-        }
-        let tot: Vec<f64> = (0..n_layers).map(|l| (0..n_experts).map(|e| recent[l * n_experts + e].load(Relaxed) as f64).sum()).collect();
-        let hyst = self.hyst;
-        let score = |l: usize, e: usize| {
-            let base = if tot[l] > 0.0 { recent[l * n_experts + e].load(Relaxed) as f64 / tot[l] } else { 0.0 };
-            if hyst > 1.0 && cur.is_some_and(|c| c.contains(&(l, e))) {
-                base * hyst
-            } else {
-                base
-            }
-        };
-        let mut scores = std::collections::HashMap::new();
-        let mut c: Vec<(usize, ((usize, usize), usize))> = self.cands.iter().cloned().enumerate().collect();
-        for &(_, ((l, e), _)) in &c {
-            let sc = score(l, e);
-            if sc > 0.0 {
-                scores.insert((l, e), sc);
-            }
-        }
-        c.sort_by(|a, b| score(b.1 .0 .0, b.1 .0 .1).total_cmp(&score(a.1 .0 .0, a.1 .0 .1)).then(a.0.cmp(&b.0)));
-        let (mut items, mut used) = (vec![], 0usize);
-        for (_, (k, sz)) in c {
-            if !exclude.contains(&k) && self.on_cpu.get(k.0, k.1) && used + sz <= self.cap {
-                items.push(k);
-                used += sz;
-            }
-        }
-        (items, scores)
+    fn choose(&self, n_layers: usize, n_experts: usize, recent: &[std::sync::atomic::AtomicU32], cur: Option<&std::collections::HashSet<(usize, usize)>>, exclude: &std::collections::HashSet<(usize, usize)>) -> (Vec<(usize, usize)>, Vec<f64>) {
+        let recent = if self.adapt { recent } else { &[] };
+        choose_tail(&self.cands, self.cap, recent, (n_layers, n_experts), self.hyst, cur, |k| !exclude.contains(&k) && self.on_cpu.get(k.0, k.1))
     }
 }
 
@@ -718,49 +682,46 @@ impl Lend {
         }
     }
 
-    /// [wild] the next tail in priority order (`pick` without the mask), plus pre-decay scores per expert
-    #[allow(clippy::type_complexity)]
-    fn choose_inner(&mut self, n_layers: usize, n_experts: usize, cur: Option<&std::collections::HashSet<(usize, usize)>>, exclude: Option<&std::collections::HashSet<(usize, usize)>>, decay: bool) -> (Vec<(usize, usize)>, std::collections::HashMap<(usize, usize), f64>) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let r = &self.flag.recent;
-        if r.is_empty() {
-            (self.items.clone(), std::collections::HashMap::new())
-        } else {
-            let tot: Vec<f64> = (0..n_layers).map(|l| (0..n_experts).map(|e| r[l * n_experts + e].load(Relaxed) as f64).sum()).collect();
-            let hyst = self.hyst;
-            let score = |l: usize, e: usize| {
-                let base = if tot[l] > 0.0 { r[l * n_experts + e].load(Relaxed) as f64 / tot[l] } else { 0.0 };
-                if hyst > 1.0 && cur.is_some_and(|c| c.contains(&(l, e))) {
-                    base * hyst
-                } else {
-                    base
-                }
-            };
-            let mut scores = std::collections::HashMap::new();
-            let mut c: Vec<(usize, ((usize, usize), usize))> = self.cands.iter().cloned().enumerate().collect();
-            for &(_, ((l, e), _)) in &c {
-                let sc = score(l, e);
-                if sc > 0.0 {
-                    scores.insert((l, e), sc);
-                }
-            }
-            c.sort_by(|a, b| score(b.1 .0 .0, b.1 .0 .1).total_cmp(&score(a.1 .0 .0, a.1 .0 .1)).then(a.0.cmp(&b.0)));
-            let (mut items, mut used) = (vec![], 0usize);
-            for (_, (k, sz)) in c {
-                if exclude.is_some_and(|ex| ex.contains(&k)) || !self.on_cpu.get(k.0, k.1) {
-                    continue;
-                }
-                if used + sz <= self.cap {
-                    items.push(k);
-                    used += sz;
-                }
-            }
-            if decay {
-                self.decay_recent();
-            }
-            (items, scores)
+    /// [wild] the next tail in priority order (`pick` without the mask), and `choose_tail`'s scores
+    fn choose_inner(&mut self, n_layers: usize, n_experts: usize, cur: Option<&std::collections::HashSet<(usize, usize)>>, exclude: Option<&std::collections::HashSet<(usize, usize)>>, decay: bool) -> (Vec<(usize, usize)>, Vec<f64>) {
+        if self.flag.recent.is_empty() {
+            return (self.items.clone(), vec![0.0; n_layers * n_experts]);
+        }
+        let r = choose_tail(&self.cands, self.cap, &self.flag.recent, (n_layers, n_experts), self.hyst, cur, |k| !exclude.is_some_and(|ex| ex.contains(&k)) && self.on_cpu.get(k.0, k.1));
+        if decay {
+            self.decay_recent();
+        }
+        r
+    }
+}
+
+/// The experts of a lent tail in order of priority: those of `cands` with the largest share of their layer's `recent` picks, times
+/// `hyst` for those in it now (`cur`), then the others in their order, as many as `may` be taken and fit `cap` bytes. And the
+/// scores, [layer * n_experts + expert].
+fn choose_tail(cands: &[((usize, usize), usize)], cap: usize, recent: &[std::sync::atomic::AtomicU32], (n_layers, n_experts): (usize, usize), hyst: f64, cur: Option<&std::collections::HashSet<(usize, usize)>>, may: impl Fn((usize, usize)) -> bool) -> (Vec<(usize, usize)>, Vec<f64>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut scores = vec![0f64; n_layers * n_experts];
+    for (row, picks) in scores.chunks_mut(n_experts).zip(recent.chunks(n_experts)) {
+        let total: f64 = picks.iter().map(|c| c.load(Relaxed) as f64).sum();
+        if total > 0.0 {
+            row.iter_mut().zip(picks).for_each(|(s, c)| *s = c.load(Relaxed) as f64 / total);
         }
     }
+    if hyst > 1.0 {
+        cur.into_iter().flatten().for_each(|&(l, e)| scores[l * n_experts + e] *= hyst);
+    }
+    let score = |i: u32| scores[cands[i as usize].0.0 * n_experts + cands[i as usize].0.1];
+    let (mut used, rest): (Vec<u32>, Vec<u32>) = (0..cands.len() as u32).partition(|&i| score(i) > 0.0);
+    used.sort_unstable_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+    let (mut items, mut bytes) = (vec![], 0);
+    for i in used.into_iter().chain(rest) {
+        let (k, sz) = cands[i as usize];
+        if bytes + sz <= cap && may(k) {
+            items.push(k);
+            bytes += sz;
+        }
+    }
+    (items, scores)
 }
 
 /// [wild] LUMA_LEND_SWAP's incremental re-pick of the active tail (and LUMA_LEND_KEEP's after a short

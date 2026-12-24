@@ -126,6 +126,9 @@ pub(super) struct Trader {
     /// room for `most` experts behind the arena's: the first one's matrices, and from one to the next
     room: [usize; 3],
     step: usize,
+    /// the pairs of types there are, and every expert's
+    pairs: Vec<Types>,
+    pair: Vec<u8>,
     /// a GPU's kernels take these types in a layer: [GPU][layer]
     kinds: [Vec<Vec<Types>>; 2],
     /// decode picks, halved every `HALF_LIFE` tokens
@@ -199,7 +202,15 @@ impl Trader {
             let s = m.cfg.top_k as f64 * HALF_LIFE / std::f64::consts::LN_2 / l.iter().sum::<f64>().max(1e-9);
             l.iter_mut().for_each(|x| *x *= s);
         }
-        Ok(Trader { most, m, arena, on_cpu, lent, helper: Helper::new(m, arena)?, stage: Stage::Idle, room: [first, first + r[0], first + r[0] + r[1]], step: r.iter().sum(), kinds, used, lane, left: vec![] })
+        let (mut pairs, mut pair) = (vec![], Vec::with_capacity(nl * ne));
+        for id in (0..nl).flat_map(|l| (0..ne).map(move |e| (l, e))) {
+            let t = types(m, id);
+            pair.push(pairs.iter().position(|&p| p == t).unwrap_or(pairs.len()) as u8);
+            if pair[pair.len() - 1] as usize == pairs.len() {
+                pairs.push(t);
+            }
+        }
+        Ok(Trader { most, m, arena, on_cpu, lent, helper: Helper::new(m, arena)?, stage: Stage::Idle, room: [first, first + r[0], first + r[0] + r[1]], step: r.iter().sum(), pairs, pair, kinds, used, lane, left: vec![] })
     }
 
     /// The next trades, and their reads begun
@@ -209,18 +220,22 @@ impl Trader {
         let tokens = new[..ne].iter().sum::<f64>() / self.m.cfg.top_k as f64;
         let keep = 0.5f64.powf(tokens / HALF_LIFE);
         self.used.iter_mut().zip(&new).for_each(|(u, n)| *u = *u * keep + n);
-        let mut by: HashMap<(u32, u32), (Vec<(f64, Id)>, Vec<(f64, Id, usize)>)> = HashMap::new();
+        // by pair of types: RAM's experts, the stores'
+        let mut by: Vec<(Vec<(f64, Id)>, Vec<(f64, Id, usize)>)> = vec![Default::default(); self.pairs.len()];
         for id in (0..nl).flat_map(|l| (0..ne).map(move |e| (l, e))) {
-            let t = types(self.m, id);
-            let (u, v) = (self.used[id.0 * ne + id.1], by.entry((t.0 as u32, t.1 as u32)).or_default());
-            match (0..2).find(|&g| stores[g].is_some_and(|s| s.has(id.0, id.1))) {
-                Some(g) => v.1.push((u, id, g)),
-                None if self.on_cpu.get(id.0, id.1) => v.0.push((u, id)),
-                None => {}
+            let i = id.0 * ne + id.1;
+            let (u, v) = (self.used[i], &mut by[self.pair[i] as usize]);
+            if self.on_cpu.get(id.0, id.1) {
+                v.0.push((u, id));
+            } else if let Some(g) = (0..2).find(|&g| stores[g].is_some_and(|s| s.has(id.0, id.1))) {
+                v.1.push((u, id, g));
             }
         }
         let mut all = vec![];
-        for (inn, out) in by.values_mut() {
+        for (inn, out) in &mut by {
+            // (one that is used too little for any of them)
+            let least = out.iter().map(|o| o.0).fold(f64::INFINITY, f64::min);
+            inn.retain(|n| n.0 > least * GAIN);
             inn.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             all.extend(match_up(inn, out, |n, g| self.kinds[g][n.0].contains(&types(self.m, n))));
