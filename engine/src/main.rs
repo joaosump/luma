@@ -387,22 +387,15 @@ fn main() -> Result<()> {
             let m = load(&model, engram.as_deref())?;
             let mut gm = luma::gpumodel::GpuModel::with_placement(&m, 0, ctx, luma::gpumodel::Placement { gpu0_gb, gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone(), slots: 1 })?;
             let total = ids.len();
-            let pb = gm.take_pb_for(total)?;
-            let mut bounds = vec![];
-            let mut s0 = 0;
-            while s0 < total {
-                let e = gm.chunk_end(&pb, s0, total);
-                bounds.push((s0, e));
-                s0 = e;
-            }
+            let mut pb = gm.take_pb_for(total)?;
             let t0 = Instant::now();
-            let mut logits = vec![];
-            for (i, &(a, b)) in bounds.iter().enumerate() {
+            let (mut logits, mut s0) = (vec![], 0);
+            while s0 < total {
                 let tc = Instant::now();
-                gm.engram_lookahead = bounds.get(i + 1).map(|&(a2, b2)| ids[a2..b2].to_vec()).unwrap_or_default();
-                let r = gm.prefill_chunk(&pb, &ids[a..b], i + 1 == bounds.len())?;
-                eprintln!("prefill chunk {a}..{b}: {:.2} s", tc.elapsed().as_secs_f64());
+                let (e, r) = gm.prefill_step(&mut pb, &ids, s0)?;
+                eprintln!("prefill chunk {s0}..{e}: {:.2} s", tc.elapsed().as_secs_f64());
                 if let Some(l) = r { logits = l; }
+                s0 = e;
             }
             let tp = t0.elapsed().as_secs_f64();
             println!("prefill {total} tokens in {tp:.2} s ({:.0} tok/s); next top5 {:?}", total as f64 / tp, top(&logits, 5));
@@ -570,8 +563,8 @@ fn main() -> Result<()> {
             if let Some(n2) = std::env::var("LUMA_GEN_TURN2").ok().and_then(|v| v.parse::<usize>().ok()) {
                 let n2 = n2.min(ids.len()).min(chunk);
                 let t = Instant::now();
-                let pb = gm.take_pb_for(n2)?;
-                let mut l2 = gm.prefill(&pb, &ids[..n2])?;
+                let mut pb = gm.take_pb_for(n2)?;
+                let mut l2 = gm.prefill(&mut pb, &ids[..n2])?;
                 gm.pb = Some(pb);
                 let tp2 = t.elapsed().as_secs_f64();
                 let mut h = l2.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
@@ -673,8 +666,8 @@ fn main() -> Result<()> {
                 gm.reset();
                 let seq = &toks[sq * len..(sq + 1) * len];
                 let lg = if prefill > 0 {
-                    let pb = gm.take_pb_for(prefill)?;
-                    let first = gm.prefill(&pb, &seq[..prefill]);
+                    let mut pb = gm.take_pb_for(prefill)?;
+                    let first = gm.prefill(&mut pb, &seq[..prefill]);
                     gm.pb = Some(pb);
                     let mut lg = vec![first?];
                     // the teacher-forced steps' time (the same tokens in every run: a decode A/B on fixed routing)

@@ -89,10 +89,10 @@ fn bytes<T: Copy>(x: &[T]) -> Vec<u8> {
 fn prefill(gm: &mut GpuModel, toks: &[u32], start: usize, mark_at: Option<usize>) -> (Vec<f32>, Option<luma::gpumodel::Mark>) {
     assert_eq!(gm.pos, start);
     let n = toks.len() - start;
-    let pb = gm.take_pb_for(n).unwrap();
+    let mut pb = gm.take_pb_for(n).unwrap();
     let (mut off, mut logits, mut mark) = (0, None, None);
     while off < n {
-        (off, logits) = gm.prefill_step(&pb, &toks[start..], off).unwrap();
+        (off, logits) = gm.prefill_step(&mut pb, &toks[start..], off).unwrap();
         if off < n && mark_at == Some(start + off) {
             mark = Some(gm.take_mark().unwrap());
         }

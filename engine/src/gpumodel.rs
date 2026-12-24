@@ -7,6 +7,7 @@ use crate::model::{Mat, Model, dot, matvec};
 use crate::numerics::{round_bf16, silu};
 use anyhow::{Result, bail};
 
+mod chunks;
 pub mod dspark;
 mod engram_io;
 mod pass;
@@ -276,6 +277,10 @@ pub struct GpuModel<'m> {
     engram_hist: Vec<i64>,
     /// the next prompt chunk's Engram rows, gathering on a helper thread (prefill.rs)
     pub(crate) engram_job: Option<prefill::EngramJob>,
+    /// LUMA_PF_CHUNK_ADAPT: the part of a prompt being read, and the slab bytes of prefill buffers by (rows, score positions,
+    /// bf16 rows)
+    chunk_plan: chunks::Plan,
+    chunk_bytes: HashMap<(usize, usize, bool), usize>,
     /// the tokens of the chunk after the next prefill_chunk call: its Engram rows are gathered during that call
     pub engram_lookahead: Vec<u32>,
     /// routed experts on the CPU pool (GSQ block types); None = reference matvec (FP4 checkpoint)
@@ -481,11 +486,6 @@ pub(crate) fn pf_chunk_adapt() -> usize {
     *V
 }
 
-/// the chunk sizes LUMA_PF_CHUNK_ADAPT=`adapt` may take past `--chunk` (`base`), ascending: every multiple of 8,192 rows
-/// between them, then `adapt` itself
-fn chunk_ladder(base: usize, adapt: usize) -> impl Iterator<Item = usize> {
-    (base / 8192 + 1..adapt.div_ceil(8192)).map(|i| i * 8192).chain([adapt])
-}
 /// GPU1's prefill batches (Gpu1Prefill::batch, slots) for chunks of up to `tmax` rows: the whole chunk of `--chunk` rows
 /// (`base`) in one slot; with LUMA_PF_CHUNK_ADAPT's longer ones at most LUMA_PF_G1_ROWS, and three quarters of a chunk (two
 /// slots of f16 rows and one of f32 sums: as much VRAM as a whole chunk's rows and sums)
@@ -554,6 +554,14 @@ struct KvVmBuf {
     row_bytes: usize,
     vm: crate::gpu::VmRange,
     mapped: usize,
+}
+
+impl KvVmBuf {
+    /// granules that hold `pos` positions
+    fn granules(&self, pos: usize, gran: usize) -> usize {
+        let rows = (pos / self.ratio + 1).min(self.vm.bytes / self.row_bytes);
+        (rows * self.row_bytes).div_ceil(gran).min(self.vm.len())
+    }
 }
 
 /// LUMA_KV_ELASTIC=1: slot-0 compressed KV and indexer key buffers (`comp_cache`, `idx_codes`) backed by reserved
@@ -1471,6 +1479,8 @@ impl<'m> GpuModel<'m> {
             candidates: vec![],
             engram_hist: vec![],
             engram_job: None,
+            chunk_plan: Default::default(),
+            chunk_bytes: HashMap::new(),
             engram_lookahead: vec![],
             cpu_moe: if matches!(m.src, crate::model::Source::Gguf(_)) {
                 crate::cpu::pool::pin_to(crate::cpu::pool::main_cpu()); // the caller spins too; keep it off the workers' cores
@@ -2189,15 +2199,7 @@ impl<'m> GpuModel<'m> {
             return Ok(());
         }
         let gran = ek.gran;
-        let need_g: Vec<usize> = ek
-            .kv
-            .iter()
-            .map(|b| {
-                let max_rows = b.vm.bytes / b.row_bytes;
-                let rows = (need_pos / b.ratio + 1).min(max_rows);
-                (rows * b.row_bytes).div_ceil(gran).min(b.vm.len())
-            })
-            .collect();
+        let need_g: Vec<usize> = ek.kv.iter().map(|b| b.granules(need_pos, gran)).collect();
         let delta: usize = ek.kv.iter().zip(&need_g).map(|(b, &ng)| ng.saturating_sub(b.mapped)).sum();
         if delta > 0 {
             let cur_pb_grans = ek.pb_vm.mapped();
@@ -2289,19 +2291,7 @@ impl<'m> GpuModel<'m> {
     fn shrink_kv(&mut self, keep_pos: usize) -> Result<()> {
         let Some(ek) = self.elastic_kv.as_ref() else { return Ok(()) };
         let gran = ek.gran;
-        let need_g: Vec<usize> = ek
-            .kv
-            .iter()
-            .map(|b| {
-                if keep_pos == 0 {
-                    0
-                } else {
-                    let max_rows = b.vm.bytes / b.row_bytes;
-                    let rows = (keep_pos / b.ratio + 1).min(max_rows);
-                    (rows * b.row_bytes).div_ceil(gran).min(b.vm.len())
-                }
-            })
-            .collect();
+        let need_g: Vec<usize> = ek.kv.iter().map(|b| if keep_pos == 0 { 0 } else { b.granules(keep_pos, gran) }).collect();
         let freed: usize = ek.kv.iter().zip(&need_g).map(|(b, &ng)| b.mapped.saturating_sub(ng)).sum();
         if freed == 0 {
             return Ok(());
@@ -2348,45 +2338,13 @@ impl<'m> GpuModel<'m> {
 
     pub fn take_pb_for(&mut self, n: usize) -> Result<PrefillBufs> {
         self.g1_unpark()?;
-        self.ensure_kv(self.pos + n)?;
         let on = self.exp0.as_ref().and_then(|e| e.tail_info()).is_some_and(|i| i.2);
         let want = self.lend.as_ref().is_some_and(|l| l.keep_max > 0 && n <= l.keep_max && l.kept.is_none());
         if !(want && on && self.images.is_empty() && self.pb_slab.is_some() && self.pb.is_none() && n > 0) {
             let pb = self.take_pb()?;
-            let adapt = pf_chunk_adapt();
-            if adapt > pb.tmax && n > pb.tmax && self.pb_slab.is_some() && self.lend.is_some() {
-                let slab = self.pb_slab.as_ref().unwrap();
-                let (slab_ptr, slab_bytes) = (slab.ptr, slab.bytes);
-                let score_ctx = (self.pos + n).next_multiple_of(1 << 16).min(self.max_ctx).max(1 << 16);
-                // a text prompt's bf16 rows fit about twice the chunk
-                let narrow = prefill::pf_narrow() && self.images.is_empty() && self.embed_bf16;
-                // the chunk that cuts the prompt into the fewest, the smallest such (its slack holds prestaged experts)
-                let mut fit: Option<(usize, usize)> = None;
-                for t in chunk_ladder(pb.tmax, adapt) {
-                    let need = PrefillBufs::extent(&self.g, self.m, t, self.max_ctx, score_ctx, narrow)?;
-                    if need > slab_bytes {
-                        break;
-                    }
-                    if fit.is_none_or(|(f, _)| n.div_ceil(t) < n.div_ceil(f)) {
-                        fit = Some((t, need));
-                    }
-                }
-                if let Some((adapt, need)) = fit {
-                    self.g.sync_all()?;
-                    self.lend.as_mut().unwrap().adapt_saved = Some(pb);
-                    let apb = self.g.with_carve(slab_ptr, slab_bytes, || {
-                        let mut p = PrefillBufs::new(&self.g, self.m, adapt, self.max_ctx, score_ctx, narrow)?;
-                        p.slab_end = self.g.alloc(1).map(|b| b.ptr).unwrap_or(slab_ptr + slab_bytes as u64);
-                        Ok(p)
-                    })?;
-                    if std::env::var_os("LUMA_VRAM_LOG").is_some() {
-                        eprintln!("pf_chunk_adapt: carved {adapt}-token pb (score_ctx={score_ctx}, {:.2} GB / {:.2} GB slab)", need as f64 / 1e9, slab_bytes as f64 / 1e9);
-                    }
-                    return Ok(apb);
-                }
-            }
-            return Ok(pb);
+            return self.size_pb(pb, n);
         }
+        self.ensure_kv(self.pos + n)?;
         let t = std::time::Instant::now();
         let log = std::env::var_os("LUMA_VRAM_LOG").is_some();
         self.g.sync_all()?;
@@ -5414,10 +5372,10 @@ impl GpuModel<'_> {
         Ok(r?.unwrap())
     }
 
-    /// Prefill `tokens` (continuing at self.pos) in chunks of at most `pb.tmax`; returns the last token's logits.
+    /// Prefill `tokens` (continuing at self.pos) in chunks (`chunk_ends`); returns the last token's logits.
     /// Earlier chunks skip the decoder half, so the final chunk must cover the decoder cone (19 windows) unless the
     /// whole call fits in one chunk.
-    pub fn prefill(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<f32>> {
+    pub fn prefill(&mut self, pb: &mut PrefillBufs, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut s0 = 0;
         let mut logits = None;
         while s0 < tokens.len() {
@@ -5426,38 +5384,20 @@ impl GpuModel<'_> {
         logits.ok_or_else(|| anyhow::anyhow!("empty prompt"))
     }
 
-    /// Where the chunk from `s0` of a `total`-token `prefill(pb, ..)` ends: `pb.tmax` further, the last chunk holding the
-    /// decoder cone or the whole prompt
-    pub fn chunk_end(&self, pb: &PrefillBufs, s0: usize, total: usize) -> usize {
-        let c = &self.m.cfg;
-        let cone = (c.n_layers - 1 - c.cand_layer) * c.window;
-        // LUMA_PF_CHUNK_ADAPT's longer chunks: the first takes the remainder (up to a whole `--chunk`), not the last. It is
-        // the one that waits for its Engram rows to be read; the later chunks' are read meanwhile
-        let len = match self.lend.as_ref().filter(|l| s0 == 0 && l.adapt_saved.is_some()) {
-            Some(l) => (total - (total.div_ceil(pb.tmax).max(1) - 1) * pb.tmax).next_multiple_of(l.tmax).min(pb.tmax),
-            None => pb.tmax,
-        };
-        let e = (s0 + len).min(total);
-        if e < total && total - e < cone { total.saturating_sub(cone).max(s0 + 1) } else { e }
-    }
-
-    /// Whether `take_pb_for` sizes chunks to the prompt (LUMA_PF_CHUNK_ADAPT), so that two prompts sharing a prefix may cut
-    /// it at different places
-    pub fn chunks_vary(&self) -> bool {
-        self.lanes.is_empty() && self.pb_slab.is_some() && self.lend.as_ref().is_some_and(|l| pf_chunk_adapt() > l.tmax)
-    }
-
     /// One chunk of `prefill(pb, tokens)`, from `s0` (0 = the call's start): where it ended, and the last
     /// token's logits after the final chunk. The server runs other slots' decode steps between chunks.
-    pub fn prefill_step(&mut self, pb: &PrefillBufs, tokens: &[u32], s0: usize) -> Result<(usize, Option<Vec<f32>>)> {
+    pub fn prefill_step(&mut self, pb: &mut PrefillBufs, tokens: &[u32], s0: usize) -> Result<(usize, Option<Vec<f32>>)> {
         let total = tokens.len();
         if s0 == 0 {
             self.engram_job_discard();
         }
-        let e = self.chunk_end(pb, s0, total);
-        if e < total {
-            self.engram_lookahead = tokens[e..self.chunk_end(pb, e, total)].to_vec();
+        let base = self.pos - s0;
+        let mut ends = self.chunk_ends(pb, base, total)?.iter().copied().skip_while(|&e| e <= s0);
+        let (e, next) = (ends.next().unwrap_or(total), ends.next());
+        if let Some(n) = next {
+            self.engram_lookahead = tokens[e..n].to_vec();
         }
+        self.fit_pb(pb, base, s0, e)?;
         // (prefill_pass reports the dashboard's progress layer by layer)
         let logits = self.prefill_chunk(pb, &tokens[s0..e], e == total)?;
         Ok((e, logits))

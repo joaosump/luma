@@ -95,6 +95,9 @@ pub struct PrefillBufs {
     ev_eng: [crate::gpu::Event; 2],
     logits: Buf,
     attn_tc: crate::attn::SparseAttnTc,
+    /// the positions `score` and `topk_scratch` hold, the queries scored at once
+    pub(super) score_ctx: usize,
+    qrows: usize,
     /// End address of this PrefillBufs inside `pb_slab` (0 if not slab-carved); used by `prestage` for slab tail.
     pub(crate) slab_end: u64,
 }
@@ -248,6 +251,13 @@ impl Gpu1Prefill {
 
 pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [queries][positions] score matrix)
 
+/// LUMA_PF_IDX_ROWS: indexer queries scored at once in buffers sized to the prompt (default: `SUB` up to 512K positions, half
+/// as many above, where their scores would take 1 GB of what chunks could be longer by)
+fn idx_rows(score_ctx: usize) -> usize {
+    static V: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_IDX_ROWS").ok().and_then(|v| v.parse().ok()).filter(|n| (16..=SUB).contains(n)));
+    V.unwrap_or(if score_ctx > 1 << 19 { SUB / 2 } else { SUB })
+}
+
 /// The bytes `new`'s allocations take from a slab on `g` (`Gpu::with_carve`), one more behind them included: the same ones
 /// carved at an address nothing reads. Free VRAM before and after real ones would count the driver's 2 MiB blocks too, which
 /// depend on every allocation made earlier.
@@ -280,6 +290,7 @@ impl PrefillBufs {
         anyhow::ensure!(c.idx_heads == 32 && c.idx_dim == 128, "indexer_score_i8 is built for 32 heads x 128");
         anyhow::ensure!(3 * c.inter * c.dim <= max_w && c.top_k <= 8, "prefill buffers: unexpected expert shape");
         let nb = if narrow { score_ctx } else { max_ctx } / c.cand_block + 1;
+        let qrows = if narrow { idx_rows(score_ctx) } else { SUB };
         let e = if narrow { 2 } else { 4 };
         anyhow::ensure!((!prefill_i8() && pf_m1_i8() == 0) || sub % 4 == 0, "LUMA_PREFILL_I8 / LUMA_PF_M1_I8 need LUMA_PREFILL_SUB % 4 == 0 (int8 GEMM rows)");
         Ok(PrefillBufs {
@@ -323,10 +334,10 @@ impl PrefillBufs {
             i8s: f(2 * c.inter + c.dim + 2 * (sub + 4))?,
             i8d: f(32768 + sub)?,
             w16: g.alloc(max_w * 2)?,
-            score: f(if tmax > 4096 { (SUB * score_ctx).max(4096 * c.dim) } else { SUB * score_ctx })?,
-            keep: g.alloc(SUB * nb)?,
+            score: f(if tmax > 4096 { (qrows * score_ctx).max(4096 * c.dim) } else { qrows * score_ctx })?,
+            keep: g.alloc(qrows * nb)?,
             keep_tail: g.alloc((c.n_layers - 1 - c.cand_layer) * c.window * nb)?,
-            topk_scratch: g.alloc(crate::gpumodel::topk_scratch_bytes(c, score_ctx, SUB))?,
+            topk_scratch: g.alloc(crate::gpumodel::topk_scratch_bytes(c, score_ctx, qrows))?,
             estage: [g.alloc(3 * c.inter * c.dim / 32 * 34 + 4096)?, g.alloc(3 * c.inter * c.dim / 32 * 34 + 4096)?],
             ev_ready: (0..MAX_STAGES).map(|_| g.event()).collect::<Result<_>>()?,
             ev_free: (0..MAX_STAGES).map(|_| g.event()).collect::<Result<_>>()?,
@@ -345,6 +356,8 @@ impl PrefillBufs {
             ev_eng: [g.event()?, g.event()?],
             logits: f(c.vocab)?,
             attn_tc: crate::attn::SparseAttnTc::new(g)?,
+            score_ctx,
+            qrows,
             slab_end: 0,
         })
     }
@@ -3376,8 +3389,8 @@ impl GpuModel<'_> {
         let keep0 = tn.saturating_sub(cone); // chunk row of keep_tail row 0 (tn = chunk length; this pass may end earlier)
         let tail_start = if li == c.cand_layer { keep0 } else { usize::MAX };
         let clean = pf_idx_clean();
-        for s0 in (0..n).step_by(SUB) {
-            let rows = SUB.min(n - s0);
+        for s0 in (0..n).step_by(pb.qrows) {
+            let rows = pb.qrows.min(n - s0);
             let base = p0 + r0 + s0 + 1;
             let n_max = (base + rows - 1) / ratio;
             if n_max == 0 {

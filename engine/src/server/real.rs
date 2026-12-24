@@ -694,20 +694,20 @@ impl Real {
     /// prefill from the grid's base cuts), LUMA_MID_CKPT_MIN or more before the prompt's end; the last
     /// LUMA_MID_CKPT_MAX of them. When chunks are sized to each prompt, the ends `pb`'s chunks have, that many spread over
     /// them (`prefix::spread`).
-    fn mid_targets(&self, grid: Option<Grid>, segs: &[(usize, usize)], len: usize, pb: Option<&crate::gpumodel::PrefillBufs>) -> Vec<usize> {
-        let (Some(c), Some(g), Some(&(lo, hi))) = (self.mid, grid, segs.first()) else { return vec![] };
+    fn mid_targets(&mut self, grid: Option<Grid>, segs: &[(usize, usize)], len: usize, pb: Option<&crate::gpumodel::PrefillBufs>) -> Result<Vec<usize>> {
+        let (Some(c), Some(g), Some(&(lo, hi))) = (self.mid, grid, segs.first()) else { return Ok(vec![]) };
         let Some(tmax) = c.tmax else {
-            let Some(pb) = pb else { return vec![] };
-            let ends = std::iter::successors(Some(0), |&off| Some(self.gm.chunk_end(pb, off, hi - lo)).filter(|&e| e < hi - lo));
-            let ends: Vec<usize> = ends.skip(1).map(|e| lo + e).filter(|&p| p + c.min <= len).collect();
-            return prefix::spread(&ends, c.max);
+            let Some(pb) = pb else { return Ok(vec![]) };
+            let ends = self.gm.chunk_ends(pb, lo, hi - lo)?;
+            let ends: Vec<usize> = ends.iter().filter(|&&e| e < hi - lo).map(|e| lo + e).filter(|&p| p + c.min <= len).collect();
+            return Ok(prefix::spread(&ends, c.max));
         };
         if lo < g.at || (lo - g.at) % tmax != 0 {
-            return vec![];
+            return Ok(vec![]);
         }
         let mut v: Vec<usize> = (1..).map(|k| lo + k * tmax).take_while(|&p| p + c.cone <= hi).filter(|&p| p + c.min <= len).collect();
         v.drain(..v.len().saturating_sub(c.max));
-        v
+        Ok(v)
     }
 
     /// One line per request on where its time to the first token went: the admission (restoring a cached
@@ -951,9 +951,9 @@ impl Engine for Real {
                 };
                 // LUMA_LEND_KEEP: a short prompt keeps the lent tail on
                 let tb = Instant::now();
-                let pb = self.gm.take_pb_for(prompt.len() - start)?;
+                let mut pb = self.gm.take_pb_for(prompt.len() - start)?;
                 t_pb = tb.elapsed();
-                let mids = self.mid_targets(grid, &segs, prompt.len(), Some(&pb));
+                let mids = self.mid_targets(grid, &segs, prompt.len(), Some(&pb))?;
                 // `GpuModel::prefill`'s chunk loop, run here so that between chunks the worker may stop a
                 // prefill nobody needs any more (None)
                 let r = (|| -> Result<Option<Vec<f32>>> {
@@ -963,7 +963,7 @@ impl Engine for Real {
                             if (i > 0 || off > 0) && !out.prefill_chunk(lo + off) {
                                 return Ok(None);
                             }
-                            (off, logits) = self.gm.prefill_step(&pb, &prompt[lo..hi], off)?;
+                            (off, logits) = self.gm.prefill_step(&mut pb, &prompt[lo..hi], off)?;
                             if let Some(g) = grid.filter(|_| i == 0 && off < hi - lo && mids.contains(&(lo + off))) {
                                 self.push_mid(g)?;
                             }
@@ -1242,7 +1242,7 @@ impl Engine for Real {
             Some(c) => vec![(start, c), (c, prompt.len())],
             None => vec![(start, prompt.len())],
         };
-        let mids = if ready.is_some() { vec![] } else { self.mid_targets(grid, &segs, prompt.len(), None) };
+        let mids = if ready.is_some() { vec![] } else { self.mid_targets(grid, &segs, prompt.len(), None)? };
         self.reqs[s] = Some(SlotReq { prompt: prompt.to_vec(), key, segs, seg: 0, off: 0, start, t0, prefill: None, decode_t0: None, ready, stopped: false, grid, mids });
         Ok(start)
     }
@@ -1255,8 +1255,8 @@ impl Engine for Real {
             Some(l) => l,
             None => {
                 let (lo, hi) = q.segs[q.seg];
-                let pb = self.gm.take_pb()?;
-                let r = self.gm.prefill_step(&pb, &q.prompt[lo..hi], q.off);
+                let mut pb = self.gm.take_pb()?;
+                let r = self.gm.prefill_step(&mut pb, &q.prompt[lo..hi], q.off);
                 self.gm.pb = Some(pb);
                 let (e, logits) = r?;
                 // the chunk done before other slots' steps take the GPU
