@@ -357,6 +357,22 @@ fn lane_dsplit_on() -> bool {
     *ON
 }
 
+/// `forward_sparse`'s inputs, [t][dim]: f32, or values that bf16 holds as bf16 (T16-layout experts only)
+#[derive(Clone, Copy)]
+pub enum Rows<'a> {
+    F32(&'a [f32]),
+    Bf16(&'a [u16]),
+}
+
+impl Rows<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Rows::F32(x) => x.len(),
+            Rows::Bf16(x) => x.len(),
+        }
+    }
+}
+
 /// the T16-layout kernels of a matrix type: EXL3 mul1 (m1k) or T16 (t16k); the same Act, units and order
 fn t16_prep(ty: GType, x: &[f32], suh: &[u8], gr: usize, a: &mut super::t16k::Act, n_toks: usize) {
     if crate::t16::mul1(ty) { super::m1k::prep_group_for(x, suh, gr, a, n_toks) } else { super::t16k::prep_group(x, suh, gr, a) }
@@ -505,7 +521,7 @@ impl CpuMoe {
 
     /// [DS-P45] Prefill hybrid forward taking sparse `(row, weight)` lists per expert entry and L3-batching `forward_t16`
     /// in strict `0..ex.len()` order (`batch == 0`: unbatched). Bit-identical to `forward` on dense `w`.
-    pub fn forward_sparse(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, sparse: &[Vec<(usize, f32)>], out: &mut [f32], batch: usize) {
+    pub fn forward_sparse(&mut self, ex: &[ExpertW], dim: usize, x: Rows, t: usize, sparse: &[Vec<(usize, f32)>], out: &mut [f32], batch: usize) {
         assert!(x.len() == t * dim && sparse.len() == ex.len() && out.len() == t * dim);
         self.xa_valid = false;
         if ex.is_empty() {
@@ -513,6 +529,7 @@ impl CpuMoe {
         }
         let any_t16 = ex.iter().any(|e| crate::t16::k2(e.gu).is_some() || crate::t16::k2(e.dn).is_some());
         if !any_t16 {
+            let Rows::F32(x) = x else { panic!("bf16 inputs for codebook experts") };
             let mut w = vec![0.0f32; ex.len() * t];
             for (e, tk) in sparse.iter().enumerate() {
                 for &(r, wt) in tk {
@@ -649,7 +666,7 @@ impl CpuMoe {
     /// them. Pure codebook experts in such a call give the codebook path's per-expert results bit for bit.
     #[allow(clippy::too_many_arguments)]
     fn forward_t16(&mut self, ex: &[ExpertW], dim: usize, inter: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32], early: Option<&EarlyFn<'_, '_>>) {
-        self.forward_t16_inner(ex, dim, inter, x, t, w, None, out, early)
+        self.forward_t16_inner(ex, dim, inter, Rows::F32(x), t, w, None, out, early)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,7 +675,7 @@ impl CpuMoe {
         ex: &[ExpertW],
         dim: usize,
         inter: usize,
-        x: &[f32],
+        x: Rows,
         t: usize,
         w: &[f32],
         sparse: Option<&[Vec<(usize, f32)>]>,
@@ -902,7 +919,7 @@ impl CpuMoe {
                         for r in 256 * b..256 * b + 256 {
                             h[r] = crate::numerics::round_bf16(swiglu(g[r], u[r], wt));
                         }
-                        t16_prep(ex[e].dn, h, ex[e].scales(2, k2d, inter, dim).0, b, &mut *ad.0.add(si), toks[e].len());
+                        t16_prep(ex[e].dn, &h[256 * b..], ex[e].scales(2, k2d, inter, dim).0, b, &mut *ad.0.add(si), toks[e].len());
                     }
                     None => {
                         for r in 256 * b..256 * b + 256 {
@@ -970,6 +987,7 @@ impl CpuMoe {
             let run_prep_item = |i: usize| {
                 if i >= n16 {
                     let b = i - n16;
+                    let Rows::F32(x) = x else { panic!("bf16 inputs for codebook experts") };
                     xa_raw.0.quantize_block(b / (dim / QK), b % (dim / QK), &x[b * QK..(b + 1) * QK]);
                     return;
                 }
@@ -979,11 +997,19 @@ impl CpuMoe {
                     return;
                 }
                 let Some(k2) = crate::t16::k2(ex[e].gu) else { return };
-                let xr = &x[toks[e][j] * dim..(toks[e][j] + 1) * dim];
+                let at = toks[e][j] * dim + 256 * gr;
+                let mut wide = [0f32; 256];
+                let xg = match x {
+                    Rows::F32(x) => &x[at..at + 256],
+                    Rows::Bf16(x) => {
+                        wide.iter_mut().zip(&x[at..at + 256]).for_each(|(w, &v)| *w = f32::from_bits((v as u32) << 16));
+                        &wide
+                    }
+                };
                 let si = e * MAX_TOKENS + j;
                 let nt_e = toks[e].len();
-                t16_prep(ex[e].gu, xr, ex[e].scales(0, k2, dim, inter).0, gr, &mut *ag.0.add(si), nt_e);
-                t16_prep(ex[e].gu, xr, ex[e].scales(1, k2, dim, inter).0, gr, &mut *au.0.add(si), nt_e);
+                t16_prep(ex[e].gu, xg, ex[e].scales(0, k2, dim, inter).0, gr, &mut *ag.0.add(si), nt_e);
+                t16_prep(ex[e].gu, xg, ex[e].scales(1, k2, dim, inter).0, gr, &mut *au.0.add(si), nt_e);
             };
             if prep_opt {
                 for i in (c.id..n16 + xb).step_by(c.n) {
@@ -1824,6 +1850,25 @@ mod tests {
                 println!("{gu:?}/{dn:?} pooled T {t}: rel err {err:.2e} (int8 activations)");
                 assert!(err < 0.03, "{gu:?}/{dn:?} T {t}: pooled vs reference {err}");
             }
+        }
+    }
+
+    /// bf16 inputs give what the same values as f32 give
+    #[test]
+    fn bf16_rows_match_f32() {
+        let (dim, inter, t) = (1024usize, 512usize, 5usize);
+        let mut r = T16Rng(0x7531_eca8_6420_1357);
+        let mut moe = CpuMoe::new(t16_pool());
+        for ty in [GType::T16K2, GType::Exl3M1K15] {
+            let mats: Vec<_> = (0..3).map(|_| (r.mat(ty, dim, inter), r.mat(ty, dim, inter), r.mat(ty, inter, dim))).collect();
+            let ew: Vec<ExpertW> = mats.iter().map(|m| ExpertW { gu: ty, gate: &m.0, up: &m.1, dn: ty, down: &m.2, tails: NO_TAILS }).collect();
+            let b: Vec<u16> = r.x(t * dim).iter().map(|v| half::bf16::from_f32(*v).to_bits()).collect();
+            let x: Vec<f32> = b.iter().map(|&v| half::bf16::from_bits(v).to_f32()).collect();
+            let sp = vec![vec![(0, 0.5), (3, 0.25)], vec![(1, 0.1), (2, 0.7), (4, 0.3)], vec![(4, 1.0)]];
+            let (mut want, mut got) = (vec![0f32; t * dim], vec![0f32; t * dim]);
+            moe.forward_sparse(&ew, dim, Rows::F32(&x), t, &sp, &mut want, 2);
+            moe.forward_sparse(&ew, dim, Rows::Bf16(&b), t, &sp, &mut got, 2);
+            assert!(want.iter().any(|v| *v != 0.0) && want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
         }
     }
 

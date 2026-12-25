@@ -1531,6 +1531,19 @@ extern "C" __global__ void gather_rows_xb(const __nv_bfloat16 *x, const unsigned
   const int j = blockIdx.y * blockDim.x + threadIdx.x;
   if (j < d) dst[i * d + j] = hv(x[r * d + j]);
 }
+// the same into bf16 rows, from f32 rows that hold bf16 values and from bf16 ones
+extern "C" __global__ void gather_rows_b(const float *x, const unsigned *rows, int d, __nv_bfloat16 *dst) {
+  pdl_entry();
+  const size_t i = blockIdx.x, r = rows[i];
+  const int j = blockIdx.y * blockDim.x + threadIdx.x;
+  if (j < d) dst[i * d + j] = __float2bfloat16(x[r * d + j]);
+}
+extern "C" __global__ void gather_rows_xb_b(const __nv_bfloat16 *x, const unsigned *rows, int d, __nv_bfloat16 *dst) {
+  pdl_entry();
+  const size_t i = blockIdx.x, r = rows[i];
+  const int j = blockIdx.y * blockDim.x + threadIdx.x;
+  if (j < d) dst[i * d + j] = x[r * d + j];
+}
 
 // LUMA_ABLATE: directional ablation of a residual writer's output, y[t] -= (v . y[t]) v, v = sqrt(s) r
 // (r the unit direction, s the strength): the same as the weight edit W - s r r^T W on every matrix writing y.

@@ -1416,7 +1416,7 @@ const HYBRID_ROWS: usize = 24576;
 /// 4096), LUMA_HYBRID_TOK_US (CPU cost per token and expert, default 20), LUMA_HYBRID_LOG=1 per-layer timings.
 pub(crate) struct Hybrid {
     cm: crate::cpu::moe::CpuMoe,
-    /// the pass's FFN input and the CPU's sum, [max_n][dim] f32 each, pinned: all rows (LUMA_HYBRID_ROWS=0: x arrives
+    /// the pass's FFN input (bf16 under `x16`) and the CPU's sum, [max_n][dim] f32 each, pinned: all rows (LUMA_HYBRID_ROWS=0: x arrives
     /// by an async copy during the router passes), else the CPU's rows only, in order (`rows`); the sum is added by
     /// GPU0 straight from host memory (out_dev)
     x: crate::gpu::HostBuf,
@@ -1429,6 +1429,9 @@ pub(crate) struct Hybrid {
     rows: crate::gpu::HostBuf,
     rows_dev: u64,
     compact: bool,
+    /// `x` holds bf16 rows (`compact`, every expert in a T16 layout): the FFN input's values are bf16 ones (the router
+    /// reads them so too), and the CPU widens 256 of them at a time
+    x16: bool,
     max_n: usize,
     /// the rows x, out and rows hold (HYBRID_ROWS at most): the CPU's experts of a longer pass touch no more
     cap: usize,
@@ -1439,12 +1442,16 @@ pub(crate) struct Hybrid {
 }
 
 impl Hybrid {
-    pub(crate) fn new(g: &Gpu, dim: usize) -> Result<Hybrid> {
+    pub(crate) fn new(g: &Gpu, m: &Model) -> Result<Hybrid> {
         use crate::cpu::pool::{Pool, p_cores};
         let env = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let n = std::env::var("LUMA_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(p_cores().len()).min(p_cores().len());
         let max_n = env("LUMA_HYBRID_MAX", 4096.0) as usize;
         let cap = max_n.min(HYBRID_ROWS);
+        let dim = m.cfg.dim;
+        let compact = std::env::var("LUMA_HYBRID_ROWS").map_or(true, |v| v != "0");
+        let t16 = |ty: GType| crate::t16::k2(ty).is_some();
+        let x16 = compact && pf_cpu_batch() > 0 && m.layers.iter().flat_map(|l| &l.experts).all(|x| t16(x.gate.ty) && t16(x.down.ty));
         let out = crate::gpu::HostBuf::new(cap * dim * 4)?;
         let out_dev = out.dev_ptr(g)?;
         let rows = crate::gpu::HostBuf::new(cap * 4)?;
@@ -1452,13 +1459,14 @@ impl Hybrid {
         Ok(Hybrid {
             // a short spin: the workers park between layers and right after the prefill, before decode's pool needs the cores
             cm: crate::cpu::moe::CpuMoe::new(Pool::new(&p_cores()[..n], std::time::Duration::from_millis(2))),
-            x: crate::gpu::HostBuf::new(cap * dim * 4)?,
+            x: crate::gpu::HostBuf::new(cap * dim * if x16 { 2 } else { 4 })?,
             cap,
             out,
             out_dev,
             rows,
             rows_dev,
-            compact: std::env::var("LUMA_HYBRID_ROWS").map_or(true, |v| v != "0"),
+            compact,
+            x16,
             max_n,
             cpu_bps: env("LUMA_HYBRID_CPU_GBS", 50.0) * 1e9,
             gpu_bps: env("LUMA_HYBRID_GPU_GBS", 21.0) * 1e9,
@@ -4361,12 +4369,14 @@ impl GpuModel<'_> {
                 if let Some((_, _, ev)) = rh {
                     self.g.wait(ev, true)?;
                 }
-                let chunk_r = (pb.score.bytes / (d * 4)).max(1);
-                let xh_all = unsafe { std::slice::from_raw_parts_mut(h.x.host_ptr() as *mut f32, cpu_rows * d) };
+                let row = d * if h.x16 { 2 } else { 4 };
+                let gather = if h.x16 { pb.xk("gather_rows_b", "gather_rows_xb_b") } else { pb.xk("gather_rows", "gather_rows_xb") };
+                let chunk_r = (pb.score.bytes / row).max(1);
+                let xh_all = unsafe { std::slice::from_raw_parts_mut(h.x.host_ptr() as *mut u8, cpu_rows * row) };
                 for c0 in (0..cpu_rows).step_by(chunk_r) {
                     let cn = chunk_r.min(cpu_rows - c0);
-                    self.g.launch_side(self.k[pb.xk("gather_rows", "gather_rows_xb")], (cn as u32, (d as u32).div_ceil(256), 1), 256, 0, &[Arg::P(x), Arg::P(h.rows_dev + (c0 * 4) as u64), Arg::I(d as i32), Arg::P(pb.score.ptr)])?;
-                    self.g.dtoh_side(&mut xh_all[c0 * d..(c0 + cn) * d], pb.score.ptr)?;
+                    self.g.launch_side(self.k[gather], (cn as u32, (d as u32).div_ceil(256), 1), 256, 0, &[Arg::P(x), Arg::P(h.rows_dev + (c0 * 4) as u64), Arg::I(d as i32), Arg::P(pb.score.ptr)])?;
+                    self.g.dtoh_side(&mut xh_all[c0 * row..(c0 + cn) * row], pb.score.ptr)?;
                 }
                 self.g.record(pb.ev_moe, true)?;
             } else {
@@ -4471,7 +4481,8 @@ impl GpuModel<'_> {
             self.g.event_sync(pb.ev_moe)?;
         }
         let cpu_ev = if has_cpu && sched { Some(pb.ev_moe) } else { None };
-        let cpu_slot = std::sync::Mutex::new(hy.as_deref_mut().map(|h| (&mut h.cm, &h.x.as_slice::<f32>()[..cpu_rows * d], &mut h.out.as_mut_slice::<f32>()[..cpu_rows * d], &cpu_ex, &cpu_w, &cpu_sp)));
+        use crate::cpu::moe::Rows;
+        let cpu_slot = std::sync::Mutex::new(hy.as_deref_mut().map(|h| (&mut h.cm, if h.x16 { Rows::Bf16(&h.x.as_slice::<u16>()[..cpu_rows * d]) } else { Rows::F32(&h.x.as_slice::<f32>()[..cpu_rows * d]) }, &mut h.out.as_mut_slice::<f32>()[..cpu_rows * d], &cpu_ex, &cpu_w, &cpu_sp)));
         let cpu_dur = std::sync::Mutex::new(None::<std::time::Duration>);
         let cpu_fn = |_: &crate::cpu::pool::Ctx| {
             if let Some((cm, xh, out, ex, w, sp)) = cpu_slot.lock().unwrap().take() {
@@ -4484,7 +4495,7 @@ impl GpuModel<'_> {
                 let t0 = std::time::Instant::now();
                 if cpu_batch > 0 {
                     cm.forward_sparse(ex, d, xh, cpu_rows, sp, out, cpu_batch);
-                } else {
+                } else if let Rows::F32(xh) = xh {
                     cm.forward(ex, d, xh, cpu_rows, w, out);
                 }
                 *cpu_dur.lock().unwrap() = Some(t0.elapsed());

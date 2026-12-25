@@ -27,7 +27,7 @@ pub(super) fn prep_opt() -> bool {
     *ON
 }
 
-/// one 256-input group: direct AVX-512 x1/x2 packing for `n_toks` active tokens when SIMD is active and
+/// one 256-input group (`x`: its values): direct AVX-512 x1/x2 packing for `n_toks` active tokens when SIMD is active and
 /// `LUMA_M1K_PREP != 0`, skipping dead `x4` and unused `x2`/`x1` stores; bit-identical to `prep_group`
 pub fn prep_group_for(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, n_toks: usize) {
     if prep_opt() && simd() {
@@ -45,7 +45,7 @@ pub fn prep_group_for(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, n_toks: usi
     prep_group(x, suh, gr, a);
 }
 
-/// one 256-input group: t16k::prep_group, then the group's quad words and 16-bit pair words (`a.x1` sized k and `a.x2`
+/// one 256-input group (`x`: its values): t16k::prep_group, then the group's quad words and 16-bit pair words (`a.x1` sized k and `a.x2`
 /// k / 2 beforehand, as x4 / d / s)
 pub fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
     super::t16k::prep_group(x, suh, gr, a);
@@ -67,7 +67,7 @@ pub fn prep(x: &[f32], suh: &[u8], k: usize, a: &mut Act) {
     a.d.resize(k / 256, 0.0);
     a.s.resize(k / 256, 0);
     for gr in 0..k / 256 {
-        prep_group(x, suh, gr, a);
+        prep_group(&x[256 * gr..], suh, gr, a);
     }
 }
 
@@ -483,7 +483,7 @@ mod tests {
         for (nt, chk_x1, chk_x2) in [(1usize, true, false), (4, false, true), (9, true, true)] {
             let mut got = Act { x4: vec![0; k / 2], x1: vec![0; k], x2: vec![0; k / 2], d: vec![0.0; k / 256], s: vec![0; k / 256] };
             for gr in 0..k / 256 {
-                prep_group_for(&x, &suh, gr, &mut got, nt);
+                prep_group_for(&x[256 * gr..], &suh, gr, &mut got, nt);
             }
             assert_eq!(got.s, base.s, "nt {nt} s mismatch");
             assert!(got.d.iter().zip(&base.d).all(|(a, b)| a.to_bits() == b.to_bits()), "nt {nt} d mismatch");

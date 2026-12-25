@@ -93,7 +93,7 @@ fn h(b: &[u8], i: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])).to_f32()
 }
 
-/// one 256-input group of `prep`: x * suh, Hadamard per 128, int8 (round half to even, d = amax / 127)
+/// one 256-input group of `prep` (`x`: its values): x * suh, Hadamard per 128, int8 (round half to even, d = amax / 127)
 pub fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
     #[cfg(target_arch = "x86_64")]
     if matches!(isa(), Isa::Zmm | Isa::ZmmV) {
@@ -117,7 +117,7 @@ pub(super) fn prep_group_m1_fast(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, 
 fn prep_group_scalar(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
     let mut v = [0f32; 256];
     for (i, vi) in v.iter_mut().enumerate() {
-        *vi = x[256 * gr + i] * h(suh, 256 * gr + i);
+        *vi = x[i] * h(suh, 256 * gr + i);
     }
     fwht_blocks(&mut v);
     let m = v.iter().fold(0f32, |m, x| m.max(x.abs()));
@@ -138,7 +138,7 @@ pub fn prep(x: &[f32], suh: &[u8], k: usize, a: &mut Act) {
     a.d.resize(k / 256, 0.0);
     a.s.resize(k / 256, 0);
     for gr in 0..k / 256 {
-        prep_group(x, suh, gr, a);
+        prep_group(&x[256 * gr..], suh, gr, a);
     }
 }
 
@@ -195,8 +195,8 @@ mod vz {
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
     pub(super) unsafe fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
         unsafe {
-            assert!(x.len() >= 256 * (gr + 1) && suh.len() >= 512 * (gr + 1) && a.x4.len() >= 128 * (gr + 1) && a.d.len() > gr && a.s.len() > gr);
-            let (xp, sp) = (x.as_ptr().add(256 * gr), suh.as_ptr().add(512 * gr));
+            assert!(x.len() >= 256 && suh.len() >= 512 * (gr + 1) && a.x4.len() >= 128 * (gr + 1) && a.d.len() > gr && a.s.len() > gr);
+            let (xp, sp) = (x.as_ptr(), suh.as_ptr().add(512 * gr));
             let mut v = [[_mm512_setzero_ps(); 8]; 2];
             for (b, vb) in v.iter_mut().enumerate() {
                 for (i, r) in vb.iter_mut().enumerate() {
@@ -229,14 +229,14 @@ mod vz {
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c")]
     pub(super) unsafe fn prep_group_m1(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, write_x1: bool, write_x2: bool) {
         unsafe {
-            assert!(x.len() >= 256 * (gr + 1) && suh.len() >= 512 * (gr + 1) && a.d.len() > gr && a.s.len() > gr);
+            assert!(x.len() >= 256 && suh.len() >= 512 * (gr + 1) && a.d.len() > gr && a.s.len() > gr);
             if write_x1 {
                 assert!(a.x1.len() >= 256 * (gr + 1));
             }
             if write_x2 {
                 assert!(a.x2.len() >= 128 * (gr + 1));
             }
-            let (xp, sp) = (x.as_ptr().add(256 * gr), suh.as_ptr().add(512 * gr));
+            let (xp, sp) = (x.as_ptr(), suh.as_ptr().add(512 * gr));
             let mut v = [[_mm512_setzero_ps(); 8]; 2];
             for (b, vb) in v.iter_mut().enumerate() {
                 for (i, r) in vb.iter_mut().enumerate() {
@@ -1165,8 +1165,8 @@ mod tests {
             let mut a = Act { x4: vec![0; k / 2], x1: vec![], x2: vec![], d: vec![0.0; k / 256], s: vec![0; k / 256] };
             let mut b = a.clone();
             for gr in 0..k / 256 {
-                prep_group_scalar(&x, &suh, gr, &mut a);
-                unsafe { vz::prep_group(&x, &suh, gr, &mut b) };
+                prep_group_scalar(&x[256 * gr..], &suh, gr, &mut a);
+                unsafe { vz::prep_group(&x[256 * gr..], &suh, gr, &mut b) };
             }
             assert!(a.x4 == b.x4 && a.s == b.s && same(&a.d, &b.d), "prep round {round}");
             let o = 128 * (round % (k / 128));

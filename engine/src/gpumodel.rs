@@ -1024,7 +1024,7 @@ pub const KERNELS: &[&str] = &[
     "engram_gate_t_hb", "engram_gate_t_f16_hb", "attn_tail_fused_xb", "to_f16_xb", "gather_rows_xb", "gather_f16_xb", "gather_t16_pre2_xb",
     "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias",
     // the hybrid prefill's CPU rows, compact (LUMA_HYBRID_ROWS): x gathered for the host, the CPU's sum added back
-    "add_rows", "gather_rows",
+    "add_rows", "gather_rows", "gather_rows_b", "gather_rows_xb_b",
     // LUMA_FUSE_TAIL (T1 + D-ABL): fused decode tail kernels
     "combine_post_pre_mb", "combine_post_pre_norm", "combine_defer_post_pre_mb", "ablate_post_pre_norm", "router_publish_par_nox",
     // LUMA_G1_SPLIT: the fused combines with GPU1's sum in two rows
@@ -1857,7 +1857,7 @@ impl<'m> GpuModel<'m> {
                 eprintln!("lane: GPU0 computes the last CPU expert's last h blocks, by CPU expert count {:?} (LUMA_LANE)", table);
             }
             if arena.is_some() && std::env::var("LUMA_HYBRID").map_or(true, |v| v != "0") {
-                gm.hybrid = Some(Box::new(prefill::Hybrid::new(&gm.g, c.dim)?));
+                gm.hybrid = Some(Box::new(prefill::Hybrid::new(&gm.g, m)?));
             }
             // LUMA_LEND: the tail that takes the prefill buffers' VRAM between prompts (struct Lend): the next
             // experts in placement order that are in the arena and fit, each layer's T16 ones of one K as the store needs
