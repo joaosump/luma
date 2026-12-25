@@ -6,10 +6,10 @@
 //! `LUMA_KV_DISK_GB` (default 64), least recently used first (a file's mtime is its last use, so the order survives
 //! restarts), and writes keep at least 2% of the file system (at most 16 GB) free.
 //!
-//! Exactness: a file is used only when its fingerprint equals this process's (`fingerprint`: the binary, its
-//! arguments, every relevant LUMA_* variable, the GPUs and cuBLAS release, and the model, Engram, tokenizer and other
-//! input files), so the bytes restored are the bytes this build would have parked in RAM. Other files are ignored
-//! and evicted first. Cache keys fold an image's 64-bit content hash into 28 bits per position (`vision::cache_key`),
+//! Exactness: a file is used only when its fingerprint equals this process's (`fingerprint`: the version of the states
+//! (`STATES`), the arguments and LUMA_* variables that can change one, the GPUs and cuBLAS release, and the model,
+//! Engram, tokenizer and other input files), so the bytes restored are ones this process could have parked in RAM.
+//! Other files are ignored and evicted first. Cache keys fold an image's 64-bit content hash into 28 bits per position (`vision::cache_key`),
 //! as the RAM tier does: two different images collide with probability 2^-28 per pair, now also across restarts.
 //!
 //! File format v1, little-endian, every section 4096-aligned (O_DIRECT):
@@ -37,6 +37,10 @@ use super::prefix::{Grid, Point, View};
 pub const MAGIC: &[u8; 8] = b"DS41KVC1";
 /// Bumped whenever the file layout or the meaning of a parked state's bytes changes.
 pub const FORMAT: u32 = 1;
+/// Raise it in any change after which the same tokens and settings give a state another value: a kernel that rounds
+/// differently, a quantization, a default. It stands for the build in `fingerprint`, so a build that computes the same
+/// states reads the files of the one before.
+const STATES: u32 = 1;
 pub(crate) const ALIGN: usize = 4096;
 /// the bounce buffer: I/O in 8 MiB pieces (a multiple of ALIGN)
 pub(crate) const BUF: usize = 8 << 20;
@@ -670,7 +674,7 @@ impl Disk {
             Err(e) => return Err(e),
         };
         if h.fingerprint != self.fingerprint {
-            return Ok(Scanned::Foreign("another binary, model or configuration (fingerprint)".into()));
+            return Ok(Scanned::Foreign("another model, configuration or version of the states (fingerprint)".into()));
         }
         if h.pos > self.dims.ctx {
             return Ok(Scanned::Foreign(format!("{} tokens, longer than --ctx {}", h.pos, self.dims.ctx)));
@@ -947,10 +951,10 @@ pub fn make_room<T>(disk: &mut Disk, shelf: &mut Shelf<T>, need: u64) -> bool {
 }
 
 /// The cache's identity: everything that could change the bytes of a parked state. Two processes with the same
-/// fingerprint compute the same states, so a file of one is exact for the other: the binary (/proc/self/exe), its
-/// arguments, every LUMA_* variable but the disk tier's own and the drain time, the GPUs and the cuBLAS release
-/// (`device`, `GpuModel::device_identity`: the binary's kernels, but another architecture or cuBLAS can round
-/// differently), the model (each GGUF shard's size, header and sampled blocks; an HF directory's files likewise), the
+/// fingerprint compute the same states, so a file of one is exact for the other: `FORMAT` and `STATES` (not the binary:
+/// most builds compute what the last one did), the arguments but the server's address and the sampling defaults
+/// (`state_args`), every LUMA_* variable but the disk tier's own, the drain time and the heap trim's, the GPUs and the
+/// cuBLAS release (`device`, `GpuModel::device_identity`: another architecture or cuBLAS can round differently), the model (each GGUF shard's size, header and sampled blocks; an HF directory's files likewise), the
 /// Engram directory, the tokenizer, `extra` files (vision weights, expert ranking) and files named by environment
 /// inputs. Output paths, the cache-eviction directories and the expert order's count files (LUMA_RANK_COUNTS: also which
 /// of them exist) contribute their configuration strings, not contents.
@@ -959,11 +963,9 @@ pub fn fingerprint(model: &Path, engram: Option<&Path>, tokenizer: &Path, extra:
     let mut h = sha2::Sha256::new();
     put(&mut h, "format", &FORMAT.to_le_bytes());
     put(&mut h, "device", device.as_bytes());
-    // the whole binary, streamed (with debug info it is hundreds of MB)
-    digest_exe(&mut h)?;
-    let args: Vec<String> = std::env::args().collect();
-    put(&mut h, "args", args.join("\0").as_bytes());
-    const OWN: [&str; 4] = ["LUMA_KV_DISK_DIR", "LUMA_KV_DISK_GB", "LUMA_KV_IDLE_S", "LUMA_DRAIN_S"];
+    put(&mut h, "states", &STATES.to_le_bytes());
+    put(&mut h, "args", state_args(std::env::args().skip(1)).join("\0").as_bytes());
+    const OWN: [&str; 5] = ["LUMA_KV_DISK_DIR", "LUMA_KV_DISK_GB", "LUMA_KV_IDLE_S", "LUMA_DRAIN_S", "LUMA_TRIM_IDLE_S"];
     let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("LUMA_") && !OWN.contains(&k.as_str())).collect();
     vars.sort();
     // Reuse one scratch buffer (grows up to 16 MiB) across all input files to avoid ~50 × 16 MiB
@@ -982,6 +984,25 @@ pub fn fingerprint(model: &Path, engram: Option<&Path>, tokenizer: &Path, extra:
         digest_input_with_buf(&mut h, p, &mut buf)?;
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The arguments (without the program's name) that can change a state: all but where the server listens, the model's
+/// name in replies and what a request's missing sampling fields default to.
+fn state_args(args: impl Iterator<Item = String>) -> Vec<String> {
+    const NOT: [&str; 8] = ["--host", "--port", "--model-name", "--max-tokens", "--temperature", "--top-p", "--top-k", "--hesitation-penalty"];
+    let (mut out, mut value) = (vec![], false);
+    for a in args {
+        if std::mem::take(&mut value) {
+            continue;
+        }
+        let name = a.split('=').next().unwrap_or(&a);
+        if NOT.contains(&name) {
+            value = name.len() == a.len();
+        } else {
+            out.push(a);
+        }
+    }
+    out
 }
 
 pub(crate) fn digest_exe(h: &mut sha2::Sha256) -> Result<()> {
@@ -1273,7 +1294,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Another fingerprint (binary, model, configuration), another format, other model dimensions or an entry longer
+    /// Another fingerprint (model, configuration, version of the states), another format, other model dimensions or an entry longer
     /// than --ctx: never used; the foreign files are evicted before this process's own.
     #[test]
     fn fingerprint_and_dims_mismatch() {
@@ -1403,6 +1424,16 @@ mod tests {
             previous = current;
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An installed update changes the program's path and perhaps its port, never the states; an option of the engine may.
+    #[test]
+    fn fingerprint_arguments_are_the_engines() {
+        let of = |s: &str| state_args(s.split(' ').map(String::from));
+        let a = of("--model m.gguf --host 0.0.0.0 --port 8080 --chunk 4096 --gpu0-gb=-0.5");
+        assert_eq!(a, ["--model", "m.gguf", "--chunk", "4096", "--gpu0-gb=-0.5"]);
+        assert_eq!(a, of("--port=9000 --model m.gguf --temperature 0.6 --chunk 4096 --gpu0-gb=-0.5 --model-name x"));
+        assert_ne!(a, of("--model m.gguf --chunk 8192 --gpu0-gb=-0.5"));
     }
 
     #[test]

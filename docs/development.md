@@ -164,6 +164,8 @@ A change keeps these invariants unless it is meant to alter them, and says so wh
   after a chunked prefill; the same model, prompt and placement must give the same fnv before and after (the load
   log's placement fnv confirms the placement). Most optimizations in this engine are stated as bit-exact; one that
   changes outputs must say so and be measured for quality (`luma eval`, or the Qwen quality gate).
+- **The conversation cache's version.** A change that gives the same tokens another DeepSeek V4.1 Flash state (rounding,
+  quantization, a default) raises `STATES` in `engine/src/server/kvdisk.rs`: a new build reads the files of the last one.
 - **No new register spills.** `cuobjdump --dump-resource-usage` on the built binary shows no new stack frame or local
   memory spills in the kernels the change touches.
 - **The GPU tests pass**: the kernel tests (`cargo test --release --features cuda`), and for the paths a change

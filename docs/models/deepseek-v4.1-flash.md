@@ -134,7 +134,7 @@ LUMA_DENSE_EXL3=/models/exl3-dense \
 - The server answers `503` while it loads; `/health` returns `200` once the model is in.
 - Thinking is on by default: `"reasoning_effort"` selects the effort, `"none"` (or Anthropic's
   `"thinking": {"type": "disabled"}`) turns it off.
-- `LUMA_KV_DISK_DIR` keeps parked conversations on disk across restarts of the same binary, model and options.
+- `LUMA_KV_DISK_DIR` keeps parked conversations on disk across restarts with the same model and options, engine updates included.
 
 Request fields and endpoints: [API](../api.md).
 

@@ -128,11 +128,13 @@ These apply to every model.
 #### Conversation disk cache
 
 Parked conversations and their checkpoints also kept on disk, one checksummed file each, so they survive a restart with
-the same binary, options, variables, GPUs and model files. RAM stays the first tier: conversations that no longer fit
+the same options, variables, GPUs and model files. For DeepSeek V4.1 Flash they also survive an update of the engine,
+unless the new version computes the cached states differently, and a change of the address, the port, the model's name or
+the sampling defaults; for the Qwen models the binary has to be the same. RAM stays the first tier: conversations that no longer fit
 in RAM move to disk instead of being dropped, and a prompt that resumes one reads it back. Files are written while the
 server is idle and at shutdown, with O_DIRECT so they do not evict the model's page cache; the budget is kept least
-recently used first, leaving 2% of the file system (at most 16 GB) free. Files of another fingerprint (a rebuilt
-binary, a changed option) are evicted first. DeepSeek V4.1 Flash writes `.kvc` files, the Qwen models `.qkc` files;
+recently used first, leaving 2% of the file system (at most 16 GB) free. Files of another fingerprint (a changed
+option or model) are evicted first. DeepSeek V4.1 Flash writes `.kvc` files, the Qwen models `.qkc` files;
 both can share a directory.
 
 | Variable | Default | Meaning |

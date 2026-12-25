@@ -374,10 +374,11 @@ disk, one checksummed file each, and survive restarts. RAM stays the first tier:
 `LUMA_PARK_SLOTS` / `LUMA_PARK_GB` move to disk instead of being dropped, and a prompt that resumes one reads it back.
 After `LUMA_KV_IDLE_S` (5) idle seconds, and at shutdown, the live conversation and the parked ones only in RAM are
 written (a request arriving stops the write). `LUMA_KV_DISK_GB` (64) is the budget, least recently used first, keeping
-2% of the file system (at most 16 GB) free. Files are used only by a process with the same fingerprint (the binary,
-its arguments, the LUMA_* variables and the files they name, the GPUs and cuBLAS release, the model, Engram,
-tokenizer, vision and rank files): a rebuilt binary or changed flag starts cold and the old files are evicted first;
-the startup log summarizes such files in one line. I/O uses O_DIRECT, so the files do not evict the model's page
+2% of the file system (at most 16 GB) free. Files are used only by a process with the same fingerprint (a version of
+the states, `STATES`, the arguments and LUMA_* variables that can change one, the files those name, the GPUs and cuBLAS
+release, the model, Engram, tokenizer, vision and rank files): a changed option starts cold and the old files are evicted
+first; the startup log summarizes such files in one line. A new build reads the last one's files, so a change after which
+the same tokens give another state (a kernel that rounds differently, a default) has to raise `STATES`. I/O uses O_DIRECT, so the files do not evict the model's page
 cache.
 
 ### Lifecycle
