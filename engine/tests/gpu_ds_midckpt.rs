@@ -16,9 +16,10 @@
 //! and the logits of every one of them byte for byte.
 //! Both need chunks of a fixed size (LUMA_PF_CHUNK_ADAPT unset or 0).
 //! (c) `any_chunks_resumed_equal_the_same_cuts`, on the server engine with chunks sized to each prompt (LUMA_PF_CHUNK_ADAPT
-//! above DS_MC_CHUNK; DS_MC_IDS of 245,000 tokens): a prompt that changes partway, a stopped prompt sent again, another
-//! prompt after a stopped one, resumed before where that one stopped, and one after a stopped prompt whose checkpoint was
-//! overwritten: the tokens reused, and tokens and logits byte for byte those of a run that cuts the same chunks.
+//! above DS_MC_CHUNK; DS_MC_IDS of 5.3 times as many tokens; the prompts' lengths follow it): a stopped prompt sent again, one
+//! that changes partway, another prompt after a stopped one, resumed before where that one stopped, one after a stopped
+//! prompt whose checkpoint was overwritten, and prompts around a chunk read in two parts (LUMA_PF_RUN_AHEAD): the tokens
+//! reused, and tokens and logits byte for byte those of a run that cuts the same chunks.
 //! The tests build a model each (each pins its own arena), so run them one at a time:
 //!   LUMA_MODEL=... cargo test --release --features cuda --test gpu_ds_midckpt -- --ignored --nocapture --test-threads=1 prefill
 //!   LUMA_MODEL=... cargo test --release --features cuda --test gpu_ds_midckpt -- --ignored --nocapture --test-threads=1 serve
@@ -159,7 +160,7 @@ fn prefill_resumed_equals_cold() {
 }
 
 /// the engine's output for one request: the prompt tokens reused, the tokens and the logits each was picked from. The
-/// request stops before its chunk `stop` (0: never), `done` tokens in
+/// request stops before its chunk `stop` (0: never), `done` tokens in; `ends`: where its chunks but the last ended
 #[derive(Default)]
 struct Rec {
     reused: usize,
@@ -168,6 +169,7 @@ struct Rec {
     stop: usize,
     chunks: usize,
     done: usize,
+    ends: Vec<usize>,
 }
 
 impl Emit for Rec {
@@ -176,6 +178,7 @@ impl Emit for Rec {
     }
     fn prefill_chunk(&mut self, done: usize) -> bool {
         (self.chunks, self.done) = (self.chunks + 1, done);
+        self.ends.push(done);
         self.chunks != self.stop
     }
     fn wants_logits(&self) -> bool {
@@ -242,12 +245,17 @@ fn request(e: &mut Box<dyn luma::server::engine::Engine>, t: &[u32], stop: usize
 #[ignore]
 fn any_chunks_resumed_equal_the_same_cuts() {
     let mut e = serve_engine();
-    let f = std::env::var("DS_MC_IDS").expect("DS_MC_IDS: 245,000 token ids");
+    let f = std::env::var("DS_MC_IDS").expect("DS_MC_IDS: token ids, 5.3 times the longest chunk");
     let src: Vec<u32> = std::fs::read_to_string(&f).unwrap().split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
-    assert!(src.len() >= 245_000, "DS_MC_IDS: {} tokens", src.len());
+    // the prompts' length `n`: three chunks or more, whose ends are read off stopped runs below; the second half of the ids is
+    // the text that replaces a prompt's own
+    let longest: usize = env("LUMA_PF_CHUNK_ADAPT", 0);
+    assert!(longest > chunk(), "chunks sized to the prompt need LUMA_PF_CHUNK_ADAPT above DS_MC_CHUNK");
+    let n = longest * 13 / 5;
+    assert!(src.len() >= 2 * n + 600, "DS_MC_IDS: {} tokens, need {}", src.len(), 2 * n + 600);
     let cat = |parts: &[std::ops::Range<usize>]| -> Vec<u32> { parts.iter().flat_map(|r| src[r.clone()].iter().copied()).collect() };
     // another conversation: nothing of the one before it is left
-    let forget = |e: &mut Box<dyn luma::server::engine::Engine>| assert_eq!(request(e, &src[244_000..244_600], 0).reused, 0);
+    let forget = |e: &mut Box<dyn luma::server::engine::Engine>| assert_eq!(request(e, &src[2 * n..2 * n + 600], 0).reused, 0);
     // (the first token's logits: decode after it runs on whatever experts the last requests left on the GPUs)
     let same = |what: &str, got: &Rec, want: &Rec| {
         let (x, y) = (&want.logits[0], &got.logits[0]);
@@ -255,49 +263,87 @@ fn any_chunks_resumed_equal_the_same_cuts() {
         eprintln!("{what}: reused {}, first logits off by {d:.4}, token {} (want {})", got.reused, got.toks[0], want.toks[0]);
         assert_eq!(x.iter().zip(y).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), 0, "{what}: first logits differ");
     };
-    // (1) a document that changes partway: both prompts are as long, so cut alike
-    let (a, b) = (cat(&[0..104_000]), cat(&[0..90_000, 150_000..164_000]));
+    let a = cat(&[0..n]);
+    let cold_a = request(&mut e, &a, 0);
+    assert_eq!(cold_a.reused, 0);
+    forget(&mut e);
+    let one = request(&mut e, &a, 1).done;
+    // (1) stopped after two chunks, then sent again
+    forget(&mut e);
+    let two = request(&mut e, &a, 2).done;
+    eprintln!("{n} tokens: chunks end at {one}, {two}, ..");
+    assert!(0 < one && one < two && two < n);
+    let again = request(&mut e, &a, 0);
+    assert_eq!(again.reused, two, "the finished chunks are kept");
+    same("stopped and sent again", &again, &cold_a);
+    // (2) a document that changes in the last chunk: both prompts are as long, so cut alike
+    let at = two + (n - two) / 2;
+    let b = cat(&[0..at, n..2 * n - at]);
+    forget(&mut e);
     let cold_b = request(&mut e, &b, 0);
     assert_eq!(cold_b.reused, 0);
     forget(&mut e);
-    let cold_a = request(&mut e, &a, 0);
+    request(&mut e, &a, 0);
     let rb = request(&mut e, &b, 0);
-    assert!(rb.reused > 30_000 && rb.reused <= 90_000, "B resumes inside the shared part (reused {})", rb.reused);
+    assert_eq!(rb.reused, two, "B resumes at the last chunk end of the shared part");
     same("changed partway", &rb, &cold_b);
-    // (2) stopped after two chunks, then sent again
-    forget(&mut e);
-    let stopped = request(&mut e, &a, 2);
-    let again = request(&mut e, &a, 0);
-    assert_eq!(again.reused, stopped.done, "the finished chunks are kept");
-    same("stopped and sent again", &again, &cold_a);
     // (3) stopped after two chunks, then a prompt that leaves it inside the second one: from the first one's end, as after
     // the whole prompt
-    let c = cat(&[0..60_000, 120_000..164_000]);
+    let at = one + (two - one) / 2;
+    let c = cat(&[0..at, n..2 * n - at]);
     forget(&mut e);
     request(&mut e, &a, 0);
     let want = request(&mut e, &c, 0);
+    assert_eq!(want.reused, one);
     forget(&mut e);
-    let stopped = request(&mut e, &a, 2);
+    request(&mut e, &a, 2);
     let rc = request(&mut e, &c, 0);
-    assert!(rc.reused > 0 && rc.reused < 60_000 && stopped.done > 60_000, "C reused {}, A stopped at {}", rc.reused, stopped.done);
-    assert_eq!(rc.reused, want.reused);
+    assert_eq!(rc.reused, one);
     same("another prompt after a stopped one", &rc, &want);
-    // (4) p; p + x stopped after a chunk; p + y over the same positions; z, which leaves p + y just past that chunk's end
-    forget(&mut e);
-    let p = 20_000;
-    let (x, y) = (cat(&[0..p, 30_000..130_000]), cat(&[0..p, 160_000..240_000]));
-    request(&mut e, &src[..p], 0);
-    let sx = request(&mut e, &x, 1);
-    let ry = request(&mut e, &y, 0);
-    assert!(sx.done > p && ry.reused <= p, "X stopped at {}, Y reused {}", sx.done, ry.reused);
-    let z: Vec<u32> = y[..sx.done + 200].iter().chain(&src[140_000..160_000]).copied().collect();
-    let rz = request(&mut e, &z, 0);
-    assert_eq!(rz.reused, p, "X's checkpoint at {} is not Y's", sx.done);
-    forget(&mut e);
-    request(&mut e, &src[..p], 0);
-    let want = request(&mut e, &z, 0);
-    assert_eq!(want.reused, p);
+    // (4) p (an odd length: half a compressed pair waits at its end); p + x stopped after a chunk; p + y over the same positions;
+    // z, which leaves p + y just past that chunk's end: from p + y's own last chunk end before that, or p, as without p + x
+    let p = longest * 2 / 5 | 1;
+    let (x, y) = (cat(&[0..p, n..n + 2 * longest]), cat(&[0..p, p + 100..p + 100 + longest * 8 / 5]));
+    let mut after = |x: Option<&[u32]>, z: Option<&[u32]>| {
+        forget(&mut e);
+        request(&mut e, &src[..p], 0);
+        let sx = x.map(|x| request(&mut e, x, 1).done);
+        let ry = request(&mut e, &y, 0);
+        let at = sx.unwrap_or(0) + 200;
+        let z = z.map_or_else(|| y[..at].iter().chain(&src[n..n + longest / 2]).copied().collect(), <[u32]>::to_vec);
+        let rz = request(&mut e, &z, 0);
+        (sx, ry, z, rz)
+    };
+    let (sx, ry, z, rz) = after(Some(&x), None);
+    let sx = sx.unwrap();
+    assert!(sx > p && sx + 200 < y.len() && ry.reused <= p && !ry.ends.contains(&sx), "X stopped at {sx}, Y reused {}, its chunks end at {:?}", ry.reused, ry.ends);
+    assert_eq!(rz.reused, ry.ends.iter().copied().filter(|&e| e < sx).max().unwrap_or(p), "X's checkpoint at {sx} is not Y's");
+    let (_, _, _, want) = after(None, Some(&z));
+    assert_eq!(want.reused, rz.reused);
     same("after an overwritten checkpoint", &rz, &want);
+    // (5) the chunk that goes on from p is read in two parts (LUMA_PF_RUN_AHEAD): p + x again from that chunk's end, and p + w,
+    // which leaves p + x inside the first part
+    forget(&mut e);
+    request(&mut e, &src[..p], 0);
+    let whole = request(&mut e, &x, 0);
+    assert_eq!(whole.reused, p);
+    forget(&mut e);
+    request(&mut e, &src[..p], 0);
+    let first = request(&mut e, &x, 1).done;
+    assert!(first >= p + 22_528, "a first chunk of {} rows is not read in two parts", first - p);
+    let rx = request(&mut e, &x, 0);
+    assert_eq!(rx.reused, first);
+    same("resumed after a chunk in two parts", &rx, &whole);
+    let w: Vec<u32> = x[..p + 10_000].iter().chain(&src[p + 100..p + 100 + longest]).copied().collect();
+    forget(&mut e);
+    request(&mut e, &src[..p], 0);
+    let want = request(&mut e, &w, 0);
+    forget(&mut e);
+    request(&mut e, &src[..p], 0);
+    request(&mut e, &x, 1);
+    let rw = request(&mut e, &w, 0);
+    assert_eq!((rw.reused, want.reused), (p, p));
+    same("another prompt that leaves it in the first part", &rw, &want);
 }
 
 #[test]
