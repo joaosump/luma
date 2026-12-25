@@ -502,6 +502,8 @@ fn g1_batch_rows(tmax: usize, base: usize, sub: usize) -> (usize, usize) {
 }
 
 struct Lend {
+    /// LUMA_LEND_DECAY=F (default 0.5): the share of the recent picks left at every re-pick
+    decay: f64,
     /// whose experts a tail may take: a candidate that LUMA_TRADE put into a store is none
     on_cpu: std::sync::Arc<crate::handoff::OnCpu>,
     /// the tail: (layer, expert) in placement order
@@ -678,7 +680,7 @@ impl Lend {
     fn decay_recent(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         for v in self.flag.recent.iter() {
-            v.store(v.load(Relaxed) / 2, Relaxed);
+            v.store((v.load(Relaxed) as f64 * self.decay) as u32, Relaxed);
         }
     }
 
@@ -1937,6 +1939,7 @@ impl<'m> GpuModel<'m> {
                 let defrag = std::env::var("LUMA_LEND_DEFRAG").is_ok_and(|v| v == "1");
                 let first_reselect = std::env::var("LUMA_LEND_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
                 let cur_reselect = if first_reselect > 0 && reselect > 0 { first_reselect.min(reselect) } else { reselect };
+                let decay = std::env::var("LUMA_LEND_DECAY").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
                 let hyst = std::env::var("LUMA_LEND_HYST").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
                 let swap_on = std::env::var("LUMA_LEND_SWAP_ON").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
                 if let (Some(g1_slab), Some(g1), Some(e1)) = (g1_slab_init.take(), gm.g1.as_ref(), gm.exp1.as_ref()) {
@@ -2011,7 +2014,7 @@ impl<'m> GpuModel<'m> {
                         eprintln!("warning: LUMA_TRADE needs LUMA_LEND with LUMA_LEND_ADAPT, _SWAP and _RESELECT, on every GPU (LUMA_G1_LEND), no route bias and no expert left in the file: off");
                     }
                 }
-                gm.lend = Some(Lend { on_cpu: on_cpu.clone(), items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, adapt_saved: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
+                gm.lend = Some(Lend { decay, on_cpu: on_cpu.clone(), items, flag, bg: gm.g.bg_stream()?, sync: mode == "sync", tmax: pl.prefill_chunk, parked: None, adapt_saved: None, t0: None, on_after, steps: 0, feed, cands, cap, reselect, on_steps: 0, swap, keep_max, kept: None, post: None, defrag, first_reselect, cur_reselect, hyst, swap_on });
             }
             gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xchs.clone(), on_cpu, lent, gm.pass_picks.clone(), c.top_k, arena, fcache));
             let d0 = xch.buf.dev_ptr(&gm.g)?;
