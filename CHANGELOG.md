@@ -1,9 +1,9 @@
 # Changelog
 
 Every release is published on [GitHub Releases](https://github.com/joaosump/luma/releases) with the notes below as
-its description, and tagged `vMAJOR.MINOR.PATCH` on `main`. Version numbers follow
-[semantic versioning](https://semver.org): a patch release fixes bugs or documentation, a minor release adds features
-or options without breaking existing ones, a major release may change or remove options, endpoints or file formats.
+its description, and tagged `vMAJOR.MINOR.PATCH` on `main`. After 1.9.0 most releases raise PATCH, whatever they hold:
+fixes, speedups, new options, changed defaults. MINOR is for a big improvement or change, such as another model family.
+A MAJOR release may change or remove options, endpoints or file formats.
 
 To update a source checkout to the latest `main` and rebuild:
 

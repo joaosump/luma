@@ -72,8 +72,9 @@ paths; the variables are listed in [docs/development.md](docs/development.md#fix
 
 ## Versioning and releases
 
-- Versions follow semantic versioning and are tagged `vX.Y.Z` on `main`; `engine/Cargo.toml`'s `version` matches the
-  tag.
+- Versions are tagged `vX.Y.Z` on `main`; `engine/Cargo.toml`'s `version` matches the tag. A release raises Z. Only a
+  big improvement or change (another model family, a new way of working) raises Y, and incompatible options, endpoints
+  or file formats raise X.
 - Every release has a `## vX.Y.Z - YYYY-MM-DD` section in [CHANGELOG.md](CHANGELOG.md), and the GitHub Release notes
   are exactly that section's body.
 - Before a release: the checks in [docs/development.md](docs/development.md#release-checks).
