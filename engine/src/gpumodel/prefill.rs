@@ -272,7 +272,56 @@ pub(super) fn extent<T>(g: &Gpu, new: impl FnOnce() -> Result<T>) -> Result<usiz
     })
 }
 
+/// LUMA_PF_RUN_AHEAD (read once; default 14336, 0 = off): of a prompt's first chunk, so many rows (whole passes) go ahead through
+/// the first layers while the Engram rows of the others are still being read: that read takes longer than the layers before the
+/// first engram layer from about 22,000 rows on. Gives the rows and the layer both parts are together again at. How far they go
+/// follows the chunk's size (a run of the same prompt cuts alike): the read takes 22 ms per 1,024 rows, the rows ahead 70 ms a
+/// layer, on the reference machine; at most to the second engram layer, whose rows come in one piece.
+fn run_ahead(c: &crate::model::Config, sub: usize, tn: usize) -> Option<(usize, usize)> {
+    static ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_RUN_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(14336));
+    let (rows, first) = (*ROWS / sub * sub, *c.engram_layers.first()?);
+    let upto = (tn / 3072).saturating_sub(4).min(c.engram_layers.get(1).copied().unwrap_or(c.cand_layer));
+    (rows > 0 && first > 0 && upto > first && tn >= rows + 8192).then_some((rows, upto))
+}
+
+/// Rows of a chunk: the first one's position, how many, whether they end the prompt and whether each gives logits
+#[derive(Clone, Copy)]
+struct Span {
+    p0: usize,
+    tn: usize,
+    last: bool,
+    all_logits: bool,
+}
+
 impl PrefillBufs {
+    /// The buffers as a chunk of the rows lo..hi alone has them: what holds a row each starts at `lo`, the passes' own are shared.
+    ///
+    /// # Safety
+    /// The view shares the buffers and events of `self`, which must outlive it, and is never dropped as one of its own.
+    unsafe fn view(&self, c: &crate::model::Config, lo: usize, hi: usize, h_elem: usize) -> std::mem::ManuallyDrop<PrefillBufs> {
+        let mut v = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(self) });
+        let x = if self.narrow { 2 } else { 4 };
+        let b = &mut *v;
+        for (b, row) in [
+            (&mut b.h, c.hc * c.dim * h_elem),
+            (&mut b.x, c.dim * x),
+            (&mut b.a, c.dim * 4),
+            (&mut b.mix_a, 24 * 4),
+            (&mut b.mix_f, 24 * 4),
+            (&mut b.winidx, c.window * 4),
+            (&mut b.pos, 4),
+            (&mut b.compidx, c.idx_topk * 4),
+            (&mut b.sel, 8 * 4),
+            (&mut b.wts, 8 * 4),
+            (&mut b.rows, 8 * 4),
+            (&mut b.wrow, 8 * 4),
+        ] {
+            (b.ptr, b.bytes) = (b.ptr + (lo * row) as u64, (hi - lo) * row);
+        }
+        v.tmax = hi - lo;
+        v
+    }
+
     /// `extent` of the buffers `new` makes
     pub(super) fn extent(g: &Gpu, m: &Model, tmax: usize, score_ctx: usize, narrow: bool) -> Result<usize> {
         extent(g, || PrefillBufs::new(g, m, tmax, score_ctx, narrow))
@@ -429,7 +478,7 @@ fn pf_prestage_ahead() -> usize {
     *N
 }
 /// The bytes `prestage` copies for a pass of `n` rows it has a guess for: about what GPU0's link carries until the layer's
-/// first expert copy (0.7 ms and 2.9 us a row to the picks on an RTX 5090, 28 GB/s; past 2,048 rows measured: 80 KB a row copies no faster)
+/// first expert copy (0.7 ms and 2.9 us a row to the picks on an RTX 5090, 28 GB/s; past 2,048 rows 45 KB a row, the best of 45, 60 and 80)
 fn ahead_bytes(n: usize) -> usize {
     30_000_000 + 80_000 * n.min(2048) + 45_000 * n.saturating_sub(2048)
 }
@@ -1286,7 +1335,7 @@ fn engram_rows(m: &Model, hist: &[i64], base: usize, tn: usize, eidx: usize) -> 
     Ok(out)
 }
 
-/// A chunk's Engram rows being gathered on a helper thread, one message per engram layer in layer order:
+/// A chunk's Engram rows being gathered on a helper thread, one message per engram layer (or part of one) in layer order:
 /// prefill receives each at its layer, so the later layers' reads overlap the layers before them.
 pub(crate) struct EngramRows {
     rx: std::sync::mpsc::Receiver<Result<EngramData>>,
@@ -1296,7 +1345,7 @@ pub(crate) struct EngramRows {
 }
 
 impl EngramRows {
-    /// stop after the layer being gathered and wait for the thread
+    /// stop after the rows being gathered and wait for the thread
     fn discard(self) {
         drop(self.rx);
         let _ = self.h.join();
@@ -1310,8 +1359,9 @@ pub struct EngramJob {
     rows: EngramRows,
 }
 
-/// Gather a chunk's Engram rows on a helper thread, starting once `after` (another gather's `done`) disconnects.
-fn spawn_engram(m: &Model, hist: Vec<i64>, base: usize, tn: usize, after: Option<std::sync::mpsc::Receiver<()>>) -> EngramRows {
+/// Gather a chunk's Engram rows on a helper thread, starting once `after` (another gather's `done`) disconnects. With `ahead`
+/// the first engram layer's rows come in two messages, those of the chunk's first `ahead` tokens before the others'.
+fn spawn_engram(m: &Model, hist: Vec<i64>, base: usize, tn: usize, after: Option<std::sync::mpsc::Receiver<()>>, ahead: Option<usize>) -> EngramRows {
     let ms: &'static Model = unsafe { std::mem::transmute::<&Model, &'static Model>(m) };
     let (tx, rx) = std::sync::mpsc::channel();
     let (done_tx, done) = std::sync::mpsc::channel::<()>();
@@ -1321,8 +1371,11 @@ fn spawn_engram(m: &Model, hist: Vec<i64>, base: usize, tn: usize, after: Option
             let _ = a.recv();
         }
         for eidx in 0..ms.cfg.engram_layers.len() {
-            if tx.send(engram_rows(ms, &hist, base, tn, eidx)).is_err() {
-                return; // discarded
+            let mid = ahead.filter(|_| eidx == 0).unwrap_or(0);
+            for (lo, hi) in [(0, mid), (mid, tn)] {
+                if lo < hi && tx.send(engram_rows(ms, &hist, base + lo, hi - lo, eidx)).is_err() {
+                    return; // discarded
+                }
             }
         }
     });
@@ -2552,7 +2605,6 @@ impl GpuModel<'_> {
         let tn = tokens.len();
         assert!(tn <= pb.tmax);
         self.pre_plan.clear();
-        self.ahead.set(None);
         let p0 = self.pos;
         // LUMA_PREFILL_PIN: its ring (once)
         if pin_on() && self.pin.is_none() {
@@ -2607,6 +2659,7 @@ impl GpuModel<'_> {
         // Engram rows: prefetched during the previous chunk when the caller set engram_lookahead, else gathered from now
         // on a helper thread (each engram layer's rows received at that layer); then start the next chunk's, which waits
         // until this chunk's gather is done
+        let (first, mut ahead) = (std::mem::take(&mut self.first_chunk), None);
         if m.engram.is_some() && !c.engram_layers.is_empty() {
             let ebase = self.engram_hist.len() - tn;
             let pre = match self.engram_job.take() {
@@ -2622,7 +2675,10 @@ impl GpuModel<'_> {
             let lookback = c.engram_ngram - 1;
             let mut cur = pre.unwrap_or_else(|| {
                 let prior = ebase.min(lookback);
-                spawn_engram(m, self.engram_hist[ebase - prior..].to_vec(), prior, tn, None)
+                if first && self.images.is_empty() {
+                    ahead = run_ahead(c, pb.sub, tn);
+                }
+                spawn_engram(m, self.engram_hist[ebase - prior..].to_vec(), prior, tn, None, ahead.map(|x| x.0))
             });
             let la = std::mem::take(&mut self.engram_lookahead);
             if !la.is_empty() {
@@ -2632,7 +2688,7 @@ impl GpuModel<'_> {
                 h2.extend_from_slice(&self.engram_hist[start - prior..]);
                 // the lookahead chunk starts right after this one, at position p0 + tn
                 h2.extend(la.iter().enumerate().map(|(i, &t)| self.engram_id(p0 + tn + i, t)));
-                let rows = spawn_engram(m, h2, prior, la.len(), cur.done.take());
+                let rows = spawn_engram(m, h2, prior, la.len(), cur.done.take(), None);
                 self.engram_job = Some(EngramJob { start, toks: la, rows });
             }
             *erows = Some(cur);
@@ -2743,9 +2799,6 @@ impl GpuModel<'_> {
         if let Some(p) = self.prof.as_mut() {
             *p.entry("prefill setup (engram start, embedding)").or_default() += t_setup.elapsed().as_secs_f64();
         }
-        // decoder layer L recomputes the last (n_layers - L) * W tokens: exactly the cone the final token and the
-        // decode windows depend on (each layer's window reaches one window further back than the next layer's)
-        let mut tail: Option<MoeTail> = None; // the previous layer's MoE rows still to finish (moe_tail)
         // the dashboard's prefill progress (`progress`), layer by layer over the full-width layers 0..=20
         // (the decoder layers after them redo only the cone): a one-chunk prompt shows its speed while it is read
         let (progress, wide) = (self.progress.clone(), c.cand_layer + 1);
@@ -2757,6 +2810,68 @@ impl GpuModel<'_> {
                 reported = t;
             }
         };
+        let whole = Span { p0, tn, last, all_logits };
+        let inputs = cin.map(|x| x.2);
+        if let Some((mid, upto)) = ahead {
+            // up to layer `upto` the chunk runs as two, its first `mid` rows while the others' Engram rows are read; each
+            // layer has both before the next whole one, so its caches are what one pass over the chunk leaves
+            let e = c.engram_layers[0];
+            self.prefill_layers(pb, 0..e, whole, &mut hybrid, erows, inputs, &mut report)?;
+            // SAFETY: the views go before `pb`; the rows of each are its own
+            let (head, rest) = unsafe { (pb.view(c, 0, mid, self.h_elem()), pb.view(c, mid, tn, self.h_elem())) };
+            // positions and window rows as the rows' own chunk has them (the mixes hold the layers' by now: made in a scratch)
+            let tables = |s: &Self, pb: &PrefillBufs, p0: usize, tn: usize| {
+                s.g.launch(s.k["prefill_tables"], (((tn * w.max(24)) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.pos.ptr), Arg::P(pb.winidx.ptr), Arg::P(pb.tmp.ptr), Arg::I(p0 as i32), Arg::I(tn as i32), Arg::I(w as i32)])
+            };
+            let src = self.comp_src;
+            self.prefill_layers(&head, e..upto, Span { tn: mid, last: false, ..whole }, &mut hybrid, erows, None, &mut |_| {})?;
+            self.comp_src = src;
+            tables(self, &rest, p0 + mid, tn - mid)?;
+            self.prefill_layers(&rest, e..upto, Span { p0: p0 + mid, tn: tn - mid, ..whole }, &mut hybrid, erows, None, &mut |_| {})?;
+            tables(self, pb, p0, tn)?;
+            self.prefill_layers(pb, upto..c.n_layers, whole, &mut hybrid, erows, None, &mut report)?;
+        } else {
+            self.prefill_layers(pb, 0..c.n_layers, whole, &mut hybrid, erows, inputs, &mut report)?;
+        }
+        if let Some(ps) = self.pre_stream.as_ref() {
+            self.g.sync_bg(ps)?;
+        }
+        report(wide);
+        let _ = nh;
+        self.pos += tn;
+        if !last {
+            self.g.sync()?;
+            return Ok(None);
+        }
+        if let Some(n) = self.ds.as_mut() {
+            let t = n.window().min(tn);
+            n.prompt(&self.g, p0 + tn - t, t)?;
+        }
+        let _ = all_logits;
+        // logits of the final token (or of every token, `eval_logits`)
+        let rows: Vec<usize> = if all_logits { (0..tn).collect() } else { vec![tn - 1] };
+        let mut out = vec![];
+        for t in rows {
+            let (mix, x) = (pb.mix_f.ptr + (t * 24 * 4) as u64, pb.attn_x(t, d));
+            self.g.launch(self.hk("hc_pre", "hc_pre_hb"), (1, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, t)), Arg::P(mix), Arg::I(0), Arg::P(x), Arg::I(d as i32)])?;
+            self.rms_rows(x, &self.out_norm, x, d, 1, false)?;
+            self.gemv(&self.head, x, pb.logits.ptr)?;
+            out.push(self.g.download(pb.logits.ptr, c.vocab)?);
+        }
+        Ok(Some(out))
+    }
+
+    /// `layers` over the chunk rows `span`, which `pb`'s row buffers start with. `inputs`: the event behind layer 0's inputs.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_layers(&mut self, pb: &PrefillBufs, layers: std::ops::Range<usize>, Span { p0, tn, last, all_logits }: Span, hybrid: &mut Option<&mut Hybrid>,
+                      erows: &mut Option<EngramRows>, inputs: Option<crate::gpu::Event>, report: &mut dyn FnMut(usize)) -> Result<()> {
+        let c = &self.m.cfg;
+        let (d, hc, w) = (c.dim, c.hc, c.window);
+        // (a guess is for the rows it was made from)
+        self.ahead.set(None);
+        // decoder layer L recomputes the last (n_layers - L) * W tokens: exactly the cone the final token and the
+        // decode windows depend on (each layer's window reaches one window further back than the next layer's)
+        let mut tail: Option<MoeTail> = None; // the previous layer's MoE rows still to finish (moe_tail)
         // the rows, up to the chunk's end, that layer `li` runs in full: from layer 20 on none in a chunk that does not end the
         // prompt, else those the next layer reads (pf_exact_cone)
         let full = |li: usize| {
@@ -2773,10 +2888,11 @@ impl GpuModel<'_> {
                 cone(c.n_layers - li)
             }
         };
-        for li in 0..c.n_layers {
+        let end = layers.end;
+        for li in layers {
             report(li);
             // and where the pass is (the dashboard's chunk, layer and pass timing): two relaxed stores
-            if progress.is_some() {
+            if self.progress.is_some() {
                 super::note_prefill_layer(p0, tn, li);
             }
             let enc = li <= c.cand_layer; // layers 0..=20 see every token
@@ -2838,7 +2954,7 @@ impl GpuModel<'_> {
                 (t.lead > 0).then(|| pb.ev_tail[t.lead.div_ceil(pb.sub) - 1])
             } else {
                 // the chunk's inputs first: layer 0 waits for their last small copy, which queued behind the pre-staged experts
-                cin.filter(|_| li == 0).map(|x| x.2)
+                inputs.filter(|_| li == 0)
             };
             // GPU1's batches of this layer's expert rows; LUMA_PF_G1_EARLY: with several, the router runs behind each
             // attention pass and its picks go to the host batch by batch (prefill_moe starts GPU1 on them)
@@ -2959,7 +3075,7 @@ impl GpuModel<'_> {
             let tq = std::time::Instant::now();
             let tail_n = if last { lend_prefill_tail() } else { 0 };
             let tail_from = if tail_n > 0 { Some(n.saturating_sub(tail_n)) } else { None };
-            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn, routed.then_some(g1_rows), tail_from, if li + 1 < c.n_layers { full(li + 1) } else { 0 })?);
+            tail = Some(self.prefill_moe(pb, li, r0, n, untrimmed, hybrid.as_deref_mut(), ship_in_attn, routed.then_some(g1_rows), tail_from, if li + 1 < end { full(li + 1) } else { 0 })?);
             let dt = tq.elapsed();
             self.ptimes.moe_total += dt;
             if dt > self.ptimes.moe_max {
@@ -2973,32 +3089,7 @@ impl GpuModel<'_> {
         if let Some(mut t) = tail.take() {
             self.moe_tail(pb, &mut t, tn)?;
         }
-        if let Some(ps) = self.pre_stream.as_ref() {
-            self.g.sync_bg(ps)?;
-        }
-        report(wide);
-        let _ = nh;
-        self.pos += tn;
-        if !last {
-            self.g.sync()?;
-            return Ok(None);
-        }
-        if let Some(n) = self.ds.as_mut() {
-            let t = n.window().min(tn);
-            n.prompt(&self.g, p0 + tn - t, t)?;
-        }
-        let _ = all_logits;
-        // logits of the final token (or of every token, `eval_logits`)
-        let rows: Vec<usize> = if all_logits { (0..tn).collect() } else { vec![tn - 1] };
-        let mut out = vec![];
-        for t in rows {
-            let (mix, x) = (pb.mix_f.ptr + (t * 24 * 4) as u64, pb.attn_x(t, d));
-            self.g.launch(self.hk("hc_pre", "hc_pre_hb"), (1, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, t)), Arg::P(mix), Arg::I(0), Arg::P(x), Arg::I(d as i32)])?;
-            self.rms_rows(x, &self.out_norm, x, d, 1, false)?;
-            self.gemv(&self.head, x, pb.logits.ptr)?;
-            out.push(self.g.download(pb.logits.ptr, c.vocab)?);
-        }
-        Ok(Some(out))
+        Ok(())
     }
 
     /// Rows of one engram layer for this chunk (`data`, from `engram_rows`) -> kv projection -> gate into h.

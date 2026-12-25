@@ -400,6 +400,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_CPU_BATCH` | `12` | Parallel output zeroing, sparse row lists and L3-resident expert batching in the CPU share; `0` = off |
 | `LUMA_DS_PF_FP16_ACC` | `0` | *Experimental.* cuBLAS GEMMs with FP16 accumulation: `1` GPU0's routed experts, `2` also dense attention and the shared expert. Changes outputs |
 | `LUMA_PF_CHUNK_ADAPT` | `0` | When set above `--chunk`: a prompt of more than `--chunk` tokens is read in longer chunks, multiples of 8,192 tokens up to this many, on buffers carved from the memory lent between prompts. A chunk may be as long as fits beside the KV cache at the position it reaches, so a very long prompt starts with longer chunks than it ends with; the plan is the one with the fewest. The first chunk takes the remainder. A text prompt's chunk takes about half the VRAM per token (`LUMA_PF_H_BF16`). Static GPU0 experts stay in place. Changes outputs |
+| `LUMA_PF_RUN_AHEAD` | `14336` | With an Engram table, a prompt's first chunk of 22,528 rows or more: this many of its rows go ahead through the first layers while the Engram rows of the others are still being read, how far depending on the chunk's size. Not for prompts with images. `0` = off. With it a first chunk of 61,440 tokens (`LUMA_PF_CHUNK_ADAPT`, `LUMA_HYBRID_MAX`) pays, without it 49,152 is the better limit. Changes outputs |
 
 #### Second GPU in prefill
 

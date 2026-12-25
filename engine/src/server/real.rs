@@ -499,6 +499,7 @@ impl Real {
         if mid {
             tracing::info!(tokens = start, chunk_grid_from = grid.map_or(0, |g| g.at), "resuming at a mid-prompt checkpoint");
         }
+        self.gm.mid_prompt = mid;
         let exact = start == prompt.len();
         let mut logits = None;
         match from {

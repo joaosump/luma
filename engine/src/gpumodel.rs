@@ -286,6 +286,11 @@ pub struct GpuModel<'m> {
     chunk_bytes: HashMap<(usize, usize, bool), usize>,
     /// the tokens of the chunk after the next prefill_chunk call: its Engram rows are gathered during that call
     pub engram_lookahead: Vec<u32>,
+    /// the next chunk is its prompt's first, whose rows may run ahead of their Engram reads (`prefill::run_ahead`)
+    first_chunk: bool,
+    /// The next prefill resumes at a chunk end of another prompt's (a mid-prompt checkpoint): its first chunk then runs as the
+    /// later chunk it was there, in one piece
+    pub mid_prompt: bool,
     /// routed experts on the CPU pool (GSQ block types); None = reference matvec (FP4 checkpoint)
     cpu_moe: Option<crate::cpu::moe::CpuMoe>,
     /// seconds spent in CPU experts / everything else, for profiling
@@ -1467,6 +1472,8 @@ impl<'m> GpuModel<'m> {
             trade: None,
             chunk_bytes: HashMap::new(),
             engram_lookahead: vec![],
+            first_chunk: false,
+            mid_prompt: false,
             cpu_moe: if matches!(m.src, crate::model::Source::Gguf(_)) {
                 crate::cpu::pool::pin_to(crate::cpu::pool::main_cpu()); // the caller spins too; keep it off the workers' cores
                 Some(crate::cpu::moe::CpuMoe::new(crate::cpu::pool::Pool::new(
@@ -5499,6 +5506,7 @@ impl GpuModel<'_> {
         if s0 == 0 {
             self.engram_job_discard();
         }
+        self.first_chunk = s0 == 0 && !std::mem::take(&mut self.mid_prompt);
         let base = self.pos - s0;
         let mut ends = self.chunk_ends(pb, base, total)?.iter().copied().skip_while(|&e| e <= s0);
         let (e, next) = (ends.next().unwrap_or(total), ends.next());

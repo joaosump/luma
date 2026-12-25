@@ -319,6 +319,11 @@ keeps those of q_b, o_b and the Engram projection (any of them) in f16, which ch
   take VRAM with the context: chunks are planned for it, and their buffers carved again where it changes
   (`gpumodel/chunks.rs`). GPU0's arithmetic is then the limit rather than PCIe, which is what `LUMA_PF_M1_I8` addresses:
   EXL3 products on the int8 tensor cores (`kernels/pf_m1_i8.cuh`).
+- A long first chunk's Engram rows take longer to read than the layers before the first Engram layer to compute, and only the
+  first chunk waits for them (a later chunk's are read during the one before it). So its first 14,336 rows run ahead
+  (`LUMA_PF_RUN_AHEAD`): their Engram rows are read first, and they go through the next layers alone while the others' are
+  read. The other rows then follow through the same layers, and from there on the chunk is one again. A prompt resumed at a
+  mid-prompt checkpoint starts with a chunk in one piece, as the prompt that left the checkpoint ran it.
 - The first prompt's one-time costs are paid at load (`LUMA_WARM`, default on; 0 at first use, as before), without
   running the model on any token, so no state, pick count or statistic moves: the pinned staging and the pinned chunk
   inputs are made, and the GEMM library's handles and kernels are loaded by a product of
