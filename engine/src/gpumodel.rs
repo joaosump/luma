@@ -998,7 +998,7 @@ pub const KERNELS: &[&str] = &[
     // LUMA_ROUTER_PAR (luma.cu router_topk_block)
     "router_topk_par", "router_publish_par",
     // decode hc mixes + lookahead top-k/publish fusions
-    "hc_reduce_finish", "lookahead_pub",
+    "hc_reduce_finish",
     // LUMA_LANE (t16.cuh, luma.cu)
     "lane_wait", "lane_plan_gpu", "lane_prep", "lane_gemv", "lane_gemv_opt", "lane_prep_span2", "lane_gemv_span2", "lane_publish",
     // one-token decode kernels ported from lxe/dsx
@@ -3003,13 +3003,13 @@ impl<'m> GpuModel<'m> {
                 0
             };
             if self.router_par {
-                let nthr = ((c.n_experts as u32) + 31) & !31;
+                let nthr = (((c.n_experts as u32) + 31) & !31).max(128);
                 self.g.launch(
-                    self.k["lookahead_pub"],
+                    self.k["lookahead_pub_rows"],
                     (1, 1, 1),
                     nthr,
                     0,
-                    &[Arg::P(logits), Arg::P(corr), Arg::P(ln.gate_bias.ptr), Arg::I(c.n_experts as i32), Arg::I(k as i32), Arg::P(self.bonus_ptr(li + 1)), Arg::P(d0), Arg::I(seq as i32)],
+                    &[Arg::P(logits), Arg::P(corr), Arg::P(ln.gate_bias.ptr), Arg::I(c.n_experts as i32), Arg::I(k as i32), Arg::I(k as i32), Arg::P(self.bonus_ptr(li + 1)), Arg::P(d0), Arg::I(seq as i32), Arg::I(1)],
                 )?;
             } else {
                 if corr != 0 {

@@ -260,3 +260,49 @@ fn kv_merge_route_match_decode() {
         assert_eq!((h[0], &h[64..64 + T * top], &h[128..128 + T * top]), (7, &sel[..], &wts[..]), "route, round {round}: the handoff");
     }
 }
+
+/// the fused router and lookahead, whose rows pick at once, against the kernels that pick a row after the other: the same
+/// experts, weights and handoff with equal and non-finite scores too
+#[test]
+#[ignore]
+fn picks_at_once_match_serial() {
+    let g = Gpu::new(0).unwrap();
+    let mut r = Rng(0x0b1c_5678_9abc_def1);
+    let k = |n: &str| g.kernel(n).unwrap();
+    let i = |v: usize| Arg::I(v as i32);
+    let (e, top) = (384usize, 6usize);
+    for round in 0..200 {
+        let mut w = r.vec(e * D, 0.1);
+        for q in 0..e {
+            match (round % 4, r.f(1.0).to_bits() % 5) {
+                (1, 0..=2) => w[q * D..][..D].fill(0.0),
+                (2, 0) => w[q * D] = f32::NAN,
+                (2, 1) => w[q * D] = f32::INFINITY,
+                (3, _) if round % 8 == 3 => w[q * D] = f32::NAN,
+                _ => {}
+            }
+        }
+        let w = g.upload(&w.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect::<Vec<u16>>()).unwrap();
+        let x = g.upload(&r.vec(T * D, 2.0)).unwrap();
+        let bias = g.upload(&if round % 4 == 1 { vec![0.0; e] } else { r.vec(e, 0.2) }).unwrap();
+        for t in 1..=T {
+            let out = |n: usize| g.alloc_zeroed(n).unwrap();
+            let (y, s1, s2, x1, x2, cnt) = (out(T * e * 4), out(512), out(512), out(4096), out(4096), out(4));
+            // (the time of the handoff aside)
+            let xw = |b: &Buf| { let mut v: Vec<u32> = g.download(b.ptr, 1024).unwrap(); v[2..4].fill(0); v };
+            let kn = if t == 1 { "gemv_bf16_router_pub" } else { "gemv_bf16_router_pub_rows" };
+            g.launch(k(kn), (e as u32, 1, 1), 128, 0, &[Arg::P(w.ptr), Arg::P(x.ptr), Arg::P(y.ptr), Arg::P(bias.ptr), Arg::P(s1.ptr), Arg::P(s1.ptr + 256), i(e), i(D), i(top), Arg::F(1.5), Arg::P(0), Arg::P(x1.ptr), Arg::I(7), i(t), Arg::P(cnt.ptr)]).unwrap();
+            let serial = |n: usize, s: &Buf, xch: &Buf| g.launch(k("router_publish_rows_nox"), (1, 1, 1), e as u32, 0, &[Arg::P(y.ptr), Arg::P(bias.ptr), Arg::P(s.ptr), Arg::P(s.ptr + 256), i(e), i(n), Arg::F(1.5), Arg::P(0), Arg::P(xch.ptr), Arg::I(7), i(t)]).unwrap();
+            serial(top, &s2, &x2);
+            assert_eq!(diff(&g, &s1, &s2, 128), 0, "router picks / weights, {t} rows, round {round}");
+            assert_eq!(xw(&x1), xw(&x2), "router handoff, {t} rows, round {round}");
+            let (kr, x3) = (8usize, out(4096));
+            let kp = (t * kr).min(32);
+            serial(kr, &s2, &x3);
+            let (x1, x2) = (out(4096), out(4096));
+            g.launch(k("publish_pred_rows"), (1, 1, 1), 32, 0, &[Arg::P(s2.ptr), i(t), i(kr), i(kp), Arg::P(x2.ptr), Arg::I(9)]).unwrap();
+            g.launch(k("lookahead_pub_rows"), (1, 1, 1), e as u32, 0, &[Arg::P(y.ptr), Arg::P(0), Arg::P(bias.ptr), i(e), i(kr), i(kp), Arg::P(0), Arg::P(x1.ptr), Arg::I(9), i(t)]).unwrap();
+            assert_eq!(xw(&x1), xw(&x2), "lookahead, {t} rows, round {round}");
+        }
+    }
+}
