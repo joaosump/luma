@@ -7,6 +7,8 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use deepseek_recipe::stream::state_machine::{OutputAction, ParsingOptions, StateMachine};
+use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
 use super::metrics::{Metrics, Record};
@@ -45,6 +47,43 @@ pub struct GenParams {
     /// token (`</think>`) came first. The server wraps the thinking up there; a stop in the engine keeps its state at
     /// the reply as sent, where the wrap-up's request resumes (a cancel lands a few tokens later)
     pub think_stop: Option<(usize, u32)>,
+    /// the request's text stops (None: it has none, or its handler matches them itself), enforced by the worker too: the
+    /// reply ends at the token that completes one, not at whichever token the handler's cancel finds the engine at
+    pub text_stop: Option<TextStop>,
+}
+
+/// The reply parser's settings, its stops among them, and the tokenizer its text comes from.
+#[derive(Debug, Clone)]
+pub struct TextStop {
+    pub tok: Arc<Tokenizer>,
+    pub parsing: ParsingOptions,
+}
+
+/// Matches a request's text stops as `StreamProcessor` does in the request handler: the same parser on the same pieces of
+/// text, one token at a time.
+struct StopMatcher {
+    tok: Arc<Tokenizer>,
+    parser: StateMachine,
+    /// tokens that do not decode to whole characters yet
+    ids: Vec<u32>,
+}
+
+impl StopMatcher {
+    fn new(s: &TextStop) -> Self {
+        Self { tok: s.tok.clone(), parser: StateMachine::new(s.parsing.clone()), ids: vec![] }
+    }
+
+    /// Whether `tok` completes a stop.
+    fn feed(&mut self, tok: u32) -> bool {
+        self.ids.push(tok);
+        // (a decoder's failure is the handler's to report)
+        let Ok(text) = self.tok.decode(&self.ids, false) else { return false };
+        if text.is_empty() || text.ends_with('\u{FFFD}') {
+            return false;
+        }
+        self.ids.clear();
+        self.parser.feed(&text).iter().any(|s| s.action == OutputAction::StopSequence)
+    }
 }
 
 /// Subtract `lambda` from the logits of `ids` until `close` (`</think>`) is generated.
@@ -396,6 +435,8 @@ struct Run {
     gone: bool,
     /// `GenParams::think_stop`, until its token comes
     think_stop: Option<(usize, u32)>,
+    /// `GenParams::text_stop`
+    text_stop: Option<StopMatcher>,
     /// the dashboard's count of this request's tokens (`Metrics::begin`)
     counter: Arc<AtomicU64>,
     /// `Event::Admitted` sent
@@ -432,6 +473,7 @@ impl Run {
             hit_len: false,
             gone: false,
             think_stop: job.params.think_stop,
+            text_stop: job.params.text_stop.as_ref().map(StopMatcher::new),
             counter,
             admitted: false,
             life: life.clone(),
@@ -490,6 +532,10 @@ impl Run {
         }
         if self.tx.send(Event::Token(tok)).is_err() {
             self.gone = true;
+            return false;
+        }
+        if self.text_stop.as_mut().is_some_and(|m| m.feed(tok)) {
+            self.hit_stop = true;
             return false;
         }
         if self.generated >= self.max_new {
@@ -928,7 +974,7 @@ mod tests {
 
     fn job(prompt: Vec<u32>) -> (Job, mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let params = GenParams { max_new: 8, temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, frequency_penalty: 0.0, seed: None, stop_token_ids: vec![], hesitation: None, ablate: None, images: Arc::new(vec![]), qwen_images: Arc::new(vec![]), think_stop: None, logprobs: None, progress: false };
+        let params = GenParams { max_new: 8, temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, frequency_penalty: 0.0, seed: None, stop_token_ids: vec![], hesitation: None, ablate: None, images: Arc::new(vec![]), qwen_images: Arc::new(vec![]), think_stop: None, text_stop: None, logprobs: None, progress: false };
         (Job { id: format!("j{}", prompt.len()), prompt, params, tx, queued: Instant::now() }, rx)
     }
 

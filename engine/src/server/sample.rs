@@ -720,6 +720,7 @@ mod tests {
             progress: false,
             qwen_images: Default::default(),
             think_stop: None,
+            text_stop: None,
         };
         let mut picker = Picker::new(&p);
         for _ in 0..50 {
@@ -903,6 +904,7 @@ mod tests {
             progress: false,
             qwen_images: Default::default(),
             think_stop: None,
+            text_stop: None,
         }
     }
 

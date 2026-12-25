@@ -768,6 +768,7 @@ async fn max_new_zero_does_not_leak_previous_stats() {
                 progress: false,
                 qwen_images: Arc::new(vec![]),
                 think_stop: None,
+                text_stop: None,
             },
         )
         .unwrap();
@@ -1216,5 +1217,57 @@ async fn empty_messages_return_400() {
     ] {
         let (status, text) = post(&base, path, body.clone()).await;
         assert_eq!(status, 400, "{path} {body}: {text}");
+    }
+}
+
+/// A text stop ends the reply at the token that completes it, however fast the engine runs ahead of the connection:
+/// tokens picked after it would be in the engine's state (its cache, the experts it holds) by an accident of timing.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_stop_ends_at_its_token() {
+    use luma::server::{Emit, Finish, GenParams};
+    use std::sync::Mutex;
+
+    /// Replies `text`, a pause before each token; `taken`: the tokens accepted in each call.
+    struct Fixed {
+        ids: Vec<u32>,
+        pause: Duration,
+        taken: Arc<Mutex<Vec<usize>>>,
+    }
+    impl Engine for Fixed {
+        fn generate(&mut self, _: &[u32], _: &GenParams, out: &mut dyn Emit) -> anyhow::Result<Finish> {
+            out.admitted(0);
+            let n = self.ids.iter().take_while(|&&t| { std::thread::sleep(self.pause); out.token(t, None) }).count();
+            self.taken.lock().unwrap().push(n);
+            Ok(Finish::Stop)
+        }
+    }
+
+    let tok = tokenizer();
+    // the stop spans tokens, begins inside one, and its first letters come once before it does; not one in the reasoning
+    let reply = format!("a quiet END OF it</think>First END of all, a quiet END OF the list{}", ", and more".repeat(400));
+    let ids = tok.encode(reply, false).unwrap().get_ids().to_vec();
+    let last = (1..=ids.len()).find(|&n| tok.decode(&ids[..n], false).unwrap().split("</think>").nth(1).is_some_and(|t| t.contains("iet END OF"))).unwrap();
+    for pause_us in [0, 200, 3000] {
+        let taken = Arc::new(Mutex::new(vec![]));
+        let (ids, t2) = (ids.clone(), taken.clone());
+        let engine = EngineHandle::spawn(move |_| Ok(Box::new(Fixed { ids, pause: Duration::from_micros(pause_us), taken: t2 }) as Box<dyn Engine>)).unwrap();
+        let st = AppState::new(engine, tok.clone(), ServerConfig::default()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(luma::server::serve(listener, st));
+        let ask = json!([{"role": "user", "content": "Hello"}]);
+        let r = post_json(&base, "/v1/chat/completions", json!({"model": "m", "max_tokens": 4096, "stop": ["END OF THE", "iet END OF"], "messages": ask})).await;
+        assert_eq!(r["choices"][0]["message"]["content"], "First END of all, a qu");
+        assert_eq!((r["choices"][0]["finish_reason"].as_str(), r["usage"]["completion_tokens"].as_u64()), (Some("stop"), Some(last as u64)));
+        let r = post_json(&base, "/v1/messages", json!({"model": "m", "max_tokens": 4096, "stop_sequences": ["iet END OF"], "thinking": {"type": "enabled", "budget_tokens": 2048}, "messages": ask})).await;
+        assert_eq!((r["stop_reason"].as_str(), r["stop_sequence"].as_str()), (Some("stop_sequence"), Some("iet END OF")));
+        let (status, _) = post(&base, "/v1/chat/completions", json!({"model": "m", "max_tokens": 4096, "stream": true, "stop": "iet END OF", "messages": ask})).await;
+        assert_eq!(status, 200);
+        let t = Instant::now();
+        while taken.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // the engine is told to stop at the stop's last token, so it accepted the ones before it
+        assert_eq!(*taken.lock().unwrap(), [last - 1; 3], "a pause of {pause_us} us");
     }
 }

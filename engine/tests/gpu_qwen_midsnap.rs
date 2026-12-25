@@ -282,6 +282,7 @@ fn greedy(n: usize) -> GenParams {
         progress: false,
         qwen_images: Arc::new(vec![]),
         think_stop: None,
+        text_stop: None,
     }
 }
 

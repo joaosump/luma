@@ -5841,6 +5841,7 @@ mod tests {
                         progress: false,
                         qwen_images: Default::default(),
                         think_stop: None,
+                        text_stop: None,
                     };
                     let mut p_cpu = Picker::new(&p);
                     let mut p_gpu = Picker::new(&p);

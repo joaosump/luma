@@ -680,6 +680,7 @@ where
         progress: params_progress(&conv, &ext, chat),
         qwen_images: Arc::new(vec![]),
         think_stop,
+        text_stop: (!conv.parsing_options.stop_sequences.is_empty()).then(|| engine::TextStop { tok: st.tok.clone(), parsing: conv.parsing_options.clone() }),
     };
     let id = engine::request_id(id_prefix);
     let model = conv.model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| cfg.model_name.clone());
@@ -953,6 +954,10 @@ impl InferenceStream {
         let mut cont_params = rec.params;
         cont_params.max_new = rem;
         cont_params.think_stop = None;
+        if let Some(s) = &mut cont_params.text_stop {
+            // the reply goes on after the `</think>` added here
+            s.parsing.reasoning_initial_stage = None;
+        }
         cont_params.hesitation = None;
         cont_params.progress = false;
         match rec.st.engine.submit(format!("{}-r", rec.id), cont_prompt, cont_params) {

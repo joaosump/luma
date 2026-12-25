@@ -228,6 +228,7 @@ fn request(e: &mut Box<dyn luma::server::engine::Engine>, t: &[u32], stop: usize
         images: Arc::new(vec![]),
         qwen_images: Arc::new(vec![]),
         think_stop: None,
+        text_stop: None,
         logprobs: None,
         progress: false,
     };

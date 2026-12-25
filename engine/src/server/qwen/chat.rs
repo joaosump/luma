@@ -474,6 +474,7 @@ impl GenJob {
             progress,
             qwen_images: self.images.clone(),
             think_stop: None,
+            text_stop: None,
         }
     }
 }
