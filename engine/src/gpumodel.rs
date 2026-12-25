@@ -1034,7 +1034,7 @@ pub const KERNELS: &[&str] = &[
     // LUMA_ROUTER_FUSE (R2): vectorized BF16 router GEMV fused with router_publish_par_nox
     "gemv_bf16_router_pub",
     // LUMA_IDX_OPT (IDX-1) + LUMA_IDX_FUSE (B1-waits micro-fusions)
-    "indexer_score_i8_1", "sparse_attn_merge_rf_opt",
+    "indexer_score_i8_1",
     // several-token passes (pass.rs)
     "sparse_attn_merge_rf_rows", "kv_finish_rows", "combine_post_pre_norm_rows", "ablate_post_pre_norm_rows", "router_publish_rows_nox",
     "publish_pred_rows", "gemv_bf16_router_pub_rows", "gemv_bf16_pair_rows", "lookahead_pub_rows",
@@ -1183,7 +1183,7 @@ impl<'m> GpuModel<'m> {
         for &n in KERNELS {
             k.insert(n, g.kernel(n)?);
         }
-        for kn in ["m1f_gemv_rows_12", "m1f_gemv_rows_12_t2", "m1f_gemv_rows_12_t2_ef", "m1f_gemv_rows_12_t3", "m1f_gemv_rows_12_t3_ef", "m1f_gemv_rows_12_t4", "m1f_gemv_rows_12_t4_ef"] {
+        for kn in ["m1f_gemv_rows_12", "m1f_gemv_rows_12_t2", "m1f_gemv_rows_12_t2_ef", "m1f_gemv_rows_12_t3", "m1f_gemv_rows_12_t3_ef", "m1f_gemv_rows_12_t4", "m1f_gemv_rows_12_t4_ef", "sparse_attn_tile", "sparse_attn_tile_rows"] {
             g.set_smem(k[kn], 96 * 1024)?;
         }
         let mut vlog = VramLog::new(&g)?;
@@ -3151,8 +3151,8 @@ impl<'m> GpuModel<'m> {
         let s = (w + k).div_ceil(32);
         anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + k);
         let args = [Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale), Arg::P(new_rows)];
-        let (kn, n) = if new_rows == 0 { ("sparse_attn_tile", 11) } else { ("sparse_attn_tile_rows", 12) };
-        self.g.launch(self.k[kn], (t as u32, (nh / 8) as u32, s as u32), 256, 0, &args[..n])?;
+        let (kn, heads) = if t == 1 { ("sparse_attn_tile", 8) } else { ("sparse_attn_tile_rows", 16) };
+        self.g.launch(self.k[kn], (t as u32, (nh / heads) as u32, s as u32), 32 * heads as u32, (33280 + 2048 * heads) as u32, &args)?;
         Ok(s)
     }
 
@@ -3731,7 +3731,7 @@ impl<'m> GpuModel<'m> {
             // the merge, inverse rope and fake_fp8 in one launch (sparse_attn_merge_rf)
             static IDX_OPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_IDX_OPT").is_ok_and(|v| v == "0"));
             let s = self.sparse_attn_tiles(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows, 0)?;
-            let kname = if *IDX_OPT { "sparse_attn_merge_rf_opt" } else { "sparse_attn_merge_rf" };
+            let kname = if *IDX_OPT { "sparse_attn_merge_rf_rows" } else { "sparse_attn_merge_rf" };
             self.g.launch(self.k[kname], (1, nh as u32, 1), hd as u32, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::I(1)])?;
             self.ev(li, 14)?;
         } else {

@@ -465,99 +465,130 @@ extern "C" __global__ void sparse_attn(const float *q, const __nv_bfloat16 *win,
 
 // Split-K attention for T <= 8 queries (decode, verify), same contract as sparse_attn, whose serial row loop is
 // latency-bound (8 blocks, a warp reduction + exp per row: 276 us for 640 rows on a 3090; this: 21 us). MQA: all heads
-// share the rows. Grid (T, H/8, ceil((W+K)/32)), block 256: block z stages
-// rows [32z, 32z+32) in shared memory once and serves 8 heads. Scores: warp w = head w, lane = row (q read
-// as a broadcast); softmax over the 32 rows per head; PV: thread = 2 output dims for all 8 heads. Same part layout
-// part[t][z][h][hd + 2] = unnormalized acc, m, l; sparse_attn_merge adds the splits and the sink. hd = 512.
-// 8 heads per block (16 before: 80 blocks for 64 heads at decode, a warp scoring 2 heads), each head's
-// arithmetic unchanged.
+// share the rows. Grid (T, H/NH, ceil((W+K)/32)), block 32 NH: block z stages rows [32z, 32z+32) and its NH heads'
+// queries in shared memory once, every input asked for before one is used: the rows' indices and the queries, then the
+// rows. Scores: a lane serves G rows of a head, so a warp serves G heads; softmax over the 32 rows per head; PV: a thread
+// = 4 output dims for 8 heads. The sums' order does not depend on NH and G (rows 16 and 8 apart first). part[t][z][h][hd
+// + 2] = unnormalized acc, m, l; sparse_attn_merge adds the splits and the sink. Window indices W and up name `rows` (a
+// pass's new rows), not slots of the ring. hd = 512; dynamic shared memory 33,280 + 2,048 NH bytes.
 #define AP_R 32
-#define AP_H 8
 #define AP_LD 520
-template<bool Pass>
-__device__ __forceinline__ void sparse_attn_tile_impl(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
-                                                       const uint8_t *comp, const int *comp_idx, int K, float *part,
-                                                       int H, int hd, float scale, const __nv_bfloat16 *rows) {
+template <int NH, int G>
+__device__ __forceinline__ void sparse_attn_tile_body(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W, const uint8_t *comp,
+                                                    const int *comp_idx, int K, float *part, int H, int hd, float scale, const __nv_bfloat16 *rows) {
   pdl_entry();
-  __shared__ __align__(16) __nv_bfloat16 R[AP_R][AP_LD];
-  __shared__ float P[AP_H][AP_R];
-  __shared__ float Mh[AP_H], Lh[AP_H];
+  constexpr int B = 32 * NH, N = 2048 / B, LP = 32 / G;
+  extern __shared__ __align__(16) uint8_t attn_sm[];
+  __nv_bfloat16(*R)[AP_LD] = (__nv_bfloat16(*)[AP_LD])attn_sm;
+  float(*Q)[512] = (float(*)[512])(attn_sm + sizeof(__nv_bfloat16) * AP_R * AP_LD);
+  __shared__ float P[NH][AP_R];
+  __shared__ float Mh[NH], Lh[NH];
   __shared__ int ok[AP_R];
-  int t = blockIdx.x, h0 = blockIdx.y * AP_H, z = blockIdx.z, S = gridDim.z, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-  int nrows = W + K;
-  // stage 32 rows: 32 x 64 chunks of 16 bytes, 8 per thread
-  for (int c = tid; c < AP_R * 64; c += 256) {
-    int r = c >> 6, part16 = c & 63, i = z * AP_R + r;
-    int idx = i >= nrows ? -1 : (i < W ? win_idx[t * W + i] : comp_idx[t * K + (i - W)]);
-    uint4 v = make_uint4(0, 0, 0, 0);
-    if (idx >= 0 && i < W) {
-      const __nv_bfloat16 *src = Pass && idx >= W ? rows + (size_t)(idx - W) * hd : win + (size_t)idx * hd;
-      v = *(const uint4 *)(src + part16 * 8);
-    }
-    if (idx >= 0 && i >= W) {
-      const uint8_t *row = comp + (size_t)idx * (hd / 2 + hd / 16);
-      v = fp4_bf16x8(*(const uint32_t *)(row + part16 * 4), row[hd / 2 + part16 / 2]);
-    }
-    *(uint4 *)&R[r][part16 * 8] = v;
-    if (part16 == 0) ok[r] = idx >= 0;
-  }
-  __syncthreads();
-  // scores: lane = row, warp = head
+  const int t = blockIdx.x, h0 = blockIdx.y * NH, z = blockIdx.z, S = gridDim.z, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nrows = W + K;
   {
-    const float *qa = q + ((size_t)t * H + h0 + w) * hd;
-    float sa = 0.f;
-    for (int d = 0; d < 512; d += 8) {
-      uint4 rv = *(const uint4 *)&R[lane][d];
-      const __nv_bfloat162 *r2 = (const __nv_bfloat162 *)&rv;
-      float4 a0 = __ldg((const float4 *)(qa + d)), a1 = __ldg((const float4 *)(qa + d + 4));
-      float2 x0 = __bfloat1622float2(r2[0]), x1 = __bfloat1622float2(r2[1]), x2 = __bfloat1622float2(r2[2]), x3 = __bfloat1622float2(r2[3]);
-      sa += a0.x * x0.x + a0.y * x0.y + a0.z * x1.x + a0.w * x1.y + a1.x * x2.x + a1.y * x2.y + a1.z * x3.x + a1.w * x3.y;
+    int idx[N];
+    float4 qv[4];
+    uint4 v[N];
+#pragma unroll
+    for (int j = 0; j < N; j++) {
+      const int i = z * AP_R + ((tid + B * j) >> 6);
+      idx[j] = i >= nrows ? -1 : i < W ? win_idx[t * W + i] : comp_idx[t * K + (i - W)];
     }
-    bool v = ok[lane];
-    sa = v ? sa * scale : -1e30f;
-    float ma = warp_max(sa);
-    float pa = v ? expf(sa - ma) : 0.f;
-    float la = warp_sum(pa);
-    P[w][lane] = pa;
-    if (lane == 0) { Mh[w] = ma; Lh[w] = la; }
+    const float *qa = q + ((size_t)t * H + h0) * hd + 16 * tid;
+#pragma unroll
+    for (int j = 0; j < 4; j++) qv[j] = *(const float4 *)(qa + 4 * j);
+#pragma unroll
+    for (int j = 0; j < N; j++) {
+      const int c = tid + B * j, p16 = c & 63, i = z * AP_R + (c >> 6), id = idx[j];
+      v[j] = make_uint4(0, 0, 0, 0);
+      if (id < 0) continue;
+      if (i < W) {
+        v[j] = *(const uint4 *)((rows && id >= W ? rows + (size_t)(id - W) * hd : win + (size_t)id * hd) + p16 * 8);
+      } else {
+        const uint8_t *row = comp + (size_t)id * (hd / 2 + hd / 16);
+        v[j].x = *(const uint32_t *)(row + p16 * 4), v[j].y = row[hd / 2 + p16 / 2];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) *(float4 *)&Q[0][16 * tid + 4 * j] = qv[j];
+#pragma unroll
+    for (int j = 0; j < N; j++) {
+      const int c = tid + B * j, r = c >> 6, p16 = c & 63;
+      *(uint4 *)&R[r][p16 * 8] = z * AP_R + r >= W && idx[j] >= 0 ? fp4_bf16x8(v[j].x, v[j].y) : v[j];
+      if (p16 == 0) ok[r] = idx[j] >= 0;
+    }
   }
   __syncthreads();
-  // PV: thread = dims 2*tid, 2*tid+1
-  float acc[AP_H][2];
+  if (w < NH / G) {
+    const int h = w * G + lane / LP, l = lane % LP;
+    float sa[G];
+    bool v[G];
 #pragma unroll
-  for (int h = 0; h < AP_H; h++) acc[h][0] = acc[h][1] = 0.f;
-  for (int r = 0; r < AP_R; r++) {
-    float2 x = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r][2 * tid]);
+    for (int g = 0; g < G; g++) sa[g] = 0.f, v[g] = ok[l + LP * g];
+#pragma unroll 4
+    for (int d = 0; d < 512; d += 8) {
+      const float4 a0 = *(const float4 *)&Q[h][d], a1 = *(const float4 *)&Q[h][d + 4];
 #pragma unroll
-    for (int h = 0; h < AP_H; h++) {
-      float p = P[h][r];
-      acc[h][0] += p * x.x;
-      acc[h][1] += p * x.y;
+      for (int g = 0; g < G; g++) {
+        const uint4 rv = *(const uint4 *)&R[l + LP * g][d];
+        const __nv_bfloat162 *r2 = (const __nv_bfloat162 *)&rv;
+        const float2 x0 = __bfloat1622float2(r2[0]), x1 = __bfloat1622float2(r2[1]), x2 = __bfloat1622float2(r2[2]), x3 = __bfloat1622float2(r2[3]);
+        sa[g] += a0.x * x0.x + a0.y * x0.y + a0.z * x1.x + a0.w * x1.y + a1.x * x2.x + a1.y * x2.y + a1.z * x3.x + a1.w * x3.y;
+      }
+    }
+    float ma, pa[G], la;
+#pragma unroll
+    for (int g = 0; g < G; g++) sa[g] = v[g] ? sa[g] * scale : -1e30f, ma = g ? fmaxf(ma, sa[g]) : sa[g];
+#pragma unroll
+    for (int o = LP / 2; o; o >>= 1) ma = fmaxf(ma, __shfl_xor_sync(0xffffffffu, ma, o));
+#pragma unroll
+    for (int g = 0; g < G; g++) pa[g] = v[g] ? expf(sa[g] - ma) : 0.f, P[h][l + LP * g] = pa[g];
+    if constexpr (G == 4) la = (pa[0] + pa[2]) + (pa[1] + pa[3]);
+    else if constexpr (G == 2) la = pa[0] + pa[1];
+    else la = pa[0];
+#pragma unroll
+    for (int o = LP / 2; o; o >>= 1) la += __shfl_xor_sync(0xffffffffu, la, o);
+    if (l == 0) Mh[h] = ma, Lh[h] = la;
+  }
+  __syncthreads();
+  if (tid < 16 * NH) {
+    const int h = (tid >> 7) * 8, d = 4 * (tid & 127);
+    float acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; i++) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+#pragma unroll 4
+    for (int r = 0; r < AP_R; r++) {
+      const uint2 u = *(const uint2 *)&R[r][d];
+      const float2 x = __bfloat1622float2(*(const __nv_bfloat162 *)&u.x), y = __bfloat1622float2(*(const __nv_bfloat162 *)&u.y);
+#pragma unroll
+      for (int i = 0; i < 8; i++) {
+        const float p = P[h + i][r];
+        acc[i][0] += p * x.x, acc[i][1] += p * x.y, acc[i][2] += p * y.x, acc[i][3] += p * y.y;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      float *ph = part + (((size_t)t * S + z) * H + h0 + h + i) * (hd + 2) + d;
+      *(float2 *)ph = make_float2(acc[i][0], acc[i][1]);
+      *(float2 *)(ph + 2) = make_float2(acc[i][2], acc[i][3]);
     }
   }
-#pragma unroll
-  for (int h = 0; h < AP_H; h++) {
-    float *ph = part + (((size_t)t * S + z) * H + h0 + h) * (hd + 2);
-    *(float2 *)(ph + 2 * tid) = make_float2(acc[h][0], acc[h][1]);
-  }
-  if (tid < AP_H) {
+  if (tid < NH) {
     float *ph = part + (((size_t)t * S + z) * H + h0 + tid) * (hd + 2);
     ph[hd] = Mh[tid];
     ph[hd + 1] = Lh[tid];
   }
 }
-
 extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
                                                                    const uint8_t *comp, const int *comp_idx, int K, float *part,
-                                                                   int H, int hd, float scale) {
-  sparse_attn_tile_impl<false>(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale, nullptr);
+                                                                   int H, int hd, float scale, const __nv_bfloat16 *rows) {
+  sparse_attn_tile_body<8, 2>(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale, rows);
 }
-
-// Pass window indices W and up name the new rows, not slots of the original ring.
-extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile_rows(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+// (several queries: more heads a block, so that the blocks fit the GPU at once)
+extern "C" __global__ void __launch_bounds__(512) sparse_attn_tile_rows(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
                                                                         const uint8_t *comp, const int *comp_idx, int K, float *part,
                                                                         int H, int hd, float scale, const __nv_bfloat16 *rows) {
-  sparse_attn_tile_impl<true>(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale, rows);
+  sparse_attn_tile_body<16, 2>(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale, rows);
 }
 
 // merge for sparse_attn_tile: grid (T, H), block 256 (thread = 2 dims)
@@ -5081,33 +5112,52 @@ extern "C" __global__ void router_publish_rows_nox(const float *logits, const fl
   }
 }
 
-// sparse_attn_merge_rf_opt (sparse_attn_merge's layout), row t at position pos0 + t. S <= 64. Grid (rows, H), block hd.
+// [IDX-1] sparse_attn_merge_rf (the same bits) with the tiles' scales and the sum of their weights computed once a head,
+// the tiles' values asked for eight at a time; row t at position pos0 + t. S <= 64. Grid (rows, H), block hd.
 extern "C" __global__ void sparse_attn_merge_rf_rows(const float *part, int S, const float *sinks, float *o, int H,
                                                      int hd, const float *freqs, int rd, int pos0, int inverse) {
   pdl_entry();
-  __shared__ float sf[64];
+  __shared__ float sf[64], sl[64];
   __shared__ float sL;
   const int t = blockIdx.x, h = blockIdx.y, e = threadIdx.x, lane = e & 31;
   const float *p0 = part + ((size_t)t * S * H + h) * (hd + 2);
   const size_t zs = (size_t)H * (hd + 2);
-  if (e < 32) {
-    float M = -1e30f;
-    if (lane == 0) {
-      for (int z = 0; z < S; z++) M = fmaxf(M, p0[z * zs + hd]);
-    }
-    M = __shfl_sync(0xffffffffu, M, 0);
-    for (int z = lane; z < S; z += 32) sf[z] = expf(p0[z * zs + hd] - M);
-    __syncwarp();
-    if (lane == 0) {
+  float v8[8];
+#pragma unroll
+  for (int z = 0; z < 8; z++) v8[z] = z < S ? p0[z * zs + e] : 0.f;
+  if (e < 64) {
+    float m = -1e30f, l = 0.f, snk = 0.f;
+    if (e < S) m = p0[e * zs + hd], l = p0[e * zs + hd + 1];
+    if (e == 0) snk = sinks[h];
+    sl[e] = l;
+    float M = fmaxf(-1e30f, m);
+    sf[e] = M;
+    asm volatile("bar.sync 1, 64;" ::: "memory");
+    M = fmaxf(M, sf[e ^ 32]);
+#pragma unroll
+    for (int o2 = 16; o2; o2 >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o2));
+    asm volatile("bar.sync 1, 64;" ::: "memory");
+    if (e < S) sf[e] = expf(m - M);
+    asm volatile("bar.sync 1, 64;" ::: "memory");
+    if (e == 0) {
       float lsum = 0.f;
-      for (int z = 0; z < S; z++) lsum += p0[z * zs + hd + 1] * sf[z];
-      lsum += expf(sinks[h] - M);
+      for (int z = 0; z < S; z++) lsum += sl[z] * sf[z];
+      lsum += expf(snk - M);
       sL = lsum;
     }
   }
   __syncthreads();
   float acc = 0.f;
-  for (int z = 0; z < S; z++) acc += p0[z * zs + e] * sf[z];
+  for (int z0 = 0; z0 < S; z0 += 8) {
+    float n8[8];
+#pragma unroll
+    for (int z = 0; z < 8; z++) n8[z] = z0 + 8 + z < S ? p0[(z0 + 8 + z) * zs + e] : 0.f;
+#pragma unroll
+    for (int z = 0; z < 8; z++)
+      if (z0 + z < S) acc += v8[z] * sf[z0 + z];
+#pragma unroll
+    for (int z = 0; z < 8; z++) v8[z] = n8[z];
+  }
   float v = bf16r(acc / sL);
   if (e >= hd - rd) {
     float s, c;
@@ -5575,61 +5625,6 @@ extern "C" __global__ void __launch_bounds__(128) indexer_score_i8_1(const signe
       score[p] = tot;
     }
   }
-}
-
-// [IDX-1] LUMA_IDX_OPT: sparse_attn_merge_rf with warp-0 shared sf[z] and sL (eliminates 511*S redundant expf()).
-extern "C" __global__ void sparse_attn_merge_rf_opt(const float *part, int S, const float *sinks, float *o, int H,
-                                                    int hd, const float *freqs, int rd, int pos0, int inverse) {
-  pdl_entry();
-  __shared__ float sf[64];
-  __shared__ float sL;
-  const int h = blockIdx.y, e = threadIdx.x, lane = e & 31;
-  const float *p0 = part + (size_t)h * (hd + 2);
-  const size_t zs = (size_t)H * (hd + 2);
-  float acc = 0.f, L = 0.f;
-  if (S <= 64) {
-    if (e < 32) {
-      float M = -1e30f;
-      if (lane == 0) {
-        for (int z = 0; z < S; z++) M = fmaxf(M, p0[z * zs + hd]);
-      }
-      M = __shfl_sync(0xffffffffu, M, 0);
-      for (int z = lane; z < S; z += 32) sf[z] = expf(p0[z * zs + hd] - M);
-      __syncwarp();
-      if (lane == 0) {
-        float lsum = 0.f;
-        for (int z = 0; z < S; z++) lsum += p0[z * zs + hd + 1] * sf[z];
-        lsum += expf(sinks[h] - M);
-        sL = lsum;
-      }
-    }
-    __syncthreads();
-    L = sL;
-    for (int z = 0; z < S; z++) acc += p0[z * zs + e] * sf[z];
-  } else {
-    float M = -1e30f;
-    for (int z = 0; z < S; z++) M = fmaxf(M, p0[z * zs + hd]);
-    for (int z = 0; z < S; z++) {
-      const float *pz = p0 + z * zs;
-      float f = expf(pz[hd] - M);
-      L += pz[hd + 1] * f;
-      acc += pz[e] * f;
-    }
-    L += expf(sinks[h] - M);
-  }
-  float v = bf16r(acc / L);
-  if (e >= hd - rd) {
-    float ang = (float)pos0 * freqs[(e - (hd - rd)) / 2];
-    float s, c;
-    sincosf(ang, &s, &c);
-    if (inverse) s = -s;
-    float u = __shfl_xor_sync(0xffffffffu, v, 1);
-    float a = (lane & 1) ? u : v, bb = (lane & 1) ? v : u;
-    v = (lane & 1) ? a * s + bb * c : a * c - bb * s;
-  }
-  float amax = fmaxf(warp_max(fabsf(v)), 1e-4f);
-  float s8 = pow2_ceil(amax / 448.f);
-  o[(size_t)h * hd + e] = e4m3_round(fminf(fmaxf(v / s8, -448.f), 448.f)) * s8;
 }
 
 // [B1-waits] LUMA_IDX_FUSE: fuse rope(inverse=0) + fake_fp4(32, 0) + mxfp4_codes_f32 for decode idx_queries.

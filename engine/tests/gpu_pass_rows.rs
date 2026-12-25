@@ -170,10 +170,11 @@ fn staged_window_matches_contiguous() {
     for t in 2..=T {
         let idx: Vec<_> = (0..t).flat_map(|j| (j + 1..w + j + 1).map(|p| if p < w { (p + w - 1) % w } else { p })).map(|i| i as i32).collect();
         let wi = g.upload(&idx).unwrap();
-        for (win, out, split) in [(&full, &a, false), (&old, &b, true)] {
-            let args = [Arg::P(q.ptr), Arg::P(win.ptr), Arg::P(wi.ptr), Arg::I(w as i32), Arg::P(0), Arg::P(0), Arg::I(0), Arg::P(out.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(1.0 / (hd as f32).sqrt()), Arg::P(new.ptr)];
-            let (kn, n) = if split { ("sparse_attn_tile_rows", 12) } else { ("sparse_attn_tile", 11) };
-            g.launch(g.kernel(kn).unwrap(), (t as u32, (nh / 8) as u32, (w / 32) as u32), 256, 0, &args[..n]).unwrap();
+        let kn = g.kernel("sparse_attn_tile_rows").unwrap();
+        g.set_smem(kn, 96 * 1024).unwrap();
+        for (win, out, new) in [(&full, &a, 0), (&old, &b, new.ptr)] {
+            let args = [Arg::P(q.ptr), Arg::P(win.ptr), Arg::P(wi.ptr), Arg::I(w as i32), Arg::P(0), Arg::P(0), Arg::I(0), Arg::P(out.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(1.0 / (hd as f32).sqrt()), Arg::P(new)];
+            g.launch(kn, (t as u32, (nh / 16) as u32, (w / 32) as u32), 512, 33280 + 2048 * 16, &args).unwrap();
         }
         assert_eq!(diff(&g, &a, &b, t * part / T), 0, "window T={t}");
     }
@@ -242,7 +243,7 @@ fn kv_merge_route_match_decode() {
             g.launch(k(name), (rows, nh as u32, 1), hd as u32, 0, &[Arg::P(part), Arg::I(s as i32), Arg::P(sinks.ptr), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(freqs.ptr), Arg::I(rd as i32), Arg::I(p as i32), Arg::I(1)]).unwrap()
         };
         merge("sparse_attn_merge_rf_rows", T as u32, part.ptr, pos, o1.ptr);
-        (0..T).for_each(|t| merge("sparse_attn_merge_rf_opt", 1, part.ptr + (t * s * nh * (hd + 2) * 4) as u64, pos + t, o2.ptr + (t * nh * hd * 4) as u64));
+        (0..T).for_each(|t| merge("sparse_attn_merge_rf", 1, part.ptr + (t * s * nh * (hd + 2) * 4) as u64, pos + t, o2.ptr + (t * nh * hd * 4) as u64));
         assert_eq!(diff(&g, &o1, &o2, T * nh * hd), 0, "attention merge, round {round}, {s} tiles");
         // the route: picks at 256, weights at 512, row count (a word, one-token calls write theirs), sequence number at 0
         let (logits, bias) = (g.upload(&r.vec(T * e, 8.0)).unwrap(), g.upload(&r.vec(e, 0.2)).unwrap());

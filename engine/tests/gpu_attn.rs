@@ -281,12 +281,12 @@ fn sparse_attn_tc_bench() {
     }
 }
 
-/// sparse_attn_tile + sparse_attn_merge (split-K, T <= 8) against the f64 reference; T=1 timing next to sparse_attn
+/// sparse_attn_tile(_rows) + sparse_attn_merge (split-K, T <= 8) against the f64 reference; T=1 timing next to sparse_attn
 #[test]
 fn sparse_attn_tile_matches() {
     let g = Gpu::new(0).unwrap();
     let mut r = Rng(0x51ab1e);
-    let (tile_k, merge_k, old) = (g.kernel("sparse_attn_tile").unwrap(), g.kernel("sparse_attn_merge").unwrap(), g.kernel("sparse_attn").unwrap());
+    let (merge_k, old) = (g.kernel("sparse_attn_merge").unwrap(), g.kernel("sparse_attn").unwrap());
     let scale = 1.0 / (HD as f32).sqrt();
     for (t, w, k, qs) in [(1usize, 128usize, 512usize, 2.0f32), (6, 128, 512, 2.0), (4, 128, 0, 2.0), (5, 128, 512, 8.0), (3, 100, 37, 4.0)] {
         let c = random_case(&g, &mut r, t, w, k, qs);
@@ -301,8 +301,11 @@ fn sparse_attn_tile_matches() {
         let o = g.alloc(c.t * H * HD * 4).unwrap();
         let nz = (w + k).div_ceil(32);
         let part = g.alloc(t * nz * H * (HD + 2) * 4).unwrap();
+        let (tile_k, heads) = if t == 1 { ("sparse_attn_tile", 8) } else { ("sparse_attn_tile_rows", 16) };
+        let tile_k = g.kernel(tile_k).unwrap();
+        g.set_smem(tile_k, 96 * 1024).unwrap();
         let mut tile = || {
-            g.launch(tile_k, (t as u32, (H / 8) as u32, nz as u32), 256, 0, &[Arg::P(q.ptr), Arg::P(win.ptr), Arg::P(wi.ptr), Arg::I(w as i32), Arg::P(cp), Arg::P(ci.ptr), Arg::I(k as i32), Arg::P(part.ptr), Arg::I(H as i32), Arg::I(HD as i32), Arg::F(scale)]).unwrap();
+            g.launch(tile_k, (t as u32, (H / heads) as u32, nz as u32), 32 * heads as u32, (33280 + 2048 * heads) as u32, &[Arg::P(q.ptr), Arg::P(win.ptr), Arg::P(wi.ptr), Arg::I(w as i32), Arg::P(cp), Arg::P(ci.ptr), Arg::I(k as i32), Arg::P(part.ptr), Arg::I(H as i32), Arg::I(HD as i32), Arg::F(scale), Arg::P(0)]).unwrap();
             g.launch(merge_k, (t as u32, H as u32, 1), 256, 0, &[Arg::P(part.ptr), Arg::I(nz as i32), Arg::P(sk.ptr), Arg::P(o.ptr), Arg::I(H as i32), Arg::I(HD as i32)]).unwrap();
         };
         tile();
