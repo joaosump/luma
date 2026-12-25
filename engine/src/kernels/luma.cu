@@ -6287,10 +6287,16 @@ luma_topk128_stage2(const float *__restrict__ part_vals, const int *__restrict__
 // LUMA_GPU_SAMPLE: GPU-side full categorical sampling (top_k == 0, top_p >= 1.0, T > 0) and
 // full-vocab exp-sum helper for GPU top-128 nucleus sampling (top_k == 0, top_p < 1.0, T > 0).
 // Both avoid the 517 KiB D2H logits copy and 129K-element host exp() pass on every decode step.
+// luma_sample_full_stage1..4 sample gridDim.y rows of logits at once: row r's at logits + r * vocab, what the stages hand
+// on at part_* + r * SF_BLKS and out_* + r.
+#define SF_BLKS 256   // most blocks of a row's vocabulary
+#define SF_CHUNK 2048 // most ids of such a block
 extern "C" __global__ void __launch_bounds__(256)
 luma_sample_full_stage1(const float *__restrict__ logits, int vocab, float *__restrict__ part_max,
                         int *__restrict__ part_argmax, int *__restrict__ part_nf) {
   pdl_entry();
+  const size_t row = blockIdx.y;
+  logits += row * vocab, part_max += row * SF_BLKS, part_argmax += row * SF_BLKS, part_nf += row * SF_BLKS;
   __shared__ float sm[256];
   __shared__ int si[256];
   const int tid = threadIdx.x;
@@ -6340,6 +6346,9 @@ luma_sample_full_stage2(const float *__restrict__ logits, int vocab,
                         float *__restrict__ out_mx, int *__restrict__ out_argmax,
                         int *__restrict__ out_nf) {
   pdl_entry();
+  const size_t row = blockIdx.y;
+  logits += row * vocab, part_max += row * SF_BLKS, part_argmax += row * SF_BLKS, part_nf += row * SF_BLKS;
+  part_sum += row * SF_BLKS, part_last += row * SF_BLKS, out_mx += row, out_argmax += row, out_nf += row;
   __shared__ float sm[256];
   __shared__ int si[256];
   __shared__ double ssum[256];
@@ -6415,29 +6424,17 @@ luma_sample_full_stage2(const float *__restrict__ logits, int vocab,
   }
 }
 
-extern "C" __global__ void __launch_bounds__(256)
-luma_sample_full_stage3(const float *__restrict__ logits, int vocab,
-                        const double *__restrict__ part_sum, const int *__restrict__ part_last,
-                        const float *__restrict__ out_mx, const int *__restrict__ out_argmax,
-                        const int *__restrict__ out_nf, int nblocks, double inv_t, double u,
-                        int *__restrict__ out_res) {
-  pdl_entry();
+// The draw, one operation after the other: u of the sum of the blocks' sums less block after block, then less one id's weight
+// after the other in the block where that turns negative: the id where it does.
+__device__ __forceinline__ void sf_serial(const float *__restrict__ logits, int vocab, const double *part_sum, const int *part_last,
+                                          float mx, const int *out_argmax, int any_nf, int nblocks, double inv_t,
+                                          double u, int *__restrict__ out_res) {
   __shared__ double sw[2048];
   __shared__ int s_target_blk;
   __shared__ int s_last_blk;
   __shared__ double s_rem;
   __shared__ int s_found;
   const int tid = threadIdx.x;
-  const float mx = out_mx[0];
-  const int any_nf = out_nf[0];
-  if (!isfinite(mx)) {
-    if (tid == 0) {
-      out_res[0] = out_argmax[0];
-      out_res[1] = any_nf;
-    }
-    return;
-  }
-
   if (tid == 0) {
     double total_sum = 0.0;
     int last_blk = -1;
@@ -6509,6 +6506,107 @@ luma_sample_full_stage3(const float *__restrict__ logits, int vocab,
   }
 }
 
+// inclusive prefix sums of v over the block's 256 threads
+__device__ __forceinline__ double sf_scan(double v, double *sh) {
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  double x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const double y = __shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += y;
+  }
+  if (lane == 31) sh[w] = x;
+  __syncthreads();
+  double before = 0.0;
+#pragma unroll
+  for (int i = 0; i < 8; i++)
+    if (i < w) before += sh[i];
+  __syncthreads();
+  return before + x;
+}
+
+// What stage 3 hands to stage 4: the block the draw falls in (-1: ask sf_serial), what is left of it there, and the margin.
+struct SfPick {
+  double rem, eps;
+  int blk, pad;
+};
+
+// sf_serial's draw in parallel, in two launches: the block by prefix sums and that block's weights (grid (ceil(chunk / 256),
+// rows)), then the id by prefix sums over them. The sums are rounded in another order, so a draw within `eps` of a boundary is
+// left to sf_serial: its at most SF_BLKS + SF_CHUNK sequential operations are off by under 1e-12 of the total, `eps` is four
+// times that. The ids are sf_serial's.
+extern "C" __global__ void __launch_bounds__(256)
+luma_sample_full_stage3(const float *__restrict__ logits, int vocab, const double *part_sum, const float *out_mx, int nblocks,
+                        double inv_t, double u0, double u1, double u2, double u3, double *__restrict__ wts, SfPick *__restrict__ pick) {
+  pdl_entry();
+  __shared__ double sh[8], rem;
+  const int tid = threadIdx.x, row = blockIdx.y;
+  const double u = row == 0 ? u0 : row == 1 ? u1 : row == 2 ? u2 : u3;
+  logits += (size_t)row * vocab, part_sum += (size_t)row * SF_BLKS, wts += (size_t)row * SF_CHUNK;
+  const float mx = out_mx[row];
+  const double ps = tid < nblocks ? part_sum[tid] : 0.0;
+  if (!isfinite(mx)) return;
+  const double p = sf_scan(ps, sh);
+  if (tid == 255) rem = p;
+  __syncthreads();
+  const double total = rem, eps = 4e-12 * total, r = u * total;
+  __syncthreads();
+  const bool near = __syncthreads_or(!(fabs(r - p) > eps));
+  const int blk = __syncthreads_count(p <= r);
+  const bool ok = !near && blk < nblocks;
+  if (ok && tid == blk) rem = r - (p - ps);
+  __syncthreads();
+  if (blockIdx.x == 0 && tid == 0) pick[row].rem = rem, pick[row].eps = eps, pick[row].blk = ok ? blk : -1;
+  if (!ok) return;
+  const int chunk = (vocab + nblocks - 1) / nblocks, j = blockIdx.x * 256 + tid, id = blk * chunk + j;
+  double w = 0.0;
+  if (j < chunk && id < vocab) {
+    const float raw = logits[id];
+    w = isnan(raw) ? 0.0 : exp((double)(raw - mx) * inv_t);
+  }
+  wts[j] = w;
+}
+extern "C" __global__ void __launch_bounds__(256)
+luma_sample_full_stage4(const float *__restrict__ logits, int vocab, const double *part_sum, const int *part_last,
+                        const float *out_mx, const int *out_argmax, const int *out_nf, int nblocks, double inv_t, double u0, double u1,
+                        double u2, double u3, const double *wts, const SfPick *pick, int *__restrict__ out_res) {
+  pdl_entry();
+  __shared__ double sh[8];
+  constexpr int E = SF_CHUNK / 256;
+  const int tid = threadIdx.x, row = blockIdx.x;
+  logits += (size_t)row * vocab, part_sum += (size_t)row * SF_BLKS, part_last += (size_t)row * SF_BLKS, wts += (size_t)row * SF_CHUNK;
+  out_argmax += row, out_res += 2 * row;
+  const float mx = out_mx[row];
+  const int any_nf = out_nf[row], blk = pick[row].blk;
+  const double rem = pick[row].rem, eps = pick[row].eps;
+  const int chunk = (vocab + nblocks - 1) / nblocks, n = (chunk + 255) / 256 * 256;
+  double w[E];
+#pragma unroll
+  for (int i = 0; i < E; i++) w[i] = tid * E + i < n ? wts[tid * E + i] : 0.0;
+  if (!isfinite(mx)) {
+    if (tid == 0) out_res[0] = out_argmax[0], out_res[1] = any_nf;
+    return;
+  }
+  if (blk >= 0) {
+#pragma unroll
+    for (int i = 1; i < E; i++) w[i] += w[i - 1];
+    const double before = sf_scan(w[E - 1], sh) - w[E - 1];
+    bool near = false;
+    int under = 0;  // this thread's ids the draw is behind
+#pragma unroll
+    for (int i = 0; i < E; i++) {
+      const double d = rem - (before + w[i]);
+      near |= !(fabs(d) > eps), under += d > 0.0;
+    }
+    const bool mine = !near && under < E && (tid == 0 || rem - before > eps);
+    if (!__syncthreads_or(near) && __syncthreads_count(mine) == 1) {
+      if (mine) out_res[0] = blk * chunk + tid * E + under, out_res[1] = any_nf;
+      return;
+    }
+  }
+  sf_serial(logits, vocab, part_sum, part_last, mx, out_argmax, any_nf, nblocks, inv_t, row == 0 ? u0 : row == 1 ? u1 : row == 2 ? u2 : u3, out_res);
+}
+
 extern "C" __global__ void __launch_bounds__(256)
 luma_sum_exp_stage1(const float *__restrict__ logits, int vocab, const float *__restrict__ mx_ptr,
                     double inv_t, double *__restrict__ part_sum) {
@@ -6541,9 +6639,12 @@ luma_sum_exp_stage1(const float *__restrict__ logits, int vocab, const float *__
 extern "C" __global__ void __launch_bounds__(256)
 luma_sum_exp_stage2(const double *__restrict__ part_sum, int nblocks, double *__restrict__ out_sum) {
   pdl_entry();
+  __shared__ double ps[256];
+  for (int b = threadIdx.x; b < nblocks && b < 256; b += 256) ps[b] = part_sum[b];
+  __syncthreads();
   if (threadIdx.x == 0) {
     double s = 0.0;
-    for (int b = 0; b < nblocks; b++) s += part_sum[b];
+    for (int b = 0; b < nblocks; b++) s += ps[b];
     out_sum[0] = s;
   }
 }

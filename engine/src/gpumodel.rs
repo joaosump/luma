@@ -1046,7 +1046,7 @@ pub const KERNELS: &[&str] = &[
     // [DS-D33 / Strata #6779] LUMA_GPU_TOPK: GPU top-128 logits extraction + non-finite flag
     "luma_topk128_stage1", "luma_topk128_stage2",
     // LUMA_GPU_SAMPLE: GPU full categorical sampling + full-vocab exp-sum for top-p nucleus sampling
-    "luma_sample_full_stage1", "luma_sample_full_stage2", "luma_sample_full_stage3",
+    "luma_sample_full_stage1", "luma_sample_full_stage2", "luma_sample_full_stage3", "luma_sample_full_stage4",
     "luma_sum_exp_stage1", "luma_sum_exp_stage2",
 ];
 
@@ -4237,7 +4237,7 @@ impl<'m> GpuModel<'m> {
         r
     }
 
-    /// One decode step performing full-vocabulary categorical sampling on GPU (`luma_sample_full_stage1/2/3`),
+    /// One decode step performing full-vocabulary categorical sampling on GPU (`sample_rows`),
     /// downloading only 8 bytes (`[picked_tok, non_finite]`) instead of the full 517 KiB logits.
     pub fn step_sample_full(&mut self, token: u32, inv_t: f64, u: f64) -> Result<(u32, bool)> {
         let t_step = std::time::Instant::now();
@@ -4821,7 +4821,7 @@ impl<'m> GpuModel<'m> {
                 let (ptr, words) = self.post_topk(self.logits.ptr, inv_t)?;
                 self.g.dtoh(&mut self.topk_host.as_mut_slice::<u32>()[..words], ptr)?;
             }
-            StepPost::SampleFull { inv_t, u } => self.post_sample_full(self.logits.ptr, inv_t, u, 0)?,
+            StepPost::SampleFull { inv_t, u } => self.post_sample_full(self.logits.ptr, inv_t, &[u])?,
         }
         let c = &self.m.cfg;
         // the counters last: a step_end that fails leaves them for step_failed
@@ -4848,41 +4848,38 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
-    /// LUMA_GPU_SAMPLE: full-vocab categorical sampling of the logits row at `logits`, `[tok, nf]` (8 B D2H) into pair
-    /// `slot` of topk_host. In idle `self.tmp` (1 MiB):
-    /// part_sum [256] f64 | part_max [256] f32 | part_argmax [256] i32 | part_nf [256] i32 |
-    /// part_last [256] i32 | out_mx [1] f32 | out_argmax [1] i32 | out_nf [1] i32 | pad 4 B | out_res [2] i32
-    fn post_sample_full(&mut self, logits: u64, inv_t: f64, u: f64, slot: usize) -> Result<()> {
-        const MAX_BLKS: usize = 256;
-        let vocab = self.m.cfg.vocab;
-        let nblocks = vocab.div_ceil(2048).clamp(1, MAX_BLKS) as u32;
-        let part_sum = self.tmp.ptr;
-        let part_max = part_sum + (MAX_BLKS * 8) as u64;
-        let part_argmax = part_max + (MAX_BLKS * 4) as u64;
-        let part_nf = part_argmax + (MAX_BLKS * 4) as u64;
-        let part_last = part_nf + (MAX_BLKS * 4) as u64;
-        let out_mx = part_last + (MAX_BLKS * 4) as u64;
-        let out_argmax = out_mx + 4;
-        let out_nf = out_argmax + 4;
-        let out_res = out_nf + 8;
-        let (l, v, n) = (Arg::P(logits), Arg::I(vocab as i32), Arg::I(nblocks as i32));
-        self.g.launch(self.k["luma_sample_full_stage1"], (nblocks, 1, 1), 256, 0, &[l, v, Arg::P(part_max), Arg::P(part_argmax), Arg::P(part_nf)])?;
-        self.g.launch(
-            self.k["luma_sample_full_stage2"],
-            (nblocks, 1, 1),
-            256,
-            0,
-            &[l, v, Arg::P(part_max), Arg::P(part_argmax), Arg::P(part_nf), n, Arg::D(inv_t), Arg::P(part_sum), Arg::P(part_last), Arg::P(out_mx), Arg::P(out_argmax), Arg::P(out_nf)],
-        )?;
-        self.g.launch(
-            self.k["luma_sample_full_stage3"],
-            (1, 1, 1),
-            256,
-            0,
-            &[l, v, Arg::P(part_sum), Arg::P(part_last), Arg::P(out_mx), Arg::P(out_argmax), Arg::P(out_nf), n, Arg::D(inv_t), Arg::D(u), Arg::P(out_res)],
-        )?;
-        self.g.dtoh(&mut self.topk_host.as_mut_slice::<i32>()[2 * slot..2 * slot + 2], out_res)
+    /// LUMA_GPU_SAMPLE: full-vocab categorical sampling of the `us.len()` rows at `logits`, each row's `[tok, nf]` (8 B D2H)
+    /// into its pair of topk_host; scratch: the idle `self.tmp` (1 MiB)
+    fn post_sample_full(&mut self, logits: u64, inv_t: f64, us: &[f64]) -> Result<()> {
+        let res = sample_rows(&self.g, |n| self.k[n], logits, self.m.cfg.vocab, inv_t, us, self.tmp.ptr)?;
+        self.g.dtoh(&mut self.topk_host.as_mut_slice::<i32>()[..2 * us.len()], res)
     }
+}
+
+/// `sample_rows`' scratch: per row the vocabulary's blocks [256] (sums f64, then maxima, their ids, non-finite marks and last ids
+/// with a weight), one block's weights [2048] f64; then per row maximum, its id, non-finite mark, the draw's block (24 bytes), result
+const SF: (usize, usize, usize) = (256, 2048, pass::PASS_T);
+
+/// Draws a token from each of `us.len()` (<= PASS_T) rows of logits [vocab] at once, the weights exp(logit * inv_t), row r with
+/// us[r] in [0, 1): the device address of [rows][token, any logit not finite] i32
+fn sample_rows(g: &Gpu, k: impl Fn(&'static str) -> Kernel, logits: u64, vocab: usize, inv_t: f64, us: &[f64], scratch: u64) -> Result<u64> {
+    let (blks, chunk, t) = SF;
+    let (rows, n) = (us.len() as u32, vocab.div_ceil(chunk).max(1));
+    anyhow::ensure!((1..=t).contains(&us.len()) && n <= blks, "sampling {} rows of {vocab} logits", us.len());
+    let (l, v, nb) = (Arg::P(logits), Arg::I(vocab as i32), Arg::I(n as i32));
+    let sum = scratch;
+    let max = sum + (t * blks * 8) as u64;
+    let [id, nf, last, wts] = [1, 2, 3, 4].map(|i| Arg::P(max + (i * t * blks * 4) as u64));
+    let out = max + (4 * t * blks * 4 + t * chunk * 8) as u64;
+    let [mx, mid, mnf, pick] = [0, 1, 2, 4].map(|i| Arg::P(out + (i * t * 4) as u64));
+    let res = out + (4 * t * 4 + t * 24) as u64;
+    let u = |r: usize| Arg::D(us.get(r).copied().unwrap_or(0.0));
+    let (sum, max) = (Arg::P(sum), Arg::P(max));
+    g.launch(k("luma_sample_full_stage1"), (n as u32, rows, 1), 256, 0, &[l, v, max, id, nf])?;
+    g.launch(k("luma_sample_full_stage2"), (n as u32, rows, 1), 256, 0, &[l, v, max, id, nf, nb, Arg::D(inv_t), sum, last, mx, mid, mnf])?;
+    g.launch(k("luma_sample_full_stage3"), (vocab.div_ceil(n).div_ceil(256) as u32, rows, 1), 256, 0, &[l, v, sum, mx, nb, Arg::D(inv_t), u(0), u(1), u(2), u(3), wts, pick])?;
+    g.launch(k("luma_sample_full_stage4"), (rows, 1, 1), 256, 0, &[l, v, sum, last, mx, mid, mnf, nb, Arg::D(inv_t), u(0), u(1), u(2), u(3), wts, pick, Arg::P(res)])?;
+    Ok(res)
 }
 
 /// any NaN or infinity, checked in 1024-value chunks whose OR-reduction the compiler vectorizes (`any`
@@ -5710,9 +5707,6 @@ mod tests {
             // No CUDA device or stub fatbin (e.g. laptop check); hardware test runs on GPU hosts.
             return;
         };
-        let k_s1 = g.kernel("luma_sample_full_stage1").unwrap();
-        let k_s2 = g.kernel("luma_sample_full_stage2").unwrap();
-        let k_s3 = g.kernel("luma_sample_full_stage3").unwrap();
         let k_tk1 = g.kernel("luma_topk128_stage1").unwrap();
         let k_tk2 = g.kernel("luma_topk128_stage2").unwrap();
         let k_sum1 = g.kernel("luma_sum_exp_stage1").unwrap();
@@ -5721,62 +5715,8 @@ mod tests {
         let scratch = g.alloc_zeroed(1 << 20).unwrap();
 
         let run_sample_full = |logits: &[f32], inv_t: f64, u: f64| -> (u32, bool) {
-            let vocab = logits.len();
             let d_logits = g.upload(logits).unwrap();
-            const MAX_BLKS: usize = 256;
-            let nblocks = vocab.div_ceil(2048).clamp(1, MAX_BLKS) as u32;
-            let part_sum = scratch.ptr;
-            let part_max = part_sum + (MAX_BLKS * 8) as u64;
-            let part_argmax = part_max + (MAX_BLKS * 4) as u64;
-            let part_nf = part_argmax + (MAX_BLKS * 4) as u64;
-            let part_last = part_nf + (MAX_BLKS * 4) as u64;
-            let out_mx = part_last + (MAX_BLKS * 4) as u64;
-            let out_argmax = out_mx + 4;
-            let out_nf = out_argmax + 4;
-            let out_res = out_nf + 8;
-            g.launch(k_s1, (nblocks, 1, 1), 256, 0, &[Arg::P(d_logits.ptr), Arg::I(vocab as i32), Arg::P(part_max), Arg::P(part_argmax), Arg::P(part_nf)])
-                .unwrap();
-            g.launch(
-                k_s2,
-                (nblocks, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(d_logits.ptr),
-                    Arg::I(vocab as i32),
-                    Arg::P(part_max),
-                    Arg::P(part_argmax),
-                    Arg::P(part_nf),
-                    Arg::I(nblocks as i32),
-                    Arg::D(inv_t),
-                    Arg::P(part_sum),
-                    Arg::P(part_last),
-                    Arg::P(out_mx),
-                    Arg::P(out_argmax),
-                    Arg::P(out_nf),
-                ],
-            )
-            .unwrap();
-            g.launch(
-                k_s3,
-                (1, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(d_logits.ptr),
-                    Arg::I(vocab as i32),
-                    Arg::P(part_sum),
-                    Arg::P(part_last),
-                    Arg::P(out_mx),
-                    Arg::P(out_argmax),
-                    Arg::P(out_nf),
-                    Arg::I(nblocks as i32),
-                    Arg::D(inv_t),
-                    Arg::D(u),
-                    Arg::P(out_res),
-                ],
-            )
-            .unwrap();
+            let out_res = sample_rows(&g, |n| g.kernel(n).unwrap(), d_logits.ptr, logits.len(), inv_t, &[u], scratch.ptr).unwrap();
             let res: Vec<i32> = g.download(out_res, 2).unwrap();
             (res[0] as u32, res[1] != 0)
         };
@@ -5931,5 +5871,39 @@ mod tests {
         let (tok_hi, nf_hi) = run_sample_full(&base, 1.0, 1.0 - 1e-16);
         assert!(!nf_hi);
         assert!((tok_hi as usize) < VOCAB);
+
+        // 3. Four rows at once: the draw by prefix sums against the one that goes id after id, which stage 4 takes when stage 3 names
+        // no block; draws on the blocks' and ids' boundaries and flat, peaked and mostly weightless rows included
+        let mut r = Rng::new(77);
+        let (blks, chunk, t) = SF;
+        let n = VOCAB.div_ceil(chunk);
+        for round in 0..150 {
+            let scale = [4.0f32, 0.0, 30.0, 1.0, 0.01][round % 5];
+            let l: Vec<f32> = (0..t * VOCAB).map(|i| if round % 7 == 3 && i % 50 != 0 { f32::NEG_INFINITY } else { (r.next_f64() as f32).ln() * -scale }).collect();
+            let d = g.upload(&l).unwrap();
+            let us: Vec<f64> = (0..t).map(|i| match round % 6 { 4 => (i * 16 + round / 6) as f64 / 64.0, 5 => (i * 1000 + round) as f64 / VOCAB as f64, _ => r.next_f64() }).collect();
+            let inv_t = [1.0, 1.0 / 0.7, 2.5][round % 3];
+            let res = sample_rows(&g, |n| g.kernel(n).unwrap(), d.ptr, VOCAB, inv_t, &us, scratch.ptr).unwrap();
+            let got: Vec<i32> = g.download(res, 2 * t).unwrap();
+            let pick = res - (t * 24) as u64;
+            for row in 0..t {
+                g.htod_sync(pick + (row * 24 + 16) as u64, &[-1i32]).unwrap();
+            }
+            let max = scratch.ptr + (t * blks * 8) as u64;
+            let at = |i: usize| Arg::P(max + (i * t * blks * 4) as u64);
+            let out = |i: usize| Arg::P(pick - ((4 - i) * t * 4) as u64);
+            let u = |r: usize| Arg::D(us[r]);
+            g.launch(g.kernel("luma_sample_full_stage4").unwrap(), (t as u32, 1, 1), 256, 0, &[Arg::P(d.ptr), Arg::I(VOCAB as i32), Arg::P(scratch.ptr), at(3), out(0), out(1), out(2), Arg::I(n as i32), Arg::D(inv_t), u(0), u(1), u(2), u(3), at(4), Arg::P(pick), Arg::P(res)]).unwrap();
+            assert_eq!(got, g.download::<i32>(res, 2 * t).unwrap(), "round {round}, draws {us:?}");
+        }
+        let d = g.upload(&(0..t * VOCAB).map(|_| (r.next_f64() as f32).ln() * -2.0).collect::<Vec<f32>>()).unwrap();
+        for rows in [1, t] {
+            let t0 = std::time::Instant::now();
+            for i in 0..500 {
+                sample_rows(&g, |n| g.kernel(n).unwrap(), d.ptr, VOCAB, 1.0, &[i as f64 / 500.0; 4][..rows], scratch.ptr).unwrap();
+                g.sync().unwrap();
+            }
+            println!("{rows} rows drawn: {:.1} us", t0.elapsed().as_secs_f64() * 2e3);
+        }
     }
 }

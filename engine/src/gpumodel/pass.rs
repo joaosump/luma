@@ -405,9 +405,7 @@ impl GpuModel<'_> {
         match post {
             RowPost::Logits => self.g.dtoh(p.host::<f32>(p.host.bytes / 4 - PASS_T * v, t * v), p.logits.ptr)?,
             RowPost::Sample { inv_t } => {
-                for (j, &u) in us[..t].iter().enumerate() {
-                    self.post_sample_full(p.logits.ptr + (j * v * 4) as u64, inv_t, u, j)?;
-                }
+                self.post_sample_full(p.logits.ptr, inv_t, &us[..t])?;
             }
             RowPost::TopK { inv_t } => {
                 for j in 0..t {
