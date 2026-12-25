@@ -497,9 +497,9 @@ extern "C" __global__ void __launch_bounds__(256) ds_down(const unsigned *eq, co
   }
 }
 
-// the best of the draft vocabulary after its token *prev: logits + mh x the token's embedding me (rank 256). A block's 64 ids:
-// their best, the sum of exp(value - best), its id. Grid ceil(V / 64), block 256
-extern "C" __global__ void ds_pick_blocks(const float *logits, const __nv_bfloat16 *mh, const __nv_bfloat16 *me, const int *prev, float *part, int V) {
+// the best of the draft vocabulary after its token *prev: logits + mh x the token's embedding me (rank 256), kept in `val`. A block's
+// 64 ids: their best, the sum of exp(value - best), its id. Grid ceil(V / 64), block 256
+extern "C" __global__ void ds_pick_blocks(const float *logits, const __nv_bfloat16 *mh, const __nv_bfloat16 *me, const int *prev, float *part, int V, float *val) {
   pdl_entry();
   __shared__ float sm[8], ss[8];
   __shared__ int sa[8];
@@ -529,6 +529,11 @@ extern "C" __global__ void ds_pick_blocks(const float *logits, const __nv_bfloat
 #pragma unroll
     for (int i = 16; i; i >>= 1) v[n] += __shfl_xor_sync(0xffffffffu, v[n], i);
     if (v[n] > m) m = v[n], a = b0 + n;
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int n = 0; n < 8; n++)
+      if (b0 + n < V) val[b0 + n] = v[n];
   }
   if (lane == 0) sm[warp] = m, sa[warp] = a;
   __syncthreads();
@@ -581,6 +586,29 @@ extern "C" __global__ void ds_pick(const float *part, const int *ids, int n, int
   *next = id;
   host[0] = ids[id];
   ((float *)host)[1] = 1.f / s;
+}
+// how the draft vocabulary's values `val` lie around the token *at picked from them, in shares of its probability: a block's part of the
+// probability of the tokens with lower ids, and of the sum of squared probabilities, to out[2 block]. Grid 8, block 1024
+extern "C" __global__ void ds_below(const float *val, const int *ids, const int *at, int V, float *out) {
+  pdl_entry();
+  __shared__ float sl[32], sq[32];
+  const int lane = threadIdx.x & 31, tok = ids[*at];
+  const float m = val[*at];
+  float l = 0.f, q = 0.f;
+#pragma unroll 8
+  for (int i = blockIdx.x * 1024 + threadIdx.x; i < V; i += 8 * 1024) {
+    const float e = expf(val[i] - m);
+    l += ids[i] < tok ? e : 0.f, q += e * e;
+  }
+#pragma unroll
+  for (int i = 16; i; i >>= 1) l += __shfl_xor_sync(0xffffffffu, l, i), q += __shfl_xor_sync(0xffffffffu, q, i);
+  if (lane == 0) sl[threadIdx.x >> 5] = l, sq[threadIdx.x >> 5] = q;
+  __syncthreads();
+  if (threadIdx.x >= 32) return;
+  l = sl[lane], q = sq[lane];
+#pragma unroll
+  for (int i = 16; i; i >>= 1) l += __shfl_xor_sync(0xffffffffu, l, i), q += __shfl_xor_sync(0xffffffffu, q, i);
+  if (lane == 0) out[2 * blockIdx.x] = l, out[2 * blockIdx.x + 1] = q;
 }
 
 // y [T][ldy] = the mean of the four streams of h [T][4][d], as bf16. Grid (ceil(d / 256), T), block 256

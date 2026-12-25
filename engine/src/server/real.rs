@@ -31,7 +31,7 @@ use super::engine::{Engine, Finish, GenParams, GenStats};
 use super::metrics::{CacheEntry, CacheView, DiskCacheView, EngineView, ExpertHomes, Metrics, WorkerCounters, WorkerDetail};
 use super::prefix::{self, Grid, Point, Resume, View};
 use super::sample::Picker;
-use crate::gpumodel::{GpuModel, Mark, PASS_T, Parked, Placement, RowPost, Snapshot, VisionWeights};
+use crate::gpumodel::{GpuModel, Mark, PASS_T, Parked, Placement, RowPost, Snapshot, VisionWeights, dspark};
 use crate::model::Model;
 // the generate callback (engine.rs) and the disk tier
 use super::engine::Emit;
@@ -1040,7 +1040,10 @@ impl Engine for Real {
                         match self.gm.guess(prev) {
                             Ok(Some(g)) => {
                                 asked += 1;
-                                d.guessed(most, &g.map(|g| (g.tok, g.p)), t_it.elapsed().as_secs_f32() * 1e3);
+                                // the request's next draws are known: they tell more than the draft model's probabilities alone
+                                let u = (use_sample_full && inv_t == 1.0).then(|| pick.coming_draws::<{ dspark::GUESSES }>());
+                                let g: [_; dspark::GUESSES] = std::array::from_fn(|j| (g[j].tok, u.map_or(g[j].p, |u| g[j].drawn(j, u[j]))));
+                                d.guessed(most, &g, t_it.elapsed().as_secs_f32() * 1e3);
                                 t_it = Instant::now();
                             }
                             Ok(None) => {}

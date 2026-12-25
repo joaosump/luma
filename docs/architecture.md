@@ -236,6 +236,10 @@ conversation.
   computes. It can therefore be cut down freely: a pack keeps the experts and the tokens that matter most, its experts at 2
   bits, the rest at 4 ([formats](formats.md#dspark-draft-model)). The tokens it can guess follow the conversation: at each
   request, words of the prompt it does not know replace the least frequent of those it does.
+- **The request's draws.** A request that samples from the whole vocabulary at temperature 1 takes the token whose stretch of
+  [0, 1), in the order of token ids, holds its next random number, and that number is known beforehand. Where it falls within the
+  draft model's own stretches tells how likely the guess is far better than the guess's probability, so fewer wrong and more right
+  guesses are sent (`Guess::drawn`).
 - **Tensor cores on both sides.** Activations are cut into two MXFP4 columns, the values and what the first cut leaves of
   them, and multiplied on the FP4 tensor cores of compute capability 12.0; the 2-bit weights are expanded to MXFP4 in
   registers. A call takes 0.7 ms on an RTX 5090.

@@ -24,6 +24,9 @@ const EXPERTS: usize = 128;
 const COUNT_EVERY: usize = 512;
 /// ids a block of ds_pick_blocks looks at
 const PICKS: usize = 64;
+/// where `host` takes ds_below's sums, in f32, and how many a guess has
+const BELOW: usize = 512;
+const SUMS: usize = 16;
 
 /// `words.safetensors` beside the pack: every token's rows of `head` and `markov_head`. With it the draft vocabulary follows the
 /// conversation (`Dspark::words`).
@@ -122,13 +125,15 @@ pub(super) struct Dspark {
     sel: Buf,
     wts: Buf,
     pick: Buf,
+    /// f32 [v]: what the last guess was picked from
+    val: Buf,
     /// LUMA_DSPARK_COUNTS: the file, the picks it had at load, those since (u32 [stage][EXPERTS]), the calls
     counts: Option<(std::path::PathBuf, Vec<u64>, Buf)>,
     calls: usize,
     /// the stream mixes' branch on the aux stream
     fork: crate::gpu::Event,
     join: crate::gpu::Event,
-    /// [GUESSES][token, probability], then a row of `markov` and one of `x` on their way
+    /// [GUESSES][token, probability], then a row of `markov`, `ds_below`'s sums (`BELOW`) and a row of `x` on their way
     host: crate::gpu::HostBuf,
     host_dev: u64,
     #[cfg(test)]
@@ -140,6 +145,29 @@ pub(super) struct Dspark {
 pub struct Guess {
     pub tok: u32,
     pub p: f32,
+    /// the probability of the tokens with lower ids; the sum of all squared probabilities
+    below: f32,
+    squares: f32,
+}
+
+/// `Guess::drawn`'s constants by place, fitted to recorded replies: log of the distance's scale and its slope, log-odds of the
+/// share where the draw says nothing and its slope
+const DRAWN: ([f32; GUESSES], f32, [f32; GUESSES], f32) = ([-2.77, -2.85, -2.93], 0.73, [-0.65, 0.2, 0.71], -0.78);
+
+impl Guess {
+    /// The probability that a request sampling from the whole vocabulary at temperature 1 picks this guess, the `j`-th, where it draws
+    /// `u`: it takes the token whose stretch of [0, 1), in the order of ids, holds `u`. The draft model's stretches are about where the
+    /// model's are, the further off the less sure it is.
+    pub fn drawn(&self, j: usize, u: f64) -> f32 {
+        let (scale, by, blind, blind_by) = DRAWN;
+        let (u, sigmoid) = (u as f32, |x: f32| 1.0 / (1.0 + (-x).exp()));
+        let unsure = (1.001 - self.squares.min(1.0)).ln();
+        let (z, e) = ((scale[j] + by * unsure).exp(), sigmoid(blind[j] + blind_by * unsure));
+        let above = self.below + self.p;
+        let up = if above > 1.0 - 1e-6 { 1.0 } else { sigmoid((above - u) / z) };
+        let down = if self.below < 1e-9 { 0.0 } else { sigmoid((self.below - u) / z) };
+        (1.0 - e) * (up - down).max(0.0) + e * self.p
+    }
 }
 
 fn i(v: usize) -> Arg {
@@ -154,7 +182,7 @@ impl Dspark {
     /// `noise`: the embedding of the token that stands for one to be guessed. None: this GPU has no FP4 tensor cores
     pub(super) fn load(g: &Gpu, c: &crate::model::Config, dir: &std::path::Path, embed: impl Fn(usize, &mut [f32])) -> Result<Option<Dspark>> {
         let mut k = HashMap::new();
-        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_gate_up", "ds_glu", "ds_down", "ds_pick_blocks", "ds_pick", "ds_mean", "ds_mean_hb", "ds_start"] {
+        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_gate_up", "ds_glu", "ds_down", "ds_pick_blocks", "ds_pick", "ds_below", "ds_mean", "ds_mean_hb", "ds_start"] {
             let Some(f) = g.kernel_120a(n)? else { return Ok(None) };
             k.insert(n, f);
         }
@@ -287,6 +315,7 @@ impl Dspark {
             sel: fz(ROWS * 3)?,
             wts: fz(ROWS * 3)?,
             pick: fz(4 * v.div_ceil(PICKS) + 4)?,
+            val: fz(v)?,
             counts,
             calls: 0,
             fork: g.event()?,
@@ -495,8 +524,12 @@ impl Dspark {
         if self.calls % COUNT_EVERY == 0 {
             self.write_counts(g)?;
         }
-        let h = self.host.as_slice::<u32>();
-        Ok(Some(std::array::from_fn(|j| Guess { tok: h[2 * j], p: f32::from_bits(h[2 * j + 1]) })))
+        let (h, f) = (self.host.as_slice::<u32>(), self.host.as_slice::<f32>());
+        Ok(Some(std::array::from_fn(|j| {
+            let (p, s) = (f[2 * j + 1], &f[BELOW + j * SUMS..][..SUMS]);
+            let sum = |k: usize| s.iter().skip(k).step_by(2).sum::<f32>();
+            Guess { tok: h[2 * j], p, below: sum(0) * p, squares: sum(1) * p * p }
+        })))
     }
 
     /// LUMA_DSPARK_COUNTS: [[stage, expert, picks], ...], most first, as LUMA_ROUTE_COUNTS writes its file
@@ -560,8 +593,9 @@ impl Dspark {
         self.slices(g, self.x.ptr, d, d, t)?;
         self.gemv(g, &self.head, q, s, self.y.ptr, t, d, self.v)?;
         for j in 0..t {
-            self.go(g, "ds_pick_blocks", (n as u32, 1, 1), 256, 0, &[at(&self.y, j * self.v * 4), Arg::P(self.markov_head.ptr), Arg::P(self.markov.ptr), Arg::P(prev), Arg::P(self.pick.ptr), i(self.v)])?;
+            self.go(g, "ds_pick_blocks", (n as u32, 1, 1), 256, 0, &[at(&self.y, j * self.v * 4), Arg::P(self.markov_head.ptr), Arg::P(self.markov.ptr), Arg::P(prev), Arg::P(self.pick.ptr), i(self.v), Arg::P(self.val.ptr)])?;
             self.go(g, "ds_pick", (1, 1, 1), 1024, 0, &[Arg::P(self.pick.ptr), Arg::P(self.ids.ptr), i(n), Arg::P(prev), Arg::P(self.host_dev + (8 * j) as u64)])?;
+            self.go(g, "ds_below", (SUMS as u32 / 2, 1, 1), 1024, 0, &[Arg::P(self.val.ptr), Arg::P(self.ids.ptr), Arg::P(prev), i(self.v), Arg::P(self.host_dev + ((BELOW + j * SUMS) * 4) as u64)])?;
         }
         Ok(())
     }
@@ -570,6 +604,19 @@ impl Dspark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draw_tells_how_sure_a_guess_is() {
+        // a guess with the stretch 0.3 .. 0.8 of a model half sure of itself
+        let g = Guess { tok: 5, p: 0.5, below: 0.3, squares: 0.3 };
+        assert!(g.drawn(0, 0.55) > 0.7 && g.drawn(0, 0.05) < 0.3 && g.drawn(0, 0.99) < 0.35);
+        // over all draws it is as likely as the draft model says
+        let mean = (0..1000).map(|k| g.drawn(0, (k as f64 + 0.5) / 1000.0)).sum::<f32>() / 1000.0;
+        assert!((mean - 0.5).abs() < 0.03, "{mean}");
+        // one it is sure of stays sure
+        let g = Guess { tok: 5, p: 0.9999, below: 0.0, squares: 0.9998 };
+        assert!([0.0, 0.5, 0.999].iter().all(|&u| g.drawn(2, u) > 0.98));
+    }
 
     /// LUMA_DSPARK's golden rows (golden.safetensors beside it, the packer's own arithmetic in PyTorch), then what a call takes
     #[test]
@@ -615,6 +662,10 @@ mod tests {
                 let (e, s) = kv.iter().zip(&bf("kv0")[r * HD..]).fold((0f32, 0f32), |(e, s), (a, b)| (e + (half::bf16::from_bits(*a).to_f32() - b).powi(2), s + b * b));
                 println!("row {r}: keys off by {:.4}; {got:?}, golden {:?} {:?}", (e / s).sqrt(), &ids[r * 3..r * 3 + 3], &p[r * 3..r * 3 + 3]);
             }
+            let (val, voc) = (g.download::<f32>(n.val.ptr, n.v).unwrap(), g.download::<u32>(n.ids.ptr, n.v).unwrap());
+            let m = val.iter().copied().fold(f32::MIN, f32::max) as f64;
+            let (all, below, squares) = val.iter().zip(&voc).fold((0.0, 0.0, 0.0), |(a, b, s), (&v, &t)| { let e = (v as f64 - m).exp(); (a + e, b + if t < got[2].tok { e } else { 0.0 }, s + e * e) });
+            assert!((below / all - got[2].below as f64).abs() < 1e-4 && (squares / all / all - got[2].squares as f64).abs() < 1e-4, "{:?}: below {}, squares {}", got[2], below / all, squares / all / all);
             for j in 0..3 {
                 if got[j].tok != ids[r * 3 + j] {
                     break;
