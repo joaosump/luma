@@ -1395,13 +1395,11 @@ extern "C" __global__ void t16d_prep_gu_dual(const float *__restrict__ x, const 
   if (wg >= T * K * groups) return;
   const int j = wg / groups, gr = wg % groups;
   const size_t idx = (size_t)layer * E + sel[j];
-  ExpSlot s = tab0[idx];
-  int k2 = k2_0;
-  if (s.gate == ~0ull) {
-    s = tab1[idx];
-    k2 = k2_1;
-  }
-  if (s.gate == ~0ull) return;
+  const ExpSlot a0 = tab0[idx], a1 = tab1[idx];
+  if ((a0.gate == ~0ull) & (a1.gate == ~0ull)) return;
+  const bool first = a0.gate != ~0ull;
+  const ExpSlot s = first ? a0 : a1;
+  const int k2 = first ? k2_0 : k2_1;
   const __half *suh = (const __half *)(t16_mat(s, base, role) + t16_trellis_bytes(k2, k, n));
   const float *xr = x + (size_t)(j / K) * k;
   float v[2][4];
@@ -1447,14 +1445,10 @@ __device__ __forceinline__ void t16d_post_gu_prep_dual_body(const float *__restr
   const bool live = wb < picks * nblk;
   const int j = live ? wb / nblk : 0, b = wb % nblk, i = 128 * b + 4 * lane;
   const size_t idx = (size_t)layer * E + sel[j];
-  ExpSlot s = tab0[idx];
-  int kg = kg0, kd = kd0;
-  if (s.gate == ~0ull) {
-    s = tab1[idx];
-    kg = kg1;
-    kd = kd1;
-  }
-  const bool run = live && s.gate != ~0ull;
+  const ExpSlot a0 = tab0[idx], a1 = tab1[idx];
+  const bool first = a0.gate != ~0ull, run = live & (first | (a1.gate != ~0ull));
+  const ExpSlot s = first ? a0 : a1;
+  const int kg = first ? kg0 : kg1, kd = first ? kd0 : kd1;
   float sgv[4] = {0, 0, 0, 0}, suv[4] = {0, 0, 0, 0}, sdv[4] = {0, 0, 0, 0}, wj = 0.f;
   if (run) {
     const size_t svo = t16_trellis_bytes(kg, k, n) + 2 * (size_t)k;
@@ -1540,24 +1534,23 @@ __device__ __forceinline__ void t16d_post_down_p_dual_body(const float *__restri
   float svk[16];
   uint32_t rmask0 = 0, rmask1 = 0;
   if (threadIdx.x < 128) {
+    // the token's picks, then both tables' entries of all of them, then their output scales
     const int i = 128 * b + threadIdx.x;
+    size_t id[16];
+    const __half *sv[16];
+#pragma unroll
+    for (int kk = 0; kk < 16; kk++) id[kk] = kk < K ? (size_t)layer * E + sel[t * K + kk] : 0;
 #pragma unroll
     for (int kk = 0; kk < 16; kk++) {
-      svk[kk] = 0.f;
-      if (kk >= K) break;
-      const size_t idx = (size_t)layer * E + sel[t * K + kk];
-      const ExpSlot s0 = tab0[idx];
-      if (s0.gate != ~0ull) {
-        rmask0 |= 1u << kk;
-        svk[kk] = __half2float(((const __half *)(base + s0.down + svo0))[i]);
-      } else {
-        const ExpSlot s1 = tab1[idx];
-        if (s1.gate != ~0ull) {
-          rmask1 |= 1u << kk;
-          svk[kk] = __half2float(((const __half *)(base + s1.down + svo1))[i]);
-        }
-      }
+      sv[kk] = nullptr;
+      if (kk >= K) continue;
+      const unsigned long long g0 = tab0[id[kk]].gate, g1 = tab1[id[kk]].gate, d0 = tab0[id[kk]].down, d1 = tab1[id[kk]].down;
+      const bool a = g0 != ~0ull, c = !a & (g1 != ~0ull);
+      rmask0 |= (uint32_t)a << kk, rmask1 |= (uint32_t)c << kk;
+      sv[kk] = a ? (const __half *)(base + d0 + svo0) : c ? (const __half *)(base + d1 + svo1) : nullptr;
     }
+#pragma unroll
+    for (int kk = 0; kk < 16; kk++) svk[kk] = sv[kk] ? __half2float(sv[kk][i]) : 0.f;
   }
   if constexpr (PF) pdl_entry();
   if (resw) {
@@ -1724,19 +1717,17 @@ __device__ __forceinline__ void m1d_gemv_dual_body(const uint4 *__restrict__ xp,
   __shared__ __align__(16) uint32_t smq[2][256];
   const size_t idx = (size_t)layer * E + sel[j];
   if constexpr (A == B) {
-    ExpSlot sl = tabA[idx];
-    if (sl.gate == ~0ull) sl = tabB[idx];
+    const ExpSlot slA = tabA[idx], slB = tabB[idx];
+    const ExpSlot sl = slA.gate != ~0ull ? slA : slB;
     if (sl.gate != ~0ull) m1d_gemv_k_slot<A, EF>(xp, xd, xs, sl, base, role, k, n, S, part, sm_raw, smq, j, s, nb, c, picks, nbs, groups);
   } else {
-    const ExpSlot slA = tabA[idx];
+    const ExpSlot slA = tabA[idx], slB = tabB[idx];
+    if ((slA.gate == ~0ull) & (slB.gate == ~0ull)) return;
     if (slA.gate != ~0ull) {
       m1d_gemv_k_slot<A, EF>(xp, xd, xs, slA, base, role, k, n, S, part, sm_raw, smq, j, s, nb, c, picks, nbs, groups);
       return;
     }
-    const ExpSlot slB = tabB[idx];
-    if (slB.gate != ~0ull) {
-      m1d_gemv_k_slot<B, EF>(xp, xd, xs, slB, base, role, k, n, S, part, sm_raw, smq, j, s, nb, c, picks, nbs, groups);
-    }
+    m1d_gemv_k_slot<B, EF>(xp, xd, xs, slB, base, role, k, n, S, part, sm_raw, smq, j, s, nb, c, picks, nbs, groups);
   }
 }
 
