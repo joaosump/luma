@@ -36,7 +36,8 @@ The conversation disk cache (`LUMA_KV_DISK_DIR`) keys its files on a fingerprint
 (and, for the Qwen models, every `QW_*` variable) set at startup, so changing a variable starts with an empty disk
 cache. The variables that cannot change a computed state are left out of it: the disk cache's own, `LUMA_DRAIN_S`,
 `LUMA_TRIM_IDLE_S` and `LUMA_DROP_CACHE_DIRS` (and, for DeepSeek V4.1 Flash, the contents of the files that
-`LUMA_ROUTE_COUNTS` and `LUMA_ROUTE_TRACE` write).
+`LUMA_ROUTE_COUNTS` and `LUMA_ROUTE_TRACE` write and `LUMA_RANK_COUNTS` reads: the counts a running server adds to do not
+cost it its conversations at the next start).
 
 ## Server options
 

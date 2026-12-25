@@ -952,7 +952,8 @@ pub fn make_room<T>(disk: &mut Disk, shelf: &mut Shelf<T>, need: u64) -> bool {
 /// (`device`, `GpuModel::device_identity`: the binary's kernels, but another architecture or cuBLAS can round
 /// differently), the model (each GGUF shard's size, header and sampled blocks; an HF directory's files likewise), the
 /// Engram directory, the tokenizer, `extra` files (vision weights, expert ranking) and files named by environment
-/// inputs. Output paths and the cache-eviction directories contribute their configuration strings, not contents.
+/// inputs. Output paths, the cache-eviction directories and the expert order's count files (LUMA_RANK_COUNTS: also which
+/// of them exist) contribute their configuration strings, not contents.
 pub fn fingerprint(model: &Path, engram: Option<&Path>, tokenizer: &Path, extra: &[&Path], device: &str) -> Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
@@ -1039,12 +1040,12 @@ fn digest_var_with_buf(h: &mut sha2::Sha256, k: &str, v: &str, buf: &mut Vec<u8>
         // The draft model's guesses never reach the KV.
         "LUMA_ROUTE_COUNTS" | "LUMA_ROUTE_TRACE" | "LUMA_DROP_CACHE_DIRS" | "LUMA_DSPARK" | "LUMA_DSPARK_COUNTS" => {}
         "LUMA_RANK_COUNTS" => {
-            // Placement sums these files and skips missing ones; bare names work just like absolute paths.
+            // Which of them exist (missing ones are skipped), not what they hold: a server that also writes one
+            // (LUMA_ROUTE_COUNTS) would refuse its own conversations at the next start. Other counts only place the
+            // experts elsewhere, as happens within a running conversation too.
             for f in v.split(':').filter(|f| !f.is_empty()) {
-                let p = Path::new(f);
-                if p.try_exists()? {
+                if Path::new(f).try_exists()? {
                     put(h, "rank-counts-file", f.as_bytes());
-                    digest_path_with_buf(h, p, buf)?;
                 }
             }
         }
@@ -1429,15 +1430,17 @@ mod tests {
         fs::write(dir.join("unserved.gguf"), b"A").unwrap();
         assert_eq!(initial, digest(&dir));
         assert_ne!(initial, digest(&exl3), "the configured eviction path still counts");
-        for p in [&counts[0], &counts[1], &outside] {
+        fs::write(&outside, b"B").unwrap();
+        assert_ne!(initial, digest(&dir), "a file the weights come from");
+        fs::write(&outside, b"A").unwrap();
+        for p in &counts {
             fs::write(p, b"B").unwrap();
-            assert_ne!(initial, digest(&dir), "{}", p.display());
-            fs::write(p, b"A").unwrap();
+            assert_eq!(initial, digest(&dir), "counts change as the server runs: {}", p.display());
         }
         fs::remove_file(&counts[0]).unwrap();
         let only_second = digest(&dir);
         fs::rename(&counts[1], &counts[0]).unwrap();
-        assert_ne!(only_second, digest(&dir), "same bytes, different rank input present");
+        assert_ne!(only_second, digest(&dir), "another set of count files present");
         fs::remove_dir_all(dir).unwrap();
     }
 
