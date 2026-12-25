@@ -304,6 +304,8 @@ pub struct GpuModel<'m> {
     g1_split_layer: bool,
     /// LUMA_G1_SPIN: GPU1's spin_wait kernel (None: cuStreamWaitValue32)
     g1_spin: Option<crate::gpu::Kernel>,
+    /// LUMA_G1_SPIN: `route_fetch`, and GPU1's copy of a layer's picks, weights and expert inputs
+    g1_fetch: Option<(crate::gpu::Kernel, Buf)>,
     out0: Buf,
     /// per-token constants (window slots, visible compressed rows per ratio), uploaded once per token
     tokp: Buf,
@@ -1489,6 +1491,7 @@ impl<'m> GpuModel<'m> {
             exp1: None,
             g1_split_layer: false,
             g1_spin: None,
+            g1_fetch: None,
             n_routed: [0; 3],
             ev0: vec![],
             ev1: vec![],
@@ -1744,11 +1747,14 @@ impl<'m> GpuModel<'m> {
                         new()?
                     });
                 }
-                // LUMA_G1_SPIN (default on; 0 off): in one-token decode GPU1's streams wait for the route in a one-thread
-                // kernel spinning on it (spin_wait) instead of cuStreamWaitValue32, whose polling of host memory starts
-                // GPU1's experts a few us later
+                // LUMA_G1_SPIN (default on; 0 off): GPU1 waits for the route in a kernel that spins on it and brings over
+                // the picks and the experts' input (route_fetch; a layer in two streams: spin_wait) instead of
+                // cuStreamWaitValue32, whose polling of host memory starts GPU1's experts a few us later
                 if !std::env::var("LUMA_G1_SPIN").is_ok_and(|v| v == "0") {
                     gm.g1_spin = Some(g1.kernel("spin_wait")?);
+                    if c.dim % 4 == 0 && c.top_k * pass::PASS_T <= 64 {
+                        gm.g1_fetch = Some((g1.kernel("route_fetch")?, g1.alloc(512 + pass::PASS_T * c.dim * 4)?));
+                    }
                 }
                 gm.g1 = Some(g1);
             }
@@ -2807,7 +2813,6 @@ impl<'m> GpuModel<'m> {
         let c = &self.m.cfg;
         let d1 = self.xch_dev.1;
         let seq = self.seq_base + li as u32 + 1;
-        // LUMA_G1_SPIN: one-token decode only
         let spin = self.g1_spin.filter(|_| t == 1);
         let route = d1 + crate::handoff::ROUTE as u64;
         let wait_route = |g1: &Gpu| -> Result<()> {
@@ -2816,13 +2821,22 @@ impl<'m> GpuModel<'m> {
                 None => g1.wait_value_cur(route, seq),
             }
         };
-        wait_route(g1)?;
+        use crate::handoff::{SEL, WTS, X};
+        // (a layer in two streams reads the exchange itself)
+        let fetch = self.g1_fetch.as_ref().filter(|_| t <= pass::PASS_T && !(t == 1 && self.g1_split_layer));
+        match fetch {
+            Some((k, b)) => g1.launch(*k, (t as u32, 1, 1), 640, 0, &[Arg::P(d1), Arg::I(seq as i32), Arg::I(X as i32), Arg::I((c.dim / 4) as i32), Arg::I((t * c.top_k) as i32), Arg::P(b.ptr)])?,
+            None => wait_route(g1)?,
+        }
         let ev = |k: usize| if self.ev1.is_empty() { Ok(()) } else { g1.record(self.ev1[li * 2 + k], false) };
         ev(0)?;
-        // picks, weights and x read where GPU0 published them and the sum written where GPU0 reads it
-        // (mapped host memory): no copies around the experts (an htod + dtoh cost ~16 us per layer)
-        use crate::handoff::{SEL, WTS, X};
-        let (sel, wts, xin, out) = (d1 + SEL as u64, d1 + WTS as u64, d1 + X as u64, d1 + xch.y_gpu1_off() as u64);
+        // picks, weights and x from route_fetch's one read of them, or where GPU0 published them, and the sum written where
+        // GPU0 reads it (mapped host memory): no copies around the experts (an htod + dtoh cost ~16 us per layer)
+        let out = d1 + xch.y_gpu1_off() as u64;
+        let (sel, wts, xin) = match fetch {
+            Some((_, b)) => (b.ptr, b.ptr + 256, b.ptr + 512),
+            None => (d1 + SEL as u64, d1 + WTS as u64, d1 + X as u64),
+        };
         if t == 1 && self.g1_split_layer {
             // LUMA_G1_SPLIT: the first type pair here into row 0, the second on GPU1's aux stream (its own route wait
             // and flag) into row 1; GPU0 waits for both flags and adds the rows (combine_*_s)

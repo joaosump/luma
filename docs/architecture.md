@@ -266,10 +266,12 @@ VRAM. It changes the model's routing (logged at load); off by default.
 - **Indexer.** Decode's index layers score only the candidate blocks' keys (`LUMA_IDX_CAND`), `LUMA_IDX_QP` query
   pairs per scoring block, with the query chain on the main stream right after qr (`LUMA_IDX_QFIRST`); dedicated
   single-token scoring and fused indexer / compressor kernels (`LUMA_IDX_OPT`, `LUMA_IDX_FUSE`) are bit-exact.
-- **GPU1's experts.** GPU1 waits for each layer's route in a one-thread kernel spinning on the handoff flag
-  (`LUMA_G1_SPIN`) rather than a stream wait. On dual-K EXL3 layers (`1.5`–`3`-bit), `LUMA_DUAL_K_FUSE` fuses both
-  quantization-type pairs into a single 5-kernel pass on both GPU0 and GPU1 (accumulating primary and secondary sums
-  in the two-pass order, bit-exact), removing the second GPU1 stream, its `GPU1B` wait and one host-memory row read.
+- **GPU1's experts.** GPU1 waits for each layer's route in a kernel spinning on the handoff flag (`LUMA_G1_SPIN`)
+  rather than a stream wait. The kernel copies the picks and the experts' input over, so that the expert kernels behind
+  it read nothing from host memory. On dual-K EXL3 layers (`1.5`–`3`-bit),
+  `LUMA_DUAL_K_FUSE` fuses both quantization-type pairs into a single 5-kernel pass on both GPU0 and GPU1 (accumulating
+  primary and secondary sums in the two-pass order, bit-exact), removing the second GPU1 stream, its `GPU1B` wait and
+  one host-memory row read.
   When dual-K fusion is disabled or a layer uses unsupported types, the two type pairs run on GPU1's two streams at
   once, each summed into its own row of the exchange slot and raising its own flag; GPU0's combine adds the two rows
   in the order the one-stream path adds them (`LUMA_G1_SPLIT`). GPU0 queues its waits for the hyper-connection mixes

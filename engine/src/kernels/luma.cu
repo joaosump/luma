@@ -2257,6 +2257,34 @@ extern "C" __global__ void spin_wait(const volatile uint32_t *flag, uint32_t seq
   }
 }
 
+// GPU1's wait for the route (as spin_wait) and the only read of what it published: T rows' picks and weights
+// ([picks] words at xch + XCH_SEL / XCH_WTS) and x (at xch + `x`, [T][n16] of 16 bytes) from mapped host memory into
+// `out` (picks at 0, weights at 256, x at 512), for the kernels behind it. Grid (T), block 640: 2 x 16 bytes a
+// thread at dim 5120.
+extern "C" __global__ void route_fetch(const uint8_t *xch, uint32_t seq, int x, int n16, int picks, uint8_t *__restrict__ out) {
+  pdl_entry();
+  const int tid = threadIdx.x, t = blockIdx.x;
+  if (tid == 0)
+    while (*(const volatile uint32_t *)xch < seq) __nanosleep(200);
+  __threadfence_system();
+  __syncthreads();
+  const size_t row = (size_t)t * n16;
+  const uint4 *src = (const uint4 *)(xch + x) + row;
+  uint4 *dst = (uint4 *)(out + 512) + row;
+  for (int i = tid; i < n16; i += 2 * blockDim.x) {
+    const int j = i + blockDim.x;
+    const uint4 a = __ldcg(src + i);
+    const uint4 b = j < n16 ? __ldcg(src + j) : make_uint4(0, 0, 0, 0);
+    dst[i] = a;
+    if (j < n16) dst[j] = b;
+  }
+  if (t == 0 && tid < picks) {
+    const uint32_t a = __ldcg((const uint32_t *)(xch + XCH_SEL) + tid), b = __ldcg((const uint32_t *)(xch + XCH_WTS) + tid);
+    ((uint32_t *)out)[tid] = a;
+    ((uint32_t *)(out + 256))[tid] = b;
+  }
+}
+
 // L2 prefetch of up to 8 device regions (16-byte aligned, sizes multiples of 16): block (x, y) covers
 // region y's bytes [x * 256 KiB, + 256 KiB), 8 KiB per thread (32 threads), so a later kernel's weights come from L2
 // instead of DRAM (the values read are the same). Grid (blocks of the largest region, regions).

@@ -2,7 +2,7 @@
 //!
 //! GPU0 publishes each layer's picks and expert input (`publish_route`) and raises `route`. The CPU worker thread
 //! (spinning on core 16) computes the RAM-resident experts and raises `cpu`. GPU1's stream waits on `route`
-//! (a spinning kernel in one-token decode, else cuStreamWaitValue32), runs its resident experts and raises `gpu1`
+//! (a spinning kernel that also copies the picks and the input over, `route_fetch`, else cuStreamWaitValue32), runs its resident experts and raises `gpu1`
 //! (with `LUMA_G1_SPLIT`, a dual-K layer's second type pair runs on GPU1's aux stream and raises `GPU1B`). GPU0 waits
 //! on all of them and adds everything (`combine_experts`). Flags are sequence numbers: token k, layer l ->
 //! k * n_layers + l + 1.
