@@ -17,11 +17,37 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
-## unreleased
+## v1.9.0 - 2026-12-25
 
+DeepSeek V4.1 Flash follows the conversation with the experts its GPUs hold, reads short prompts sooner and spends less of a very
+long prompt on fixed chunk sizes. On the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5):
+
+| | v1.8.0 | v1.9.0 | |
+|---|---:|---:|---:|
+| Replies in agentic coding conversations, 30,928 tokens, the same in both | 100.3 tok/s | 109.1 tok/s | +8.8% |
+| First token of a turn with 100 to 1,000 new tokens (35 turns) | 577 ms | 511 ms | -11.5% |
+| A prompt of 1,032,192 tokens | 135.6 s | 123.8 s | -8.7% |
+
+Measured with `LUMA_TRADE=16 LUMA_LEND_RESELECT=64 LUMA_LEND_HYST=2 LUMA_LEND_DECAY=0.7`; without trades and with the old values of
+the other three the gain in replies is smaller.
+
+- DeepSeek: `LUMA_TRADE=N` (off by default). At each re-pick of the lent tail up to N experts of the GPU stores, those the
+  conversation has stopped using, change places with experts of the same types in RAM that it uses. Needs one slot, the lent tail
+  with `LUMA_LEND_ADAPT`, `LUMA_LEND_SWAP=1` and `LUMA_LEND_RESELECT`, and room for N more experts in RAM. Which experts are on
+  a GPU changes outputs at rounding level, as the lent tail already does; the same requests give the same outputs.
+- DeepSeek: a re-pick of the lent tail costs the decode loop 2 ms instead of about 19, with the same picks.
+  `LUMA_LEND_DECAY` (default 0.5, as before) sets how much of the recent picks each one leaves.
 - DeepSeek: drafts copied from the conversation and the draft model's guesses (`LUMA_DSPARK`) are judged together: a token both
   name is sent sooner, one the other source contradicts later. The draft model is asked by what that brought after the same
-  token before. 1.1% more tokens a second on replayed replies; drafts change no reply.
+  token before. Drafts change no reply.
+- DeepSeek: during each layer's attention, prompts of up to 2,048 new tokens copy the experts the next layer will probably pick
+  (`LUMA_PF_PRESTAGE_AHEAD`, `LUMA_PF_G0_FIRST`, on by default, the same outputs).
+- DeepSeek: with `LUMA_LEND_KEEP`, a short prompt's buffers are sized to its rows and context, and GPU1 keeps its lent experts too
+  (`LUMA_G1_KEEP`), so more of them stay for the reply behind it.
+- DeepSeek: with `LUMA_PF_CHUNK_ADAPT`, a long prompt's chunks follow the context each one reaches where that saves a chunk.
+  Prompts that gain none keep their cuts, and with them their outputs.
+- DeepSeek: the token ids of earlier prompts' text are kept between requests, as for the Qwen models: 1.3 ms instead of 112 at
+  192,000 tokens.
 - Images a conversation sends again with every turn are no longer decoded each time. DeepSeek decodes and resizes only new ones
   and those the KV cache does not hold; the Qwen models only those whose encoded rows are not cached.
 
