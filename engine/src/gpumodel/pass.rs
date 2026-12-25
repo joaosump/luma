@@ -462,7 +462,8 @@ impl GpuModel<'_> {
         let l = &self.layers[li];
         let v = self.ablate.get(li).and_then(|s| s[ABL_ATTN].as_ref()).filter(|_| self.ablate_on).map_or(0, |b| b.ptr);
         let hx = self.xch_dev.0 + handoff::X as u64;
-        self.g.launch(self.k["ablate_post_pre_norm_rows"], (t as u32, 1, 1), 1024, 0, &[Arg::P(p.h.ptr), Arg::P(p.a.ptr), Arg::P(v), Arg::P(p.mix_a.ptr), Arg::P(l.ffn_norm.ptr), Arg::P(p.x.ptr), Arg::P(hx), i(d), Arg::F(c.eps)])?;
+        let cl = self.tail_cl();
+        self.g.launch_cluster(self.k[if cl { "ablate_tail_cl" } else { "ablate_post_pre_norm_rows" }], (if cl { 8 * t as u32 } else { t as u32 }, 1, 1), if cl { 128 } else { 1024 }, 0, &[Arg::P(p.h.ptr), Arg::P(p.a.ptr), Arg::P(v), Arg::P(p.mix_a.ptr), Arg::P(l.ffn_norm.ptr), Arg::P(p.x.ptr), Arg::P(hx), i(d), Arg::F(c.eps)], if cl { 8 } else { 1 })?;
         self.aux_fork()?;
         self.on_aux(|s| {
             let win = s.layers[li].window.ptr;
@@ -715,11 +716,15 @@ impl GpuModel<'_> {
         }
         self.hc_join()?;
         let use1 = self.exp1.is_some();
+        let (nw, round) = if li + 1 < c.n_layers { (self.layers[li + 1].attn_norm.ptr, 1) } else { (self.out_norm.ptr, 0) };
+        if self.tail_cl() {
+            // (waits for both flags in its kernel)
+            return self.g.launch_cluster(self.k["combine_tail_cl"], (8 * t as u32, 1, 1), 128, 0, &[Arg::P(p.a.ptr), Arg::P(self.out0.ptr), Arg::P(d0), i(d), Arg::I(use1 as i32), Arg::P(p.h.ptr), Arg::P(p.mix_f.ptr), Arg::P(nw), Arg::P(p.x.ptr), Arg::F(c.eps), Arg::I(round), Arg::I(collapse as i32), Arg::I(seq as i32)], 8);
+        }
         if use1 {
             self.flag_wait(d0 + handoff::GPU1 as u64, seq)?;
         }
         self.flag_wait(d0 + handoff::CPU as u64, seq)?;
-        let (nw, round) = if li + 1 < c.n_layers { (self.layers[li + 1].attn_norm.ptr, 1) } else { (self.out_norm.ptr, 0) };
         self.g.launch(self.k["combine_post_pre_norm_rows"], (t as u32, 1, 1), 1024, 0, &[Arg::P(p.a.ptr), Arg::P(self.out0.ptr), Arg::P(d0), i(d), Arg::I(1), Arg::I(use1 as i32), Arg::P(p.h.ptr), Arg::P(p.mix_f.ptr), Arg::P(nw), Arg::P(p.x.ptr), Arg::F(c.eps), Arg::I(round), Arg::I(collapse as i32)])
     }
 

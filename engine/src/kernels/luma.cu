@@ -5406,6 +5406,158 @@ extern "C" __global__ __launch_bounds__(1024, 1) void ablate_post_pre_norm(
   }
 }
 
+// The two layer tails over a cluster of eight blocks a row (sm_90+). One block of 1,024 threads read and wrote a row's
+// streams through one SM and, its stores being possible aliases, waited for the mixes and streams again in each of five
+// slots; here every thread asks for all it reads at once, from eight SMs. Thread 128 rank + tid does what thread tid of
+// the one block did and `tail_sum` adds in its order: the same bits. dim <= 5120.
+#define TAIL_CL 8
+constexpr int TAIL_N = 5;  // (slots of the cluster's 1,024 threads)
+__device__ __forceinline__ void cluster_sync() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+#endif
+}
+// block_sum over the cluster's 1,024 threads: a warp's sum goes to every block, each adds the 32 of them
+__device__ __forceinline__ float tail_sum(float v, float *sh) {
+  v = warp_sum(v);
+  const int lane = threadIdx.x & 31, w = 4 * (blockIdx.x % TAIL_CL) + (threadIdx.x >> 5);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (lane < TAIL_CL) {
+    uint32_t a;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(a) : "r"((uint32_t)__cvta_generic_to_shared(sh + w)), "r"(lane));
+    asm volatile("st.shared::cluster.f32 [%0], %1;" ::"r"(a), "f"(v) : "memory");
+  }
+#endif
+  cluster_sync();
+  return warp_sum(sh[lane]);
+}
+// h's four rows and x's row at a slot from the attention's or the experts' output xv (hc_post, then hc_pre): the
+// products contracted as in the kernels before
+__device__ __forceinline__ float tail_mix(const float (&m)[24], float xv, const float (&r)[4], float *__restrict__ h, int d, int i) {
+  float n[4];
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    n[k] = bf16r(fmaf(m[20 + k], r[3], fmaf(m[16 + k], r[2], fmaf(m[12 + k], r[1], fmaf(m[4 + k], xv, __fmul_rn(m[8 + k], r[0]))))));
+    h[k * d + i] = n[k];
+  }
+  return bf16r(fmaf(m[3], n[3], fmaf(m[2], n[2], fmaf(m[0], n[0], __fmul_rn(m[1], n[1])))));
+}
+// ablate_post_pre_norm_rows. Grid (8 rows), clusters of 8, block 128.
+extern "C" __global__ void ablate_tail_cl(float *__restrict__ h, const float *a, const float *__restrict__ v, const float *mixes,
+                                          const float *__restrict__ w, float *__restrict__ x, float *__restrict__ hx, int d, float eps) {
+  pdl_entry();
+  __shared__ float sh[2][32];
+  const int tid = 128 * (blockIdx.x % TAIL_CL) + threadIdx.x, t = blockIdx.x / TAIL_CL;
+  const size_t at = (size_t)t * d;
+  h += 4 * at, a += at, x += at, mixes += t * 24;
+  if (hx) hx += at;
+  float ax[TAIL_N], vi[TAIL_N], wv[TAIL_N], r[TAIL_N][4], m[24];
+#pragma unroll
+  for (int k = 0; k < 24; k++) m[k] = mixes[k];
+#pragma unroll
+  for (int j = 0; j < TAIL_N; j++) {
+    const int i = tid + j * 1024;
+    ax[j] = vi[j] = wv[j] = r[j][0] = r[j][1] = r[j][2] = r[j][3] = 0.f;
+    if (i >= d) continue;
+    ax[j] = a[i], wv[j] = w[i];
+    if (v) vi[j] = v[i];
+#pragma unroll
+    for (int k = 0; k < 4; k++) r[j][k] = h[k * d + i];
+  }
+  float s = 0.f;
+  if (v) {
+#pragma unroll
+    for (int j = 0; j < TAIL_N; j++)
+      if (tid + j * 1024 < d) s = fmaf(vi[j], ax[j], s);
+    s = tail_sum(s, sh[0]);
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < TAIL_N; j++) {
+    const int i = tid + j * 1024;
+    if (i >= d) continue;
+    ax[j] = tail_mix(m, v ? __fsub_rn(ax[j], __fmul_rn(s, vi[j])) : ax[j], r[j], h, d, i);
+    ss = fmaf(ax[j], ax[j], ss);
+  }
+  ss = tail_sum(ss, sh[1]);
+  const float rn = rsqrtf(ss / d + eps);
+#pragma unroll
+  for (int j = 0; j < TAIL_N; j++) {
+    const int i = tid + j * 1024;
+    if (i >= d) continue;
+    const float o = bf16r(wv[j] * (ax[j] * rn));
+    x[i] = o;
+    if (hx) hx[i] = o;
+  }
+}
+// combine_post_pre_norm_rows that waits for the CPU's flag (and GPU1's) itself: launched while the layer's experts still
+// run, it holds everything else it reads by then, so the flags are followed by one read of the two sums instead of a
+// stream's wait, a launch and every load. Grid (8 rows), clusters of 8, block 128.
+extern "C" __global__ void combine_tail_cl(const float *a, const float *out0, const uint8_t *xch, int dim,
+                                           int use_gpu1, float *__restrict__ h, const float *mixes, const float *__restrict__ w,
+                                           float *__restrict__ y, float eps, int round, int collapse, uint32_t seq) {
+  pdl_wait();
+  __shared__ float sh[32];
+  const int rank = blockIdx.x % TAIL_CL, tid = 128 * rank + threadIdx.x, t = blockIdx.x / TAIL_CL;
+  const size_t at = (size_t)t * dim;
+  const volatile float *yc = (const volatile float *)(xch + XCH_X + 32 * dim) + at;
+  const volatile float *y1 = (const volatile float *)(xch + XCH_X + 64 * dim) + at;
+  a += at, out0 += at, y += at, h += 4 * at, mixes += t * 24;
+  float v[TAIL_N], wv[TAIL_N], r[TAIL_N][4], m[24], c[TAIL_N], g[TAIL_N];
+#pragma unroll
+  for (int k = 0; k < 24; k++) m[k] = mixes[k];
+#pragma unroll
+  for (int j = 0; j < TAIL_N; j++) {
+    const int i = tid + j * 1024;
+    v[j] = wv[j] = c[j] = g[j] = r[j][0] = r[j][1] = r[j][2] = r[j][3] = 0.f;
+    if (i >= dim) continue;
+    v[j] = a[i] + out0[i], wv[j] = w[i];
+#pragma unroll
+    for (int k = 0; k < 4; k++) r[j][k] = h[k * dim + i];
+  }
+  // GPU1 is nearly always done before the CPU: its sums come over while the CPU works
+  if (use_gpu1) {
+    if (tid == 0) {
+      while (*(const volatile uint32_t *)(xch + 128) < seq) {}
+      __threadfence_system();
+    }
+    cluster_sync();
+#pragma unroll
+    for (int j = 0; j < TAIL_N; j++)
+      if (tid + j * 1024 < dim) g[j] = y1[tid + j * 1024];
+  }
+  if (tid == 0) {
+    while (*(const volatile uint32_t *)(xch + 64) < seq) {}
+    __threadfence_system();
+  }
+  cluster_sync();
+  pdl_release();
+#pragma unroll
+  for (int j = 0; j < TAIL_N; j++)
+    if (tid + j * 1024 < dim) c[j] = yc[tid + j * 1024];
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < TAIL_N; j++) {
+    const int i = tid + j * 1024;
+    if (i >= dim) continue;
+    float s = v[j] + c[j];
+    if (use_gpu1) s += g[j];
+    v[j] = tail_mix(m, bf16r(s), r[j], h, dim, i);
+    ss = fmaf(v[j], v[j], ss);
+  }
+  if (!collapse) return;  // (only h)
+  ss = tail_sum(ss, sh);
+  const float rn = rsqrtf(ss / dim + eps);
+#pragma unroll
+  for (int j = 0; j < TAIL_N; j++) {
+    const int i = tid + j * 1024;
+    if (i >= dim) continue;
+    const float o = wv[j] * (v[j] * rn);
+    y[i] = round ? bf16r(o) : o;
+  }
+}
+
 // LUMA_FUSE_TAIL: router_publish_par when xch + XCH_X was already written by ablate_post_pre_norm on this stream.
 // Grid 1, block nthr = (E + 31) & ~31.
 extern "C" __global__ void router_publish_par_nox(const float *logits, const float *bias, int *sel, float *wts, int E, int k,

@@ -1036,7 +1036,7 @@ pub const KERNELS: &[&str] = &[
     // LUMA_IDX_OPT (IDX-1) + LUMA_IDX_FUSE (B1-waits micro-fusions)
     "indexer_score_i8_1",
     // several-token passes (pass.rs)
-    "sparse_attn_merge_rf_rows", "kv_finish_rows", "combine_post_pre_norm_rows", "ablate_post_pre_norm_rows", "router_publish_rows_nox",
+    "sparse_attn_merge_rf_rows", "kv_finish_rows", "combine_post_pre_norm_rows", "ablate_tail_cl", "combine_tail_cl", "ablate_post_pre_norm_rows", "router_publish_rows_nox",
     "publish_pred_rows", "gemv_bf16_router_pub_rows", "gemv_bf16_pair_rows", "lookahead_pub_rows",
     "m1f_gemv_rows_12", "m1f_gemv_rows_12_t2", "m1f_gemv_rows_12_t2_ef", "m1f_gemv_rows_12_t3", "m1f_gemv_rows_12_t3_ef", "m1f_gemv_rows_12_t4", "m1f_gemv_rows_12_t4_ef",
     "sparse_attn_tile_rows", "pass_ring_store", "pass_ring_undo", "lane_plan_rows", "lane_prep_rows",
@@ -3059,6 +3059,14 @@ impl<'m> GpuModel<'m> {
         // wait costs the front end a few us even when satisfied): the decode FFN half's hc mixes (aux stream), then
         // GPU1's flags, the CPU's last. Stream order only: the same bits.
         static WAIT_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_WAIT_EARLY").is_ok_and(|v| v == "0"));
+        // (the join waits for GPU1's flag and the CPU's in its kernel)
+        if let (true, Some((nw, round))) = (*WAIT_EARLY && fuse_hc == Some(true) && !deferred && !split1 && self.tail_cl(), combine_norm) {
+            self.hc_join()?;
+            self.ev(li, 5)?;
+            self.ev(li, 6)?;
+            self.g.launch_cluster(self.k["combine_tail_cl"], (8, 1, 1), 128, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(use1 as i32), Arg::P(self.h.ptr), Arg::P(self.mix_f.ptr), Arg::P(nw), Arg::P(self.x.ptr), Arg::F(c.eps), Arg::I(round as i32), Arg::I(1), Arg::I(seq as i32)], 8)?;
+            return self.ev(li, 7);
+        }
         if *WAIT_EARLY {
             self.hc_join()?;
             if use1 {
@@ -3567,6 +3575,11 @@ impl<'m> GpuModel<'m> {
             0,
             &[Arg::P(self.h.ptr), Arg::P(kv), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)],
         )
+    }
+
+    /// The two layer tails of decode run over clusters of eight blocks a token (`ablate_tail_cl`, `combine_tail_cl`)
+    fn tail_cl(&self) -> bool {
+        self.m.cfg.dim <= 5120 && self.g.arch >= 90
     }
 
     /// the aux stream waits for the main stream's work so far
@@ -4634,10 +4647,11 @@ impl<'m> GpuModel<'m> {
             let v_ptr = self.ablate.get(li).and_then(|s| s[ABL_ATTN].as_ref()).filter(|_| self.ablate_on).map_or(0u64, |b| b.ptr);
             let pub_x = self.worker.is_some() && !self.skip_experts && !self.defer && self.router_par;
             let hx_ptr = if pub_x { self.xch_dev.0 + crate::handoff::X as u64 } else { 0u64 };
-            self.g.launch(
-                self.k["ablate_post_pre_norm"],
-                (1, 1, 1),
-                1024,
+            let cl = self.tail_cl();
+            self.g.launch_cluster(
+                self.k[if cl { "ablate_tail_cl" } else { "ablate_post_pre_norm" }],
+                (if cl { 8 } else { 1 }, 1, 1),
+                if cl { 128 } else { 1024 },
                 0,
                 &[
                     Arg::P(self.h.ptr),
@@ -4650,6 +4664,7 @@ impl<'m> GpuModel<'m> {
                     Arg::I(d as i32),
                     Arg::F(c.eps),
                 ],
+                if cl { 8 } else { 1 },
             )?;
             x_published = pub_x;
             self.aux_fork()?;

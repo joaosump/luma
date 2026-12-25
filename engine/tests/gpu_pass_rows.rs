@@ -307,3 +307,37 @@ fn picks_at_once_match_serial() {
         }
     }
 }
+
+/// the layer tails over a cluster (the join waits for the flags itself) against the one-block kernels, a row at a time
+#[test]
+#[ignore]
+fn clustered_tails_match() {
+    let g = Gpu::new(0).unwrap();
+    let mut r = Rng(0x101a_5678_9abc_def1);
+    let k = |n: &str| g.kernel(n).unwrap();
+    let (d, eps) = (D as i32, 1e-6f32);
+    for round in 0..600 {
+        let h0 = r.bf16(T * 4 * D, 6.0);
+        let (h1, h2) = (g.upload(&h0).unwrap(), g.upload(&h0).unwrap());
+        let (a, out0, mixes, w, v) = (g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * 24, 1.0)).unwrap(), g.upload(&r.vec(D, 1.5)).unwrap(), g.upload(&r.vec(D, 0.2)).unwrap());
+        let v = if round % 4 == 0 { 0 } else { v.ptr };
+        let out = || g.alloc_zeroed(T * D * 4).unwrap();
+        let (x1, x2, hx1, hx2) = (out(), out(), out(), out());
+        for t in 0..T {
+            let at = (t * D * 4) as u64;
+            g.launch(k("ablate_post_pre_norm"), (1, 1, 1), 1024, 0, &[Arg::P(h2.ptr + 4 * at), Arg::P(a.ptr + at), Arg::P(v), Arg::P(mixes.ptr + (t * 96) as u64), Arg::P(w.ptr), Arg::P(x2.ptr + at), Arg::P(hx2.ptr + at), Arg::I(d), Arg::F(eps)]).unwrap();
+        }
+        g.launch_cluster(k("ablate_tail_cl"), (8 * T as u32, 1, 1), 128, 0, &[Arg::P(h1.ptr), Arg::P(a.ptr), Arg::P(v), Arg::P(mixes.ptr), Arg::P(w.ptr), Arg::P(x1.ptr), Arg::P(hx1.ptr), Arg::I(d), Arg::F(eps)], 8).unwrap();
+        assert_eq!((diff(&g, &h1, &h2, T * 4 * D), diff(&g, &x1, &x2, T * D), diff(&g, &hx1, &hx2, T * D)), (0, 0, 0), "attention tail, round {round}: streams, input, handoff");
+        // the flags are up; the CPU's and GPU1's sums at 1024 + 32 D and 1024 + 64 D bytes
+        let mut x = r.vec(256 + 24 * D + T * D, 2.0);
+        (x[16], x[32]) = (f32::from_bits(9), f32::from_bits(9));
+        let xch = g.upload(&x).unwrap();
+        for t in 0..T {
+            let at = (t * D * 4) as u64;
+            g.launch(k("combine_post_pre_norm"), (1, 1, 1), 1024, 0, &[Arg::P(a.ptr + at), Arg::P(out0.ptr + at), Arg::P(xch.ptr + at), Arg::I(d), Arg::I(1), Arg::I(1), Arg::P(h2.ptr + 4 * at), Arg::P(mixes.ptr + (t * 96) as u64), Arg::P(w.ptr), Arg::P(x2.ptr + at), Arg::F(eps), Arg::I(1)]).unwrap();
+        }
+        g.launch_cluster(k("combine_tail_cl"), (8 * T as u32, 1, 1), 128, 0, &[Arg::P(a.ptr), Arg::P(out0.ptr), Arg::P(xch.ptr), Arg::I(d), Arg::I(1), Arg::P(h1.ptr), Arg::P(mixes.ptr), Arg::P(w.ptr), Arg::P(x1.ptr), Arg::F(eps), Arg::I(1), Arg::I(1), Arg::I(9)], 8).unwrap();
+        assert_eq!((diff(&g, &h1, &h2, T * 4 * D), diff(&g, &x1, &x2, T * D)), (0, 0), "join, round {round}: streams, input");
+    }
+}

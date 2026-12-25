@@ -263,6 +263,9 @@ VRAM. It changes the model's routing (logged at load); off by default.
   cgroup-restricted hosts ([settings](settings.md#cpu-placement)).
 - **Exchange and step.** The decode tail and router are fused, the expert exchange is zero-copy, and the argmax and
   step slice run in one pass (`LUMA_FUSE_TAIL`, `LUMA_ROUTER_FUSE`, `LUMA_XCH_ZCOPY`, `LUMA_STEP_OPT`; bit-exact).
+  On sm_90 and later the two layer tails (the streams' update after the attention, and after the experts) run over a
+  cluster of eight blocks a token, and the second is launched while the experts still run: it holds all it needs but
+  their sums, waits for GPU1's flag and the CPU's itself, and reads the sums the moment they are there.
 - **Indexer.** Decode's index layers score only the candidate blocks' keys (`LUMA_IDX_CAND`), `LUMA_IDX_QP` query
   pairs per scoring block, with the query chain on the main stream right after qr (`LUMA_IDX_QFIRST`); dedicated
   single-token scoring and fused indexer / compressor kernels (`LUMA_IDX_OPT`, `LUMA_IDX_FUSE`) are bit-exact.
