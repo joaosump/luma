@@ -996,6 +996,14 @@ impl Gpu {
         self.launch_on(s.0, k, grid, block, smem, args, 1)
     }
 
+    /// `f`'s launches go to `s`
+    pub fn on_bg<R>(&self, s: &BgStream, f: impl FnOnce() -> R) -> R {
+        let was = self.cur.replace(s.0);
+        let r = f();
+        self.cur.set(was);
+        r
+    }
+
     /// record `e` on `s`
     pub fn record_bg(&self, e: Event, s: &BgStream) -> Result<()> {
         unsafe { check(cu::cuEventRecord(e.0, s.0), "cuEventRecord") }

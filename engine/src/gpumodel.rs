@@ -3052,6 +3052,9 @@ impl<'m> GpuModel<'m> {
         if want_l2pf && !l2pf_early {
             self.l2_prefetch_attn(li + 1)?;
         }
+        if li + 1 == c.n_layers {
+            self.ds_ahead(1)?;
+        }
         self.ev(li, 4)?;
         let use1 = self.exp1.is_some();
         let split1 = use1 && self.g1_split_layer;
@@ -4493,6 +4496,14 @@ impl<'m> GpuModel<'m> {
     fn ds_feature(&self, li: usize, h: u64, t: usize) -> Result<()> {
         let Some(n) = self.ds.as_ref() else { return Ok(()) };
         n.layers.iter().position(|&l| l == li).map_or(Ok(()), |i| n.feature(&self.g, h, false, i, t, n.dst()))
+    }
+
+    /// LUMA_DSPARK: what the draft model takes from the `t` tokens, beside the last layer's wait for the CPU (`Dspark::ahead`)
+    fn ds_ahead(&mut self, t: usize) -> Result<()> {
+        let (Some(n), Some((ev, s))) = (self.ds.as_mut(), self.l2pf_ld.as_ref()) else { return Ok(()) };
+        self.g.record(*ev, false)?;
+        self.g.wait_bg(*ev, s)?;
+        n.ahead(&self.g, s, t)
     }
 
     pub fn has_dspark(&self) -> bool {

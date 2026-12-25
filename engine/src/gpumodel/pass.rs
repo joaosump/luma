@@ -712,6 +712,9 @@ impl GpuModel<'_> {
         if l2pf && !early {
             self.l2_prefetch_attn(li + 1)?;
         }
+        if li + 1 == c.n_layers {
+            self.ds_ahead(t)?;
+        }
         self.hc_join()?;
         let use1 = self.exp1.is_some();
         let (nw, round) = if li + 1 < c.n_layers { (self.layers[li + 1].attn_norm.ptr, 1) } else { (self.out_norm.ptr, 0) };

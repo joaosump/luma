@@ -95,8 +95,12 @@ pub(super) struct Dspark {
     rings: Buf,
     base: usize,
     next: usize,
-    /// rows of `feat` not in the rings yet, their positions from `next` on
+    /// rows of `feat` the rings do not count yet, their positions from `next` on
     kept: usize,
+    /// of these, the first that are in the rings already (`ahead`), once `ahead_ev` is reached where `pending`
+    done: usize,
+    ahead_ev: crate::gpu::Event,
+    pending: bool,
     /// f32 [KEPT][layers x d]
     feat: Buf,
     /// a prompt's last rows, the same
@@ -150,7 +154,7 @@ impl Dspark {
     /// `noise`: the embedding of the token that stands for one to be guessed. None: this GPU has no FP4 tensor cores
     pub(super) fn load(g: &Gpu, c: &crate::model::Config, dir: &std::path::Path, embed: impl Fn(usize, &mut [f32])) -> Result<Option<Dspark>> {
         let mut k = HashMap::new();
-        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_gate_up", "ds_glu", "ds_down", "ds_pick_blocks", "ds_pick", "ds_mean", "ds_mean_hb"] {
+        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_gate_up", "ds_glu", "ds_down", "ds_pick_blocks", "ds_pick", "ds_mean", "ds_mean_hb", "ds_start"] {
             let Some(f) = g.kernel_120a(n)? else { return Ok(None) };
             k.insert(n, f);
         }
@@ -262,6 +266,9 @@ impl Dspark {
             base: 0,
             next: 0,
             kept: 0,
+            done: 0,
+            ahead_ev: g.event()?,
+            pending: false,
             feat: fz(KEPT * nl * d)?,
             tail: fz(WINDOW * nl * d)?,
             x: fz(ROWS * d)?,
@@ -351,8 +358,9 @@ impl Dspark {
     pub(super) fn room(&mut self, g: &Gpu, pos: usize, t: usize) -> Result<()> {
         if self.next + self.kept != pos {
             // (the conversation resumed elsewhere)
-            (self.base, self.next, self.kept) = (pos, pos, 0);
+            (self.base, self.next, self.kept, self.done) = (pos, pos, 0, 0);
         }
+        self.settle(g)?;
         if self.kept + t > KEPT { self.flush(g) } else { Ok(()) }
     }
 
@@ -368,6 +376,25 @@ impl Dspark {
     /// Of the last `t` tokens read the first `keep` stay
     pub(super) fn keep(&mut self, keep: usize, t: usize) {
         self.kept -= t - keep;
+        self.done = self.done.min(self.kept);
+    }
+
+    /// The `t` tokens the target is reading, their features complete, into the rings on the background stream `bg`, before it
+    /// is known which of them stay: the others' slots are written again before a draft reads them
+    pub(super) fn ahead(&mut self, g: &Gpu, bg: &crate::gpu::BgStream, t: usize) -> Result<()> {
+        if self.done < self.kept || t > ROWS {
+            return Ok(());
+        }
+        let feat = self.feat.ptr + (self.kept * self.row()) as u64;
+        g.on_bg(bg, || self.context(g, feat, t, self.next + self.kept))?;
+        g.record_bg(self.ahead_ev, bg)?;
+        (self.done, self.pending) = (self.kept + t, true);
+        Ok(())
+    }
+
+    /// The main stream goes on behind `ahead`
+    fn settle(&mut self, g: &Gpu) -> Result<()> {
+        if std::mem::take(&mut self.pending) { g.wait(self.ahead_ev, false) } else { Ok(()) }
     }
 
     /// where row `r` of a prompt's end goes
@@ -377,37 +404,44 @@ impl Dspark {
 
     /// The features of a prompt's last `t` tokens are in `tail`, from position `at` on
     pub(super) fn prompt(&mut self, g: &Gpu, at: usize, t: usize) -> Result<()> {
+        self.settle(g)?;
         if self.next + self.kept == at {
             self.flush(g)?;
         } else {
             (self.base, self.next) = (at, at);
         }
-        self.kept = 0;
+        (self.kept, self.done) = (0, 0);
         for r in (0..t).step_by(ROWS) {
-            self.context(g, self.tail.ptr + (r * self.row()) as u64, ROWS.min(t - r))?;
+            self.context(g, self.tail.ptr + (r * self.row()) as u64, ROWS.min(t - r), self.next + r)?;
         }
+        self.advance(t);
         Ok(())
     }
 
     fn flush(&mut self, g: &Gpu) -> Result<()> {
-        for r in (0..self.kept).step_by(ROWS) {
-            self.context(g, self.feat.ptr + (r * self.row()) as u64, ROWS.min(self.kept - r))?;
+        self.settle(g)?;
+        for r in (self.done..self.kept).step_by(ROWS) {
+            self.context(g, self.feat.ptr + (r * self.row()) as u64, ROWS.min(self.kept - r), self.next + r)?;
         }
-        self.kept = 0;
+        self.advance(self.kept);
+        (self.kept, self.done) = (0, 0);
         Ok(())
     }
 
-    /// t rows of features at `feat` into the rings
-    fn context(&mut self, g: &Gpu, feat: u64, t: usize) -> Result<()> {
+    /// The rings count `t` more rows
+    fn advance(&mut self, t: usize) {
+        self.next += t;
+        self.base = self.base.max(self.next.saturating_sub(WINDOW));
+    }
+
+    /// t rows of features at `feat` into the rings, from position `pos` on
+    fn context(&self, g: &Gpu, feat: u64, t: usize, pos: usize) -> Result<()> {
         let (d, z) = (self.d, self.stages.len());
         self.slices(g, feat, self.main_proj.k, self.main_proj.k, t)?;
         self.gemv(g, &self.main_proj, self.q.ptr, self.s.ptr, self.x.ptr, t, self.main_proj.k, d)?;
         self.norm_slices(g, self.x.ptr, d, d, &self.main_norm, t)?;
         self.gemv(g, &self.ctx_kv, self.q.ptr, self.s.ptr, self.y.ptr, t, d, z * HD)?;
-        self.go(g, "ds_kv", (t as u32, z as u32, 1), HD as u32, 0, &[Arg::P(self.y.ptr), i(z * HD), Arg::P(self.kv_norm.ptr), Arg::P(self.rings.ptr), i(RING), i(self.next), Arg::F(self.eps)])?;
-        self.next += t;
-        self.base = self.base.max(self.next.saturating_sub(WINDOW));
-        Ok(())
+        self.go(g, "ds_kv", (t as u32, z as u32, 1), HD as u32, 0, &[Arg::P(self.y.ptr), i(z * HD), Arg::P(self.kv_norm.ptr), Arg::P(self.rings.ptr), i(RING), i(pos), Arg::F(self.eps)])
     }
 
     fn slices(&self, g: &Gpu, x: u64, ldx: usize, k: usize, t: usize) -> Result<()> {
@@ -485,9 +519,13 @@ impl Dspark {
         let m = &self.markov_host[next as usize * RANK..(next as usize + 1) * RANK];
         self.host.as_mut_slice::<u16>()[64..64 + RANK].copy_from_slice(m);
         embed(&mut self.host.as_mut_slice::<f32>()[1024..1024 + d]);
-        g.htod(self.markov.ptr + (self.v * RANK * 2) as u64, &self.host.as_slice::<u16>()[64..64 + RANK])?;
-        g.htod(self.x0.ptr, &self.host.as_slice::<f32>()[1024..1024 + d])?;
-        self.go(g, "hc_bcast", ((d as u32).div_ceil(256), tu, 1), 256, 0, &[Arg::P(self.x0.ptr), Arg::P(self.h.ptr), i(d), Arg::I(4)])?;
+        // a guess's row of `markov` (its id in the draft vocabulary) behind the blocks' results: first the newest token's, row v
+        let n = self.v.div_ceil(PICKS);
+        let prev = self.pick.ptr + (16 * n) as u64;
+        self.host.as_mut_slice::<i32>()[2 * GUESSES] = self.v as i32;
+        // (read by a kernel: copies would queue for the copy engine behind the experts' uploads)
+        let host = |b: usize| Arg::P(self.host_dev + b as u64);
+        self.go(g, "ds_start", ((d as u32).div_ceil(256), tu, 1), 256, 0, &[host(4 * 1024), Arg::P(self.x0.ptr), Arg::P(self.h.ptr), i(d), host(2 * 64), at(&self.markov, self.v * RANK * 2), i(RANK / 2), host(4 * 2 * GUESSES), Arg::P(prev)])?;
         self.go(g, "hc_pre_rms_rows", (tu, 1, 1), 1024, 0, &[Arg::P(self.h.ptr), Arg::P(self.mix0.ptr), Arg::P(self.attn_norm.ptr), Arg::P(self.x.ptr), i(d), Arg::F(self.eps)])?;
         let (mix_a, mix_f) = (self.mix.ptr, self.mix.ptr + (ROWS * 24 * 4) as u64);
         let (q, s) = (self.q.ptr, self.s.ptr);
@@ -521,11 +559,6 @@ impl Dspark {
         }
         self.slices(g, self.x.ptr, d, d, t)?;
         self.gemv(g, &self.head, q, s, self.y.ptr, t, d, self.v)?;
-        let n = self.v.div_ceil(PICKS);
-        // a guess's row of `markov` (its id in the draft vocabulary) behind the blocks' results
-        let prev = self.pick.ptr + (16 * n) as u64;
-        self.host.as_mut_slice::<i32>()[2 * GUESSES] = self.v as i32;
-        g.htod(prev, &self.host.as_slice::<i32>()[2 * GUESSES..2 * GUESSES + 1])?;
         for j in 0..t {
             self.go(g, "ds_pick_blocks", (n as u32, 1, 1), 256, 0, &[at(&self.y, j * self.v * 4), Arg::P(self.markov_head.ptr), Arg::P(self.markov.ptr), Arg::P(prev), Arg::P(self.pick.ptr), i(self.v)])?;
             self.go(g, "ds_pick", (1, 1, 1), 1024, 0, &[Arg::P(self.pick.ptr), Arg::P(self.ids.ptr), i(n), Arg::P(prev), Arg::P(self.host_dev + (8 * j) as u64)])?;
@@ -569,13 +602,14 @@ mod tests {
         // rows 172 .. 300 as a prompt's end, then one by one
         g.htod_sync(n.tail.ptr, &feats[..128 * w]).unwrap();
         n.prompt(&g, first, 128).unwrap();
-        let (mut same, mut off) = (0, 0f32);
+        let (mut same, mut off, mut all) = (0, 0f32, vec![]);
         for (r, &t) in tok.iter().enumerate() {
             let pos = 300 + r;
             n.room(&g, pos, 1).unwrap();
             g.htod_sync(n.dst(), &feats[(pos - first) * w..(pos - first + 1) * w]).unwrap();
             n.read(1);
             let got = n.draft(&g, pos + 1, t, |x| x.copy_from_slice(&embed[r * d..(r + 1) * d])).unwrap().unwrap();
+            all.push(got.map(|x| (x.tok, x.p.to_bits())));
             if r < 4 {
                 let kv = g.download::<u16>(n.rings.ptr + ((pos % RING) * HD * 2) as u64, HD).unwrap();
                 let (e, s) = kv.iter().zip(&bf("kv0")[r * HD..]).fold((0f32, 0f32), |(e, s), (a, b)| (e + (half::bf16::from_bits(*a).to_f32() - b).powi(2), s + b * b));
@@ -590,6 +624,22 @@ mod tests {
             }
         }
         println!("{same} of {} guesses as PyTorch's, probabilities within {off:.3}", 3 * tok.len());
+        // the same rows again, each read ahead with two behind it that do not stay: the same guesses, bit for bit
+        let bg = g.bg_stream().unwrap();
+        g.htod_sync(n.tail.ptr, &feats[..128 * w]).unwrap();
+        n.prompt(&g, first, 128).unwrap();
+        for (r, &t) in tok.iter().enumerate() {
+            let pos = 300 + r;
+            n.room(&g, pos, 3).unwrap();
+            let rows = [pos - first, r, r + 7].map(|x| &feats[x * w..(x + 1) * w]).concat();
+            g.htod_sync(n.dst(), &rows).unwrap();
+            n.ahead(&g, &bg, 3).unwrap();
+            assert_eq!(n.done, n.kept + 3, "row {r} was not read ahead");
+            n.read(3);
+            n.keep(1, 3);
+            let got = n.draft(&g, pos + 1, t, |x| x.copy_from_slice(&embed[r * d..(r + 1) * d])).unwrap().unwrap();
+            assert_eq!(got.map(|x| (x.tok, x.p.to_bits())), all[r], "row {r} read ahead");
+        }
         let t0 = std::time::Instant::now();
         for k in 0..300 {
             let pos = 332 + 2 * k;

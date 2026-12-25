@@ -164,6 +164,22 @@ __device__ __forceinline__ void slice32(float v, unsigned *q, uint8_t *s, int ld
   }
 }
 
+// A call's inputs, the first three from mapped host memory: the newest token's embedding x [d] into the four streams of row 0, h [T][4][d], and of
+// the other rows the guesses' (x0 [T][d]); `mw` words of the token's row of the last-token matrix; one more word. Grid (ceil(d / 256), T),
+// block 256
+extern "C" __global__ void ds_start(const unsigned *x, const unsigned *x0, unsigned *h, int d, const unsigned *m, unsigned *mo, int mw,
+                                    const unsigned *one, unsigned *oo) {
+  pdl_entry();
+  const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+  const bool more = blockIdx.x == 0 && t == 0;
+  const unsigned v = i < d ? __ldcg(t ? x0 + (size_t)t * d + i : x + i) : 0u, w = more && i < mw ? __ldcg(m + i) : 0u;
+  if (i < d)
+#pragma unroll
+    for (int s = 0; s < 4; s++) h[((size_t)t * 4 + s) * d + i] = v;
+  if (more && i < mw) mo[i] = w;
+  if (more && i == 0) *oo = __ldcg(one);
+}
+
 // x [T][ldx], k values of it -> columns 2t, 2t + 1. Grid (ceil(k / 256), T), block 256
 extern "C" __global__ void ds_slices(const float *x, int ldx, int k, unsigned *q, uint8_t *s) {
   pdl_entry();
