@@ -205,7 +205,7 @@ fn attention() {
 
 #[test]
 fn router_and_picks() {
-    let Some((g, [gate, route, blocks, pick])) = gpu(["ds_gate", "ds_route", "ds_pick_blocks", "ds_pick"]) else { return };
+    let Some((g, [gate, route, blocks, pick, below])) = gpu(["ds_gate", "ds_route", "ds_pick_blocks", "ds_pick", "ds_below"]) else { return };
     let mut r = Rng(0xfeed_beef_cafe_f00d);
     let bf = |v: &[f32]| -> Vec<half::bf16> { v.iter().map(|&x| half::bf16::from_f32(x)).collect() };
     let (e, d, t, scale) = (128usize, 5120usize, 3usize, 1.5f32);
@@ -247,14 +247,24 @@ fn router_and_picks() {
             let all: Vec<f32> = logits.iter().zip(&bias).map(|(a, b)| a + b).collect();
             let (mb, eb, ib, lb, pb) = (g.upload(&mh).unwrap(), g.upload(&me).unwrap(), g.upload(&ids).unwrap(), g.upload(&logits).unwrap(), g.upload(&[prev]).unwrap());
             let n = v.div_ceil(64);
-            let part = g.alloc_zeroed(n * 16).unwrap();
-            g.launch(blocks, (n as u32, 1, 1), 256, 0, &[Arg::P(lb.ptr), Arg::P(mb.ptr), Arg::P(eb.ptr), Arg::P(pb.ptr), Arg::P(part.ptr), i(v)]).unwrap();
+            let (part, val, sums) = (g.alloc_zeroed(n * 16).unwrap(), g.alloc_zeroed(v * 4).unwrap(), g.alloc_zeroed(16 * 4).unwrap());
+            g.launch(blocks, (n as u32, 1, 1), 256, 0, &[Arg::P(lb.ptr), Arg::P(mb.ptr), Arg::P(eb.ptr), Arg::P(pb.ptr), Arg::P(part.ptr), i(v), Arg::P(val.ptr)]).unwrap();
             g.launch(pick, (1, 1, 1), 1024, 0, &[Arg::P(part.ptr), Arg::P(ib.ptr), i(n), Arg::P(pb.ptr), Arg::P(host.dev_ptr(&g).unwrap())]).unwrap();
+            g.launch(below, (8, 1, 1), 1024, 0, &[Arg::P(val.ptr), Arg::P(ib.ptr), Arg::P(pb.ptr), i(v), Arg::P(sums.ptr)]).unwrap();
             g.sync().unwrap();
             let best = (0..v).max_by(|&a, &b| all[a].total_cmp(&all[b])).unwrap();
             let p = 1.0 / all.iter().map(|x| ((x - all[best]) as f64).exp()).sum::<f64>();
             assert_eq!((best, g.download::<i32>(pb.ptr, 1).unwrap()[0], host.as_slice::<i32>()[0]), (top, top as i32, ids[top]));
             assert!((host.as_slice::<f32>()[1] as f64 - p).abs() < 1e-4, "{} {p}", host.as_slice::<f32>()[1]);
+            // every value kept; the lower ids' and the squares' sums around the token picked
+            near(&g.download::<f32>(val.ptr, v).unwrap(), &all, 1e-4, "values");
+            let part = g.download::<f32>(sums.ptr, 16).unwrap();
+            let share = |x: f32| ((x - all[best]) as f64).exp();
+            let (l, q) = (all[..best].iter().map(|&x| share(x)).sum::<f64>(), all.iter().map(|&x| share(x).powi(2)).sum::<f64>());
+            for (k, want) in [l, q].into_iter().enumerate() {
+                let got: f64 = (0..8).map(|b| part[2 * b + k] as f64).sum();
+                assert!((got - want).abs() <= 1e-3 * want.max(1e-3), "sum {k}: {got} {want}");
+            }
             logits[top] = 0.0;
         }
     }
