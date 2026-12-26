@@ -17,6 +17,50 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.9.1 - 2026-12-26
+
+DeepSeek V4.1 Flash decodes faster with the same outputs, reads prompts sooner, and keeps its conversations on disk through restarts
+and updates. On the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5):
+
+| | v1.9.0 | v1.9.1 | |
+|---|---:|---:|---:|
+| Replies in agentic coding conversations, 28,877 tokens, the same in both | 110.2 tok/s | 119.3 tok/s | +8.3% |
+| First token of a turn with 100 to 1,000 new tokens (35 turns) | 512 ms | 501 ms | -2.1% |
+| First token of a turn with 2,049 to 16,384 new tokens (8 turns) | 1,679 ms | 1,546 ms | -7.9% |
+| A prompt of 57,820 tokens | 6.49 s | 6.10 s | -6.0% |
+
+Measured with `LUMA_PF_CHUNK_ADAPT=61440 LUMA_HYBRID_MAX=61440` and a draft vocabulary that follows the conversation.
+
+- DeepSeek decode, the same outputs:
+  - GPU1 reads each layer's picks, weights and expert input from host memory once, in the kernel that waits for the route, in
+    passes of several tokens too.
+  - The kernels between a layer's experts and the next layer's attention run over a cluster of blocks, and the sum of the experts is
+    launched while they still run (compute capability 9.0 and later).
+  - A sampled token is drawn from prefix sums instead of by a walk over the vocabulary, for all tokens of a pass at once. The same
+    seed gives the same tokens.
+  - A draft call reads the target's tokens ahead, beside the last layer's wait for the CPU.
+  - The experts of all tokens of a pass are picked at once. Attention and the fused experts' kernels ask for all their inputs before
+    they use one.
+- DeepSeek: the draft model's vocabulary follows the conversation where a pack has `words.safetensors` (418 MB, made by
+  `quant/dspark_pack.py`): words of the conversation replace the least frequent of its own. Drafts change no reply.
+- DeepSeek: a request that samples at temperature 1 over the whole vocabulary has its next draws known, and the draft model's guesses
+  are judged by them: more of those sent are right.
+- DeepSeek: `LUMA_ABLATE` files may give each projection a range that is left alone. Files without one work as before.
+- DeepSeek prompts, outputs equal up to rounding:
+  - From the candidate layer on, a prompt's last chunk runs in full only the rows the next layer reads (`LUMA_PF_EXACT_CONE`, on by
+    default).
+  - Prompts of up to 16,384 new tokens copy the experts the next layer will probably pick during its attention, not only those of up
+    to 2,048 (`LUMA_PF_PRESTAGE_AHEAD=16384`).
+  - The first rows of a long first chunk go ahead through the first layers while the Engram rows of the others are still being read
+    (`LUMA_PF_RUN_AHEAD`, on by default).
+  - The buffer of the CPU experts' input takes half the pinned memory.
+- DeepSeek: conversations on disk survive a restart after use. The counts a running server adds to were part of their fingerprint, so
+  every restart after use lost them. They survive an update of the engine too, unless it computes the states differently, and a change
+  of the address, the port, the model's name or the sampling defaults. Conversations saved by earlier versions are read again once.
+- DeepSeek: a text stop ends the reply at the token that completes it. At least one more token was read behind it, which moved the
+  points where experts change places in the requests after it.
+- Version numbers go up in smaller steps from here on: see the top of this file.
+
 ## v1.9.0 - 2026-12-25
 
 DeepSeek V4.1 Flash follows the conversation with the experts its GPUs hold, reads short prompts sooner and spends less of a very
