@@ -420,7 +420,9 @@ not change.
 
 `LUMA_ABLATE=FILE`: a safetensors file of F32 [dim] vectors `blk.{L}.attn`, `blk.{L}.ffn`, `blk.{L}.engram`, each
 v = sqrt(s) r for a unit direction r and strength s; the engine subtracts (v . y) v from that writer's output y, which
-equals the weight edit W - s r r^T W on every matrix writing y. Missing names leave a site unchanged. A request body's
+equals the weight edit W - s r r^T W on every matrix writing y. Missing names leave a site unchanged. An optional
+`NAME.range`, F32 [low, high], is a range of v . y left alone (`ablate_part`): with x = v . y, x - clamp(x, low, high) takes
+the place of x, so a range of [0, 0] is the plain edit. A request body's
 `"ablate": true | false` ([api](api.md#request-extras)) turns it on or off for that request's prefill and decode;
 without the field `LUMA_ABLATE_DEFAULT` (1 = on) decides. Off, no ablation kernel runs: the unablated model's outputs.
 The cache keeps the two apart (an unablated request's cache key is tagged at token 0, so a state computed the other way

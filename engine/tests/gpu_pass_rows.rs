@@ -23,6 +23,13 @@ impl Rng {
     }
 }
 
+/// a vector of LUMA_ABLATE and the range it leaves alone, in every third round none
+fn ablation(r: &mut Rng, round: usize) -> Vec<f32> {
+    let mut v = r.vec(D, 0.2);
+    v.extend([[0.0, 0.0], [-3.0, 5.0], [2.0, 9.0]][round % 3]);
+    v
+}
+
 /// u32 words of `a` and `b` that differ
 fn diff(g: &Gpu, a: &Buf, b: &Buf, words: usize) -> usize {
     let (a, b): (Vec<u32>, Vec<u32>) = (g.download(a.ptr, words).unwrap(), g.download(b.ptr, words).unwrap());
@@ -41,7 +48,7 @@ fn tails_match_decode() {
         let h0 = r.bf16(T * 4 * D, 6.0);
         let (h1, h2, h3) = (g.upload(&h0).unwrap(), g.upload(&h0).unwrap(), g.upload(&h0).unwrap());
         let (a, out0, mixes, w) = (g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * 24, 1.0)).unwrap(), g.upload(&r.vec(D, 1.5)).unwrap());
-        let v = g.upload(&r.vec(D, 0.2)).unwrap();
+        let v = g.upload(&ablation(&mut r, round)).unwrap();
         let vp = if round % 2 == 0 { v.ptr } else { 0 };
         let out = || g.alloc_zeroed(T * D * 4).unwrap();
         let (x1, x2, x3, hx1, hx2) = (out(), out(), out(), out(), out());
@@ -319,7 +326,7 @@ fn clustered_tails_match() {
     for round in 0..600 {
         let h0 = r.bf16(T * 4 * D, 6.0);
         let (h1, h2) = (g.upload(&h0).unwrap(), g.upload(&h0).unwrap());
-        let (a, out0, mixes, w, v) = (g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * 24, 1.0)).unwrap(), g.upload(&r.vec(D, 1.5)).unwrap(), g.upload(&r.vec(D, 0.2)).unwrap());
+        let (a, out0, mixes, w, v) = (g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * D, 2.0)).unwrap(), g.upload(&r.vec(T * 24, 1.0)).unwrap(), g.upload(&r.vec(D, 1.5)).unwrap(), g.upload(&ablation(&mut r, round)).unwrap());
         let v = if round % 4 == 0 { 0 } else { v.ptr };
         let out = || g.alloc_zeroed(T * D * 4).unwrap();
         let (x1, x2, hx1, hx2) = (out(), out(), out(), out());

@@ -1459,6 +1459,10 @@ extern "C" __global__ void hc_pre_rms_rows_hb(const __nv_bfloat16 *h, const floa
   hc_pre_rms_body(h, mixes, w, out, d, eps);
 }
 
+// What LUMA_ABLATE takes out of a projection s = v . y: all of it, or with a range [v[d], v[d + 1]] left alone what lies beyond
+// its nearer end (0, 0: no range)
+__device__ __forceinline__ float ablate_part(float s, const float *v, int d) { return s - fminf(fmaxf(s, v[d]), v[d + 1]); }
+
 // [DS-P37] LUMA_PF_ATTN_FUSE: fused ablate_rows(ABL_ATTN, round=0) + hc_post(h, a, mix_a) + hc_pre(h, mix_a -> x) +
 // rmsnorm(x, ffn_norm -> x_out, round=1) in one pass (d <= 6144). `a` is dead after hc_post so not written back.
 // Bit-exact to the four separate launches (same block=1024 block_sum trees, static unrolled register arrays).
@@ -1484,7 +1488,7 @@ __device__ __forceinline__ void attn_tail_body(H *h, const float *a, const float
         s += abl_v[i] * v;
       }
     }
-    s = block_sum(s, sh);
+    s = ablate_part(block_sum(s, sh), abl_v, d);
 #pragma unroll
     for (int e = 0; e < 6; e++) {
       const int i = threadIdx.x + e * 1024;
@@ -1577,7 +1581,8 @@ extern "C" __global__ void gather_rows_xb_b(const __nv_bfloat16 *x, const unsign
 }
 
 // LUMA_ABLATE: directional ablation of a residual writer's output, y[t] -= (v . y[t]) v, v = sqrt(s) r
-// (r the unit direction, s the strength): the same as the weight edit W - s r r^T W on every matrix writing y.
+// (r the unit direction, s the strength): the same as the weight edit W - s r r^T W on every matrix writing y. v[d], v[d + 1]: the
+// range of v . y left alone (ablate_part).
 // round: bf16 result. grid T, block 1024, rows ldy floats apart
 extern "C" __global__ void ablate_rows(float *y, const float *v, int d, int ldy, int round) {
   pdl_entry();
@@ -1585,7 +1590,7 @@ extern "C" __global__ void ablate_rows(float *y, const float *v, int d, int ldy,
   float *yt = y + (size_t)blockIdx.x * ldy;
   float s = 0.f;
   for (int i = threadIdx.x; i < d; i += blockDim.x) s += v[i] * yt[i];
-  s = block_sum(s, sh);
+  s = ablate_part(block_sum(s, sh), v, d);
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
     float o = yt[i] - s * v[i];
     yt[i] = round ? bf16r(o) : o;
@@ -5049,7 +5054,7 @@ extern "C" __global__ __launch_bounds__(1024) void ablate_post_pre_norm_rows(
         s += vv * av;
       }
     }
-    s = block_sum(s, sh);
+    s = ablate_part(block_sum(s, sh), v, d);
   }
   float ss = 0.f;
 #pragma unroll
@@ -5374,7 +5379,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void ablate_post_pre_norm(
         s += vv * av;
       }
     }
-    s = block_sum(s, sh);
+    s = ablate_part(block_sum(s, sh), v, d);
   }
   float ss = 0.f;
 #pragma unroll
@@ -5470,7 +5475,7 @@ extern "C" __global__ void ablate_tail_cl(float *__restrict__ h, const float *a,
 #pragma unroll
     for (int j = 0; j < TAIL_N; j++)
       if (tid + j * 1024 < d) s = fmaf(vi[j], ax[j], s);
-    s = tail_sum(s, sh[0]);
+    s = ablate_part(tail_sum(s, sh[0]), v, d);
   }
   float ss = 0.f;
 #pragma unroll

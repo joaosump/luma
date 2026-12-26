@@ -156,6 +156,10 @@ strength s (DeepSeek: shape `[dim]`; Qwen: `[dim]` or `[rank, dim]` with up to 1
 subtracts (v . y) v from that site's output y, which equals the weight edit W - s r r^T W on every matrix writing y.
 Names that match no site stop the load; missing names leave a site unchanged.
 
+DeepSeek V4.1 Flash's file may also hold `NAME.range` beside a vector, F32 `[low, high]`: a projection v . y within that range is left
+alone, and beyond it only the part past the nearer end counts. With the range that ordinary text shows at each site, the ablation
+acts only where the component stands out, and the rest of the model's behaviour changes less.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `LUMA_ABLATE` | off | The ablation file. A request body's `"ablate": true` or `false` (chat completions, messages, responses) turns it on or off for that request; the conversation cache keeps ablated and unablated states apart. Without `LUMA_ABLATE` the field is ignored. DeepSeek V4.1 Flash refuses it together with `LUMA_DEFER` |

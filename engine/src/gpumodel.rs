@@ -1130,27 +1130,39 @@ const ABL_ENGRAM: usize = 2;
 /// LUMA_ABLATE=FILE: a safetensors file of F32 [dim] vectors `blk.{L}.attn`, `blk.{L}.ffn`, `blk.{L}.engram`,
 /// each v = sqrt(s) r for a unit direction r and strength s; the engine subtracts (v . y) v from that writer's output y,
 /// which equals the weight edit W - s r r^T W (abliteration) on every matrix writing y (for the FFN: the shared
-/// expert's and all routed experts' down projections). Missing names leave a site unchanged. Empty without the variable.
+/// expert's and all routed experts' down projections). `NAME.range`, F32 [low, high]: v . y within it is left alone, beyond it only
+/// what is past the nearer end counts. Missing names leave a site unchanged. Empty without the variable.
 fn load_ablate(g: &Gpu, c: &crate::model::Config) -> Result<Vec<[Option<Buf>; 3]>> {
     let Some(path) = std::env::var_os("LUMA_ABLATE") else { return Ok(vec![]) };
     anyhow::ensure!(crate::handoff::defer().is_none(), "LUMA_ABLATE: not with LUMA_DEFER (its deferred experts bypass the FFN output)");
     let st = crate::safetensors::SafeTensors::open_file(std::path::Path::new(&path))?;
     let mut out = Vec::with_capacity(c.n_layers);
-    let mut used = 0;
+    let (mut used, mut ranges) = (0, 0);
     for li in 0..c.n_layers {
         let mut sites: [Option<Buf>; 3] = [None, None, None];
         for (si, name) in ["attn", "ffn", "engram"].into_iter().enumerate() {
             let Some(t) = st.tensors.get(&format!("blk.{li}.{name}")) else { continue };
             anyhow::ensure!(t.dtype == "F32" && t.shape == [c.dim], "LUMA_ABLATE: blk.{li}.{name} is {} {:?}, F32 [{}] expected", t.dtype, t.shape, c.dim);
             anyhow::ensure!(si != ABL_ENGRAM || c.engram_layers.contains(&li), "LUMA_ABLATE: blk.{li}.engram on a layer without Engram");
-            let v: Vec<f32> = st.bytes(t).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let f32s = |t| st.bytes(t).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<f32>>();
+            let mut v = f32s(t);
+            // the range left alone, behind the vector
+            v.extend(match st.tensors.get(&format!("blk.{li}.{name}.range")) {
+                Some(t) => {
+                    let r = f32s(t);
+                    anyhow::ensure!(t.dtype == "F32" && r.len() == 2 && r[0] <= r[1], "LUMA_ABLATE: blk.{li}.{name}.range is {} {:?} {r:?}, F32 [low, high] expected", t.dtype, t.shape);
+                    (used, ranges) = (used + 1, ranges + 1);
+                    r
+                }
+                None => vec![0.0; 2],
+            });
             sites[si] = Some(g.upload(&v)?);
             used += 1;
         }
         out.push(sites);
     }
     anyhow::ensure!(used == st.tensors.len(), "LUMA_ABLATE: {used} of {} tensors in {} name a site", st.tensors.len(), path.to_string_lossy());
-    eprintln!("LUMA_ABLATE: {used} writer sites from {}", path.to_string_lossy());
+    eprintln!("LUMA_ABLATE: {} writer sites ({ranges} with a range left alone) from {}", used - ranges, path.to_string_lossy());
     Ok(out)
 }
 
