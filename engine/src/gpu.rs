@@ -8,6 +8,46 @@ use cudarc::driver::sys as cu;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_void};
 
+/// A CUDA driver API error returned by `check`. `fatal` marks sticky context-poisoning errors
+/// (e.g. `CUDA_ERROR_LAUNCH_FAILED`, `CUDA_ERROR_ILLEGAL_ADDRESS`) from which the process cannot recover.
+#[derive(Debug)]
+pub struct CudaError {
+    pub code: cu::CUresult,
+    pub fatal: bool,
+    text: String,
+}
+
+impl std::fmt::Display for CudaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for CudaError {}
+
+pub fn is_fatal_code(r: cu::CUresult) -> bool {
+    use cu::CUresult::*;
+    matches!(
+        r,
+        CUDA_ERROR_LAUNCH_FAILED
+            | CUDA_ERROR_ILLEGAL_ADDRESS
+            | CUDA_ERROR_ILLEGAL_INSTRUCTION
+            | CUDA_ERROR_HARDWARE_STACK_ERROR
+            | CUDA_ERROR_MISALIGNED_ADDRESS
+            | CUDA_ERROR_INVALID_ADDRESS_SPACE
+            | CUDA_ERROR_INVALID_PC
+            | CUDA_ERROR_ASSERT
+            | CUDA_ERROR_ECC_UNCORRECTABLE
+            | CUDA_ERROR_CONTEXT_IS_DESTROYED
+            | CUDA_ERROR_UNKNOWN
+    )
+}
+
+/// True if any cause in `err`'s chain is a fatal CUDA context error.
+pub fn is_fatal_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| c.downcast_ref::<CudaError>().is_some_and(|e| e.fatal))
+}
+
 pub fn check(r: cu::CUresult, what: &str) -> Result<()> {
     if r == cu::CUresult::CUDA_SUCCESS {
         return Ok(());
@@ -15,7 +55,7 @@ pub fn check(r: cu::CUresult, what: &str) -> Result<()> {
     let mut msg: *const std::ffi::c_char = std::ptr::null();
     unsafe { cu::cuGetErrorString(r, &mut msg) };
     let text = if msg.is_null() { format!("{r:?}") } else { unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned() };
-    bail!("{what}: {text}")
+    Err(anyhow::Error::new(CudaError { code: r, fatal: is_fatal_code(r), text: format!("{what}: {text}") }))
 }
 
 const KERNEL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/luma.fatbin"));
@@ -202,7 +242,7 @@ impl Event {
         match unsafe { cu::cuEventQuery(self.0) } {
             cu::CUresult::CUDA_SUCCESS => Ok(true),
             cu::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
-            e => bail!("cuEventQuery: {e:?}"),
+            e => check(e, "cuEventQuery").map(|()| false),
         }
     }
 

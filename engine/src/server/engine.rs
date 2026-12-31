@@ -187,7 +187,7 @@ pub enum LifeState {
     /// `make` is still building the engine (loading the model): the API answers 503
     Loading,
     Ready,
-    /// `make` failed, or the engine panicked (while loading or serving)
+    /// `make` failed, or the engine panicked / hit a fatal GPU fault (while loading or serving)
     Failed(String),
     /// the engine thread is gone (drained and shut down)
     Stopped,
@@ -365,9 +365,9 @@ impl EngineHandle {
                         lt.set(LifeState::Stopped);
                     }
                     Err(msg) => {
-                        // a panic: the requests it ran in got the error, and so do those still waiting. The engine's
-                        // state is unknown after the unwind, so it is neither shut down nor dropped (either could act
-                        // on that state, or wait on worker threads the unwound step left waiting).
+                        // a panic or fatal GPU fault: the requests it ran in got the error, and so do those still
+                        // waiting. The engine's state is unknown after the failure, so it is neither shut down nor
+                        // dropped (either could act on a poisoned CUDA context, or wait on worker threads left waiting).
                         tracing::error!("{msg}: the engine stopped serving");
                         lt.set(LifeState::Failed(msg.clone()));
                         refuse(&mut rx.try_iter().collect(), &pend, &msg);
@@ -670,8 +670,21 @@ impl Emit for Worker<'_> {
     }
 }
 
-/// One request through `generate`. A panic in it fails the request with the panic's message (an error event, not a
-/// reply that looks finished) and comes back as Err: the engine is not used again.
+/// Sticky GPU/driver faults (e.g. CUDA_ERROR_LAUNCH_FAILED) poison the CUDA context until the process exits.
+fn is_fatal_engine_error(e: &anyhow::Error) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        crate::gpu::is_fatal_error(e)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// One request through `generate`. A panic or fatal CUDA context fault fails the request and comes back as Err: the
+/// engine is not used again and the server exits so a supervisor can restart it cleanly.
 fn run_job(engine: &mut dyn Engine, job: Job, metrics: &Metrics, life: &Arc<Life>, queue: &mut VecDeque<Job>, rx: &std_mpsc::Receiver<Job>) -> Result<(), String> {
     let Some(mut run) = Run::start(&job, metrics, life) else { return Ok(()) };
     let (r, stats) = if job.params.max_new == 0 {
@@ -689,8 +702,12 @@ fn run_job(engine: &mut dyn Engine, job: Job, metrics: &Metrics, life: &Arc<Life
         };
         (r, engine.last_stats())
     };
+    let fatal = r.as_ref().err().filter(|e| is_fatal_engine_error(e)).map(|e| format!("{e:#}"));
     run.finish(r, stats, metrics);
-    Ok(())
+    match fatal {
+        Some(msg) => Err(msg),
+        None => Ok(()),
+    }
 }
 
 /// Refuse the queued requests (the server is shutting down, or the engine failed: `why`).
@@ -767,8 +784,8 @@ fn rss_swap_mb() -> Option<(u64, u64)> {
     Some((mb("VmRSS:")?, mb("VmSwap:").unwrap_or(0)))
 }
 
-/// The engine thread with one slot: the queued requests in order, one `generate` each. Err: a request panicked (its
-/// message); the queue is refused.
+/// The engine thread with one slot: the queued requests in order, one `generate` each. Err: a request panicked or
+/// hit a fatal GPU error (its message); the queue is refused.
 fn serve_one(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &AtomicUsize, metrics: &Metrics, life: &Arc<Life>) -> Result<(), String> {
     let mut queue: VecDeque<Job> = VecDeque::new();
     let mut since = Instant::now();
@@ -815,8 +832,8 @@ struct InSlot {
 /// (one prefill at a time), runs one prefill chunk, then decode rounds: every decoding slot samples and emits a token
 /// and all of them step together (`Engine::slot_step`). While a prompt is being prefilled the rounds between its
 /// chunks take LUMA_DECODE_SHARE (default 0.5) of the chunk's time, so a long prompt slows the other conversations
-/// instead of stopping them. Err: a turn panicked (its message); every request in a slot fails with it and the queue
-/// is refused.
+/// instead of stopping them. Err: a turn panicked or hit a fatal GPU error (its message); every request in a slot
+/// fails with it and the queue is refused.
 fn serve_slots(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &AtomicUsize, metrics: &Metrics, life: &Arc<Life>) -> Result<(), String> {
     let n = engine.slots();
     let share = std::env::var("LUMA_DECODE_SHARE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).max(0.0);
@@ -830,11 +847,11 @@ fn serve_slots(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &Ato
     };
     let mut since = Instant::now();
     loop {
-        let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> bool {
+        let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<bool, String> {
             if queue.is_empty() && slots.iter().all(Option::is_none) {
                 match next_job(engine, rx, pend, life, since) {
                     Some(j) => queue.push_back(j),
-                    None => return false,
+                    None => return Ok(false),
                 }
             }
             while let Ok(j) = rx.try_recv() {
@@ -844,7 +861,7 @@ fn serve_slots(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &Ato
             if life.draining() {
                 refuse(&mut queue, pend, "server shutting down");
                 if slots.iter().all(Option::is_none) {
-                    return false;
+                    return Ok(false);
                 }
             }
             // admit the oldest queued request: one prefill at a time, into a free slot
@@ -868,6 +885,7 @@ fn serve_slots(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &Ato
                             slots[s].as_mut().unwrap().prompt = if job.params.images.is_empty() && job.params.qwen_images.is_empty() { job.prompt } else { keyed(&job.prompt, &job.params).into_owned() };
                             match r {
                                 Ok(cached) => slots[s].as_mut().unwrap().run.admitted(cached),
+                                Err(e) if is_fatal_engine_error(&e) => return Err(format!("{e:#}")),
                                 Err(e) => end(engine, &mut slots, s, Err(e)),
                             }
                         }
@@ -892,6 +910,7 @@ fn serve_slots(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &Ato
                             a.run.progress(engine.slot_done(s));
                             budget = Some(t.elapsed().mul_f64(share));
                         }
+                        Err(e) if is_fatal_engine_error(&e) => return Err(format!("{e:#}")),
                         Err(e) => end(engine, &mut slots, s, Err(e)),
                     }
                 }
@@ -923,6 +942,7 @@ fn serve_slots(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &Ato
                             }
                         }
                     }
+                    Err(e) if is_fatal_engine_error(&e) => return Err(format!("{e:#}")),
                     Err(e) => {
                         let msg = format!("{e:#}");
                         for &(s, _) in &toks {
@@ -938,13 +958,16 @@ fn serve_slots(engine: &mut dyn Engine, rx: &std_mpsc::Receiver<Job>, pend: &Ato
             if slots.iter().all(Option::is_none) {
                 since = Instant::now();
             }
-            true
+            Ok(true)
         }));
+        let turn = match turn {
+            Ok(r) => r,
+            Err(p) => Err(format!("engine panicked: {}", panic_message(&*p))),
+        };
         match turn {
             Ok(true) => {}
             Ok(false) => return Ok(()),
-            Err(p) => {
-                let msg = format!("engine panicked: {}", panic_message(&*p));
+            Err(msg) => {
                 for a in slots.iter_mut().filter_map(Option::take) {
                     a.run.finish(Err(anyhow::anyhow!("{msg}")), GenStats::default(), metrics);
                     pend.fetch_sub(1, Ordering::SeqCst);
@@ -1046,5 +1069,102 @@ mod tests {
         assert!((p - 1.0).abs() < 1e-6);
         assert_eq!(logprobs(&raw, 2, 0).logprob, f32::NEG_INFINITY);
         assert_eq!(logprobs(&raw, 0, 10).top.len(), raw.len());
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fatal_cuda_error_stops_engine_loop() {
+        struct FailingEngine {
+            calls: usize,
+        }
+        impl Engine for FailingEngine {
+            fn generate(&mut self, _prompt: &[u32], _params: &GenParams, _emit: &mut dyn Emit) -> Result<Finish> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    // non-fatal error: engine should keep serving subsequent requests
+                    crate::gpu::check(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY, "cuMemAlloc")?;
+                }
+                // fatal context-poisoning error: engine loop must abort and refuse queued work
+                crate::gpu::check(cudarc::driver::sys::CUresult::CUDA_ERROR_LAUNCH_FAILED, "cuStreamSynchronize")?;
+                Ok(Finish::Stop)
+            }
+        }
+        let (tx, rx) = std_mpsc::channel();
+        let pend = AtomicUsize::new(3);
+        let metrics = Metrics::default();
+        let life = Arc::new(Life::new());
+        let (j1, mut r1) = job(vec![1]);
+        let (j2, mut r2) = job(vec![2]);
+        let (j3, mut r3) = job(vec![3]);
+        tx.send(j1).unwrap();
+        tx.send(j2).unwrap();
+        tx.send(j3).unwrap();
+        drop(tx);
+        let mut eng = FailingEngine { calls: 0 };
+        let res = serve_one(&mut eng, &rx, &pend, &metrics, &life);
+        assert!(res.is_err(), "fatal CUDA error must abort serve_one");
+        assert_eq!(eng.calls, 2, "non-fatal error continued to j2, fatal error on j2 stopped before j3");
+        assert_eq!(pend.load(Ordering::SeqCst), 0);
+        assert!(matches!(r1.try_recv(), Ok(Event::Admitted { cached: 0 })));
+        assert!(matches!(r1.try_recv(), Ok(Event::Error(_))));
+        assert!(matches!(r2.try_recv(), Ok(Event::Admitted { cached: 0 })));
+        assert!(matches!(r2.try_recv(), Ok(Event::Error(_))));
+        assert!(matches!(r3.try_recv(), Ok(Event::Error(_))));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fatal_cuda_error_stops_serve_slots() {
+        struct FailingSlotEngine {
+            prefill_calls: usize,
+            slot_end_calls: usize,
+        }
+        impl Engine for FailingSlotEngine {
+            fn generate(&mut self, _prompt: &[u32], _params: &GenParams, _emit: &mut dyn Emit) -> Result<Finish> {
+                unreachable!()
+            }
+            fn slots(&self) -> usize {
+                2
+            }
+            fn slot_begin(&mut self, _s: usize, _prompt: &[u32], _params: &GenParams) -> Result<usize> {
+                Ok(0)
+            }
+            fn slot_prefill(&mut self, _s: usize) -> Result<Option<Vec<f32>>> {
+                self.prefill_calls += 1;
+                if self.prefill_calls == 1 {
+                    // non-fatal error: slot ends normally and serve_slots continues
+                    crate::gpu::check(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY, "cuMemAlloc")?;
+                }
+                // fatal context-poisoning error: serve_slots must abort without calling slot_end and refuse queued work
+                crate::gpu::check(cudarc::driver::sys::CUresult::CUDA_ERROR_LAUNCH_FAILED, "cuStreamSynchronize")?;
+                Ok(Some(vec![1.0]))
+            }
+            fn slot_end(&mut self, _s: usize) -> GenStats {
+                self.slot_end_calls += 1;
+                GenStats::default()
+            }
+        }
+        let (tx, rx) = std_mpsc::channel();
+        let pend = AtomicUsize::new(3);
+        let metrics = Metrics::default();
+        let life = Arc::new(Life::new());
+        let (j1, mut r1) = job(vec![1]);
+        let (j2, mut r2) = job(vec![2]);
+        let (j3, mut r3) = job(vec![3]);
+        tx.send(j1).unwrap();
+        tx.send(j2).unwrap();
+        tx.send(j3).unwrap();
+        drop(tx);
+        let mut eng = FailingSlotEngine { prefill_calls: 0, slot_end_calls: 0 };
+        let res = serve_slots(&mut eng, &rx, &pend, &metrics, &life);
+        assert!(res.is_err(), "fatal CUDA error must abort serve_slots");
+        assert_eq!(eng.prefill_calls, 2, "non-fatal OOM continued to j2, fatal LAUNCH_FAILED stopped before j3");
+        assert_eq!(eng.slot_end_calls, 1, "slot_end called for non-fatal j1 only, not after fatal CUDA context loss");
+        assert_eq!(pend.load(Ordering::SeqCst), 0);
+        assert!(matches!(r1.try_recv(), Ok(Event::Admitted { cached: 0 })));
+        assert!(matches!(r1.try_recv(), Ok(Event::Error(_))));
+        assert!(matches!(r2.try_recv(), Ok(Event::Admitted { cached: 0 })));
+        assert!(matches!(r2.try_recv(), Ok(Event::Error(_))));
+        assert!(matches!(r3.try_recv(), Ok(Event::Error(_))));
     }
 }
