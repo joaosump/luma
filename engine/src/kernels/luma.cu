@@ -5491,6 +5491,11 @@ __device__ __forceinline__ float tail_mix(const float (&m)[24], float xv, const 
 extern "C" __global__ void ablate_tail_cl(float *__restrict__ h, const float *a, const float *__restrict__ v, const float *mixes,
                                           const float *__restrict__ w, float *__restrict__ x, float *__restrict__ hx, int d, float eps) {
   pdl_entry();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // Peer st.shared::cluster in tail_sum requires every CTA in the cluster to exist first:
+  // arrive now and wait after the initial global loads hide the arrival latency.
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#endif
   __shared__ float sh[2][32];
   const int tid = 128 * (blockIdx.x % TAIL_CL) + threadIdx.x, t = blockIdx.x / TAIL_CL;
   const size_t at = (size_t)t * d;
@@ -5509,6 +5514,9 @@ extern "C" __global__ void ablate_tail_cl(float *__restrict__ h, const float *a,
 #pragma unroll
     for (int k = 0; k < 4; k++) r[j][k] = h[k * d + i];
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+#endif
   float s = 0.f;
   if (v) {
 #pragma unroll
